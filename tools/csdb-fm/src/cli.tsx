@@ -11,12 +11,15 @@ import {
   DBD_FIELDS,
   detectKind,
   fmtOff,
+  freeChain,
   hexDump,
+  isTombstone,
   loadFile,
   parseDbdHeader,
   parseDbdRow,
   parseDbiEntry,
   parseDbiHeader,
+  parseFreeNext,
   rowToCsv,
 } from './format.js';
 
@@ -62,7 +65,7 @@ function parseNum(s: string, what: string): number {
 if (opts.head) {
   if (kind === 'dbd') {
     const h = parseDbdHeader(loaded!.buf);
-    console.log(`kind=dbd magic=CSDBD001 version=${h.version} row_size=${h.rowSize} row_count=${String(h.rowCount)} reserved=${String(h.reserved)} bytes=${loaded!.size}`);
+    console.log(`kind=dbd magic=CSDBD001 version=${h.version} row_size=${h.rowSize} row_count=${String(h.rowCount)} free_head=${String(h.freeHead)} bytes=${loaded!.size}`);
   } else {
     const h = parseDbiHeader(loaded!.buf);
     console.log(`kind=dbi magic=CSDBIDX1 db_size=${String(h.dbSize)} db_mtime=${String(h.dbMtime)} count=${String(h.count)} bytes=${loaded!.size}`);
@@ -74,7 +77,13 @@ if (opts.row !== undefined) {
   const n = parseNum(opts.row, '--row');
   if (kind === 'dbd') {
     const r = parseDbdRow(loaded!.buf, n);
-    console.log(`#${n} @${r.offset}`);
+    console.log(`#${n} @${r.offset}${isTombstone(r.id) ? ' [空闲槽：id<=0，已删除]' : ''}`);
+    if (isTombstone(r.id)) {
+      const base = DBD_HEADER_SIZE + n * DBD_ROW_SIZE;
+      console.log(`  free_next = ${String(parseFreeNext(loaded!.buf, base))}（链指针，[行+8,行+16)）`);
+      const chain = freeChain(loaded!.buf);
+      console.log(`  free_chain = ${chain.length > 0 ? `#${chain.join(' -> #')} -> 空` : '(链空/断链)'}（pop 顺序）`);
+    }
     for (const f of DBD_FIELDS) {
       const v = f.name === 'id' ? String(r.id) : f.name === 'age' ? String(r.age) : f.name === 'score' ? String(r.score) : String((r as unknown as Record<string, unknown>)[snakeToCamel(f.name)]);
       console.log(`  +${f.off} ${f.name}(${f.type}) = ${v}`);

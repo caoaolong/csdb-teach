@@ -6,14 +6,18 @@ import {
   DBD_ROW_SIZE,
   DBI_ENTRY_SIZE,
   DBI_HEADER_SIZE,
+  FREE_NEXT_OFF,
   cstr,
   detectKind,
   escapeCell,
+  freeChain,
   hexDump,
+  isTombstone,
   parseDbdHeader,
   parseDbdRow,
   parseDbiEntry,
   parseDbiHeader,
+  parseFreeNext,
   rowToCsv,
 } from '../format.js';
 
@@ -75,6 +79,7 @@ describe('dbd', () => {
     assert.equal(h.version, 1);
     assert.equal(h.rowSize, 280);
     assert.equal(h.rowCount, 2n);
+    assert.equal(h.freeHead, 0n);
   });
 
   it('行解析正确（含中文与零填充）', () => {
@@ -94,6 +99,24 @@ describe('dbd', () => {
 
   it('越界行抛 RangeError', () => {
     assert.throws(() => parseDbdRow(makeDbd(), 2), RangeError);
+  });
+
+  it('墓碑行与空闲链解析正确（C 端 db_free_push 布局）', () => {
+    const buf = makeDbd();
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    // 删行 #1：id 置 -1，链指针指行 #0（行首+8）；头 free_head 指行 #1
+    const b1 = DBD_HEADER_SIZE + DBD_ROW_SIZE;
+    dv.setBigInt64(b1, -1n, true);
+    dv.setBigInt64(b1 + FREE_NEXT_OFF, BigInt(DBD_HEADER_SIZE), true);
+    dv.setBigUint64(24, BigInt(b1), true);
+    const r1 = parseDbdRow(buf, 1);
+    assert.ok(isTombstone(r1.id));
+    assert.ok(!isTombstone(parseDbdRow(buf, 0).id));
+    assert.equal(parseFreeNext(buf, b1), BigInt(DBD_HEADER_SIZE));
+    assert.deepEqual(freeChain(buf), [1, 0]);
+    // 链空时返回 []
+    const clean = makeDbd();
+    assert.deepEqual(freeChain(clean), []);
   });
 
   it('cstr 读到 NUL 截断', () => {

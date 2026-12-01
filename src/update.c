@@ -11,6 +11,7 @@
 #include "index.h"
 #include "record.h"
 #include "update.h"
+#include "wal.h"
 
 typedef enum
 {
@@ -137,6 +138,11 @@ int update_db_field(const char *db_path, const char *id_str,
     }
 
     /* 定长原地写：行长度不变，后面所有行的 offset 都不受影响 */
+    /* 先写 WAL 再改数据 */
+    if (wal_cell(db_path, target_off + (long long)col->off, buf, col->size) != 0)
+    {
+        return 1;
+    }
     FILE *fp = fopen(db_path, "r+b");
     if (fp == NULL)
     {
@@ -163,6 +169,10 @@ int update_db_field(const char *db_path, const char *id_str,
         return 1;
     }
     fclose(fp);
+    if (wal_checkpoint(db_path) != 0)
+    {
+        return 1;
+    }
 
     /* 索引的更新：条目一个没动（offset 全有效），只刷新头的 size/mtime；
      * 否则下次 lookup 会因 mtime 对不上判过期 */

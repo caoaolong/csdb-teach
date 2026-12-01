@@ -8,6 +8,7 @@
 #include "query.h"
 #include "delete.h"
 #include "update.h"
+#include "wal.h"
 
 int main(int argc, char *argv[])
 {
@@ -41,6 +42,12 @@ int main(int argc, char *argv[])
             return 2;
         }
         return import_csv(argv[1], argv[3]);
+    }
+    /* 读/写 .dbd 前先重放 WAL */
+    if (wal_recover(argv[1]) != 0)
+    {
+        fprintf(stderr, "WAL 恢复失败，请检查数据文件\n");
+        return 1;
     }
     if (strcmp(argv[2], "index") == 0)
     {

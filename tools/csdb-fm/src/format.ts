@@ -43,7 +43,7 @@ export interface DbdHeader {
   version: number;
   rowSize: number;
   rowCount: bigint;
-  reserved: bigint;
+  freeHead: bigint;
 }
 
 export function parseDbdHeader(buf: Buffer): DbdHeader {
@@ -54,8 +54,44 @@ export function parseDbdHeader(buf: Buffer): DbdHeader {
     version: dv.getUint32(8, true),
     rowSize: dv.getUint32(12, true),
     rowCount: dv.getBigUint64(16, true),
-    reserved: dv.getBigUint64(24, true),
+    freeHead: dv.getBigUint64(24, true),
   };
+}
+
+/** 空闲链指针在行内偏移（与 C 端 FREE_NEXT_OFF 一致） */
+export const FREE_NEXT_OFF = 8;
+
+/** 读某槽位的链指针（next 空闲偏移），行首 base 需合法 */
+export function parseFreeNext(buf: Buffer, rowBase: number): bigint {
+  const dv = new DataView(buf.buffer, buf.byteOffset + rowBase + FREE_NEXT_OFF, 8);
+  return dv.getBigInt64(0, true);
+}
+
+/** 沿 freeHead 走空闲链，返回槽位行号数组（防环封顶） */
+export function freeChain(buf: Buffer): number[] {
+  const h = parseDbdHeader(buf);
+  if (h.freeHead === 0n) return [];
+  const out: number[] = [];
+  const seen = new Set<string>();
+  let off = h.freeHead;
+  const total = Number(h.rowCount);
+  while (off !== 0n) {
+    const key = off.toString();
+    if (seen.has(key)) break;
+    seen.add(key);
+    const rid = Number((off - BigInt(DBD_HEADER_SIZE)) / BigInt(h.rowSize));
+    if (!Number.isInteger(rid) || rid < 0 || rid >= total) break;
+    out.push(rid);
+    const base = DBD_HEADER_SIZE + rid * h.rowSize;
+    if (base + DBD_ROW_SIZE > buf.length) break;
+    off = parseFreeNext(buf, base);
+  }
+  return out;
+}
+
+/** 墓碑行判定（id <= 0，与 C 端一致） */
+export function isTombstone(id: bigint): boolean {
+  return id <= 0n;
 }
 
 /** 行内字段表（偏移/大小与 inc/record.h:student_t 一致） */

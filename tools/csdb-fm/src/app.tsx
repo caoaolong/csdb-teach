@@ -8,7 +8,9 @@ import {
   DBI_HEADER_SIZE,
   DBD_FIELDS,
   fmtOff,
+  freeChain,
   hexDump,
+  isTombstone,
   parseDbdHeader,
   parseDbdRow,
   parseDbiEntry,
@@ -52,8 +54,8 @@ function HeaderView({ file }: { file: FmInput }) {
             ['0', '8', `magic = ${buf.subarray(0, 8).toString('ascii')}`],
             ['8', '4', `version = ${h.version}`],
             ['12', '4', `row_size = ${h.rowSize}`],
-            ['16', '8', `row_count = ${String(h.rowCount)}`],
-            ['24', '8', `reserved = ${String(h.reserved)}`],
+            ['16', '8', `row_count = ${String(h.rowCount)}（含墓碑槽位）`],
+            ['24', '8', `free_head = ${String(h.freeHead)}（0=空闲链空）`],
           ];
         })()
       : (() => {
@@ -97,7 +99,7 @@ function RowsView({ file, cursor }: { file: FmInput; cursor: number }) {
   const lines: React.ReactNode[] = [];
   for (let i = start; i < Math.min(start + WIN, count); i++) {
     const on = i === cursor;
-    const label =
+    let label =
       kind === 'dbd'
         ? (() => {
             const r = parseDbdRow(buf, i);
@@ -107,6 +109,10 @@ function RowsView({ file, cursor }: { file: FmInput; cursor: number }) {
             const e = parseDbiEntry(buf, i);
             return `#${i} @${DBI_HEADER_SIZE + i * DBI_ENTRY_SIZE}  id=${String(e.id)}  offset=${String(e.offset)}`;
           })();
+    if (kind === 'dbd') {
+      const r = parseDbdRow(buf, i);
+      if (isTombstone(r.id)) label += '  [空闲槽]';
+    }
     lines.push(
       <Text key={i} color={on ? 'green' : undefined} bold={on}>
         {on ? '❯ ' : '  '}
@@ -148,11 +154,21 @@ function DetailView({ file, cursor }: { file: FmInput; cursor: number }) {
   }
   const r = parseDbdRow(buf, cursor);
   const rec = r as unknown as Record<string, string | number | bigint>;
+  const tomb = isTombstone(r.id);
+  const chain = tomb ? freeChain(buf) : [];
+  const freePos = chain.indexOf(cursor);
   return (
     <Box flexDirection="column">
       <Text bold>
         行 #{cursor}（文件偏移 {fmtOff(r.offset)}，{DBD_ROW_SIZE} 字节）
+        {tomb ? '  [空闲槽：id<=0，已删除]' : ''}
       </Text>
+      {tomb && (
+        <Text dimColor>
+          空闲链位置{' '}
+          {freePos < 0 ? '不在链上（断链/老数据，insert 时扫描复用）' : `#${freePos}（pop 顺序）`}
+        </Text>
+      )}
       {DBD_FIELDS.map((f) => (
         <Text key={f.name}>
           <Text color="cyan">
@@ -201,18 +217,22 @@ function LayoutView({ file, cursor }: { file: FmInput; cursor: number }) {
   }
   const h = parseDbdHeader(buf);
   const count = Number(h.rowCount);
+  const chain = freeChain(buf);
   const marks = [0, count - 1, cursor].filter((v, i, a) => v >= 0 && v < count && a.indexOf(v) === i);
   return (
     <Box flexDirection="column">
-      <Text>[0 .. 31] 文件头 32B magic=CSDBD001 version={h.version}</Text>
+      <Text>[0 .. 31] 文件头 32B magic=CSDBD001 version={h.version} free_head={String(h.freeHead)}</Text>
       <Text>
         [32 .. {32 + count * DBD_ROW_SIZE - 1}] 记录区 {count} × {DBD_ROW_SIZE}B
+        {chain.length > 0 ? `（空闲链: ${chain.map((r) => `#${r}`).join(' -> ')} -> 空）` : '（无空闲槽）'}
       </Text>
       {marks.map((i) => {
         const off = DBD_HEADER_SIZE + i * DBD_ROW_SIZE;
+        const tombMark = isTombstone(parseDbdRow(buf, i).id) ? ' [空闲槽]' : '';
         return (
           <Text key={i} color={i === cursor ? 'green' : undefined}>
             [{off} .. {off + DBD_ROW_SIZE - 1}] 行 #{i}
+            {tombMark}
             {i === cursor ? '  <-- 你在这里' : ''}
           </Text>
         );

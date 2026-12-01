@@ -10,6 +10,7 @@
 #include "index.h"
 #include "insert.h"
 #include "record.h"
+#include "wal.h"
 
 enum
 {
@@ -190,6 +191,24 @@ int insert_db_row(const char *db_path, const char *csv_line)
     uint64_t old_count = hdr.row_count;
     int reused = (slot_off >= 0);
     int64_t write_off = reused ? slot_off : expect;
+    /* WAL：行 + pop/回填后的头（崩溃重放即回到此状态） */
+    db_header_t post;
+    if (fseeko(fp, 0, SEEK_SET) != 0 || db_read_header(fp, &post) != 0)
+    {
+        fprintf(stderr, "读取文件头失败\n");
+        fclose(fp);
+        return 1;
+    }
+    if (!reused)
+    {
+        post.row_count = old_count + 1;
+    }
+    if (wal_row(db_path, write_off, &nr) != 0 ||
+        wal_head(db_path, &post) != 0)
+    {
+        fclose(fp);
+        return 1;
+    }
     if (fseeko(fp, write_off, SEEK_SET) != 0 ||
         fwrite(&nr, sizeof(nr), 1, fp) != 1)
     {
@@ -217,6 +236,10 @@ int insert_db_row(const char *db_path, const char *csv_line)
         return 1;
     }
     fclose(fp);
+    if (wal_checkpoint(db_path) != 0)
+    {
+        return 1;
+    }
 
     /* 索引加一（无索引则全量重建） */
     int prc = idx_insert(db_path, qid, write_off);

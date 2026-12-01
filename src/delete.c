@@ -9,6 +9,7 @@
 #include "engine.h"
 #include "index.h"
 #include "record.h"
+#include "wal.h"
 
 int delete_db_row(const char *db_path, const char *id_str)
 {
@@ -69,6 +70,25 @@ int delete_db_row(const char *db_path, const char *id_str)
         fclose(fp);
         return 1;
     }
+    /* 先读旧链头，WAL 记预期值 */
+    db_header_t pre;
+    if (fseeko(fp, 0, SEEK_SET) != 0 || db_read_header(fp, &pre) != 0)
+    {
+        fprintf(stderr, "读取文件头失败\n");
+        fclose(fp);
+        return 1;
+    }
+    int64_t tomb = TOMBSTONE_ID;
+    db_header_t post = pre;
+    post.free_head = (uint64_t)target_off;
+    int64_t old_head = (int64_t)pre.free_head;
+    if (wal_cell(db_path, target_off, &tomb, sizeof(tomb)) != 0 ||
+        wal_cell(db_path, target_off + FREE_NEXT_OFF, &old_head, sizeof(old_head)) != 0 ||
+        wal_head(db_path, &post) != 0)
+    {
+        fclose(fp);
+        return 1;
+    }
     if (fseeko(fp, target_off, SEEK_SET) != 0)
     {
         perror("数据文件 seek 失败");
@@ -76,7 +96,6 @@ int delete_db_row(const char *db_path, const char *id_str)
         return 1;
     }
     /* 写删除行标志并入空闲链 */
-    int64_t tomb = TOMBSTONE_ID;
     if (fwrite(&tomb, sizeof(tomb), 1, fp) != 1)
     {
         perror("写入删除行标志失败");
@@ -97,6 +116,10 @@ int delete_db_row(const char *db_path, const char *id_str)
         return 1;
     }
     fclose(fp);
+    if (wal_checkpoint(db_path) != 0)
+    {
+        return 1;
+    }
 
     /* 索引减一（无索引则全量重建） */
     int prc = idx_remove(db_path, qid);
