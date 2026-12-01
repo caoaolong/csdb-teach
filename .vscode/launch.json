@@ -9,7 +9,7 @@
       "type": "cppdbg",
       "request": "launch",
       "program": "${workspaceFolder}/build/csdbm.exe",
-      "args": ["./build/students.dbd", "888888"],
+      "args": ["./build/students.dbd", "--serve", "18080"],
       "stopAtEntry": false,
       "cwd": "${workspaceFolder}",
       "environment": [],
@@ -28,6 +28,35 @@
           "ignoreFailures": true
         }
       ]
+    },
+    {
+      "name": "(gdb) HTTP 服务",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build/csdbm.exe",
+      "args": ["./build/students.dbd", "--serve", "18080"],
+      "stopAtEntry": false,
+      "cwd": "${workspaceFolder}",
+      "environment": [],
+      "externalConsole": false,
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb.exe",
+      "setupCommands": [
+        {
+          "description": "为 gdb 启用整齐打印",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        }
+      ]
+    },
+    {
+      "name": "csdb-sql 网页",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/tools/csdb-sql/dist/cli.js",
+      "args": ["open", "--web", "18083"],
+      "cwd": "${workspaceFolder}/tools/csdb-sql",
+      "console": "integratedTerminal"
     }
   ]
 }

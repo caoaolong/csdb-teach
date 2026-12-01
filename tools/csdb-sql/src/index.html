@@ -4,49 +4,80 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>csdb-sql</title>
+<link rel="stylesheet" href="./assets/layui.css">
 <style>
+  @font-face {
+    font-family: 'JetBrains Mono';
+    src: url('./assets/jetbrains-mono-latin-400-normal.woff2') format('woff2');
+    font-weight: 400; font-style: normal; font-display: swap;
+  }
+  @font-face {
+    font-family: 'JetBrains Mono';
+    src: url('./assets/jetbrains-mono-latin-700-normal.woff2') format('woff2');
+    font-weight: 700; font-style: normal; font-display: swap;
+  }
+  :root { --csdb-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, 'Courier New', monospace; }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; }
+  html, body { height: 100%; margin: 0; overflow: hidden; }
   body { font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; background: #1e1e1e; color: #d4d4d4; }
+  /* 全局隐藏滚动条（保留容器内滚动） */
+  html, body { scrollbar-width: none; }
+  html::-webkit-scrollbar, body::-webkit-scrollbar { display: none; }
+  /* 容器内细滚动条 */
+  #editor .cm-scroller, #right {
+    scrollbar-width: thin;
+    scrollbar-color: #555 transparent;
+  }
+  #editor .cm-scroller::-webkit-scrollbar, #right::-webkit-scrollbar { width: 8px; height: 8px; }
+  #editor .cm-scroller::-webkit-scrollbar-thumb, #right::-webkit-scrollbar-thumb {
+    background: #555; border-radius: 4px;
+  }
+  #editor .cm-scroller::-webkit-scrollbar-thumb:hover, #right::-webkit-scrollbar-thumb:hover { background: #777; }
+  #editor .cm-scroller::-webkit-scrollbar-track, #right::-webkit-scrollbar-track { background: transparent; }
+  #editor .cm-scroller::-webkit-scrollbar-corner, #right::-webkit-scrollbar-corner { background: transparent; }
   #top { display: flex; gap: 8px; align-items: center; padding: 8px 12px; background: #252526; border-bottom: 1px solid #333; }
-  #top input { background: #3c3c3c; color: #fff; border: 1px solid #555; padding: 4px 8px; border-radius: 4px; }
-  #top button { background: #0e639c; color: #fff; border: 0; padding: 5px 14px; border-radius: 4px; cursor: pointer; }
-  #top button:hover { background: #1177bb; }
+  #top .layui-input { width: 260px; background: #3c3c3c; color: #fff; border-color: #555; font-family: var(--csdb-mono); }
   #status { margin-left: auto; font-size: 12px; color: #888; }
   #main { display: flex; height: calc(100% - 45px); }
-  #left { width: 50%; display: flex; flex-direction: column; border-right: 1px solid #333; }
-  #editor { flex: 1; overflow: auto; }
-  #runbar { padding: 8px; background: #252526; border-top: 1px solid #333; display: flex; gap: 8px; align-items: center; }
-  #run { background: #16825d; }
-  #run:hover { background: #1a9e70; }
-  kbd { background: #3c3c3c; padding: 1px 6px; border-radius: 3px; font-size: 12px; }
-  #right { width: 50%; overflow: auto; padding: 8px 12px; }
-  table { border-collapse: collapse; width: 100%; font-size: 13px; }
-  th, td { border: 1px solid #444; padding: 4px 8px; text-align: left; }
-  th { background: #2d2d2d; color: #9cdcfe; position: sticky; top: 0; }
-  td { color: #d4d4d4; word-break: break-all; }
+  #left { flex: 1 1 50%; min-width: 200px; display: flex; flex-direction: column; }
+  #editor { flex: 1; overflow: hidden; }
+  #editor .cm-editor { height: 100%; }
+  #editor .cm-editor, #editor .cm-scroller { font-family: var(--csdb-mono); font-size: 14px; }
+  #hint { font-size: 12px; color: #888; }
+  /* 深色底按钮：主操作深绿，次要描边灰 */
+  #top .layui-btn { border-radius: 4px; }
+  #run { background: #16825d !important; border-color: #16825d !important; color: #fff !important; }
+  #run:hover { background: #1a9e70 !important; border-color: #1a9e70 !important; color: #fff !important; }
+  #ping { background: transparent !important; border-color: #555 !important; color: #ccc !important; }
+  #ping:hover { border-color: #0e639c !important; color: #4db8ff !important; }
+  #right { flex: 1 1 50%; min-width: 200px; overflow: auto; padding: 8px 12px; }
+  #right table, #right td, #right .meta, #right .err { font-family: var(--csdb-mono); }
+  /* 分割条 */
+  #splitter { flex: 0 0 5px; cursor: col-resize; background: #333; }
+  #splitter:hover, #splitter.drag { background: #0e639c; }
   .meta { color: #888; font-size: 12px; margin: 4px 0 12px; }
   .err { color: #f48771; white-space: pre-wrap; }
   .ok { color: #6a9955; }
-  .cm-editor { height: 100%; }
+  .layui-table { background: transparent; color: #d4d4d4; }
+  .layui-table th { background: #2d2d2d; color: #9cdcfe; }
+  .layui-table td, .layui-table th { border-color: #444; }
+  .layui-table tr:hover { background: #2a2d2e !important; color: #d4d4d4; }
 </style>
 </head>
 <body>
 <div id="top">
   <span>后端</span>
-  <input id="base" value="http://127.0.0.1:18080" size="26">
-  <button id="ping">连接测试</button>
+  <input id="base" class="layui-input layui-input-sm" value="http://127.0.0.1:18080">
+  <button id="ping" class="layui-btn layui-btn-sm layui-btn-primary">连接测试</button>
+  <button id="run" class="layui-btn layui-btn-sm layui-btn-normal">执行 (Ctrl+Enter)</button>
+  <span id="hint"></span>
   <span id="status">未连接</span>
 </div>
 <div id="main">
   <div id="left">
     <div id="editor"></div>
-    <div id="runbar">
-      <button id="run">执行 <kbd>Ctrl+Enter</kbd></button>
-      <button id="sample">填入示例</button>
-      <span id="hint"></span>
-    </div>
   </div>
+  <div id="splitter"></div>
   <div id="right"><div class="meta">执行结果显示在这里</div></div>
 </div>
 <script src="./app.js"></script>
