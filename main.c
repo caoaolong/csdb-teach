@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "engine.h"
@@ -7,11 +8,29 @@
 #include "index.h"
 #include "query.h"
 #include "delete.h"
+#include "serve.h"
 #include "update.h"
 #include "wal.h"
 
 int main(int argc, char *argv[])
 {
+    /* HTTP 服务：csdbm <数据.dbd> --serve <port> */
+    if (argc == 4 && strcmp(argv[2], "--serve") == 0)
+    {
+        char *end = NULL;
+        long port = strtol(argv[3], &end, 10);
+        if (end == argv[3] || *end != '\0' || port <= 0 || port > 65535)
+        {
+            fprintf(stderr, "端口非法: %s\n", argv[3]);
+            return 2;
+        }
+        if (wal_recover(argv[1]) != 0)
+        {
+            fprintf(stderr, "WAL 恢复失败，请检查数据文件\n");
+            return 1;
+        }
+        return serve_http(argv[1], (int)port);
+    }
     if (argc < 3)
     {
         /* 导入CSV数据 */
@@ -31,6 +50,9 @@ int main(int argc, char *argv[])
         /* 插入数据 */
         fprintf(stderr, "用法: %s <数据.dbd> insert <CSV行>\n", argv[0]);
         fprintf(stderr, "示例: %s students.dbd insert \"4,S004,赵六,男,20,计算机,大一,数学,91,zl@x.com,13800000004\"\n", argv[0]);
+        /* HTTP 服务 */
+        fprintf(stderr, "用法: %s <数据.dbd> --serve <port>\n", argv[0]);
+        fprintf(stderr, "示例: %s students.dbd --serve 8000\n", argv[0]);
         return 2;
     }
 

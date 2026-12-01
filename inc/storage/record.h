@@ -61,4 +61,7 @@ int db_free_pop(FILE *fp, int64_t *slot_out);
 /* 按 CSV 列序打印一行（文本列做转义），供 query 输出 */
 void db_print_row(const student_t *r);
 
+/* 行转 CSV 字符串（与 db_print_row 同格式），供 HTTP/JSON 用 */
+int db_row_to_csv(const student_t *r, char *out, size_t cap);
+
 #endif

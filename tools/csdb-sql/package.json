@@ -1,0 +1,44 @@
+{
+  "name": "csdb-sql",
+  "version": "0.1.0",
+  "description": "csdb-sql: SQL 网页客户端，左编辑器（CodeMirror 6）右结果，连接 csdb 后端服务",
+  "type": "module",
+  "license": "MIT",
+  "author": "csdb-teach",
+  "bin": {
+    "csdb-sql": "dist/cli.js"
+  },
+  "main": "dist/cli.js",
+  "files": [
+    "dist/*.js",
+    "dist/*.html",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && esbuild src/app.ts --bundle --format=iife --minify --outfile=dist/app.js && node scripts/copy-html.js",
+    "dev": "npm run build && node dist/cli.js",
+    "start": "node dist/cli.js",
+    "test": "tsc -p tsconfig.json && node --test \"dist/test/**/*.test.js\""
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "csdb",
+    "sql",
+    "web",
+    "teaching"
+  ],
+  "dependencies": {
+    "commander": "^14.0.0"
+  },
+  "devDependencies": {
+    "@codemirror/lang-sql": "^6.6.0",
+    "@codemirror/state": "^6.4.0",
+    "@codemirror/view": "^6.32.0",
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.0"
+  }
+}

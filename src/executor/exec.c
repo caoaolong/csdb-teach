@@ -1,0 +1,498 @@
+#define _POSIX_C_SOURCE 200809L /* fseeko 需要 */
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+
+#include "engine.h"
+#include "exec.h"
+#include "index.h"
+#include "record.h"
+#include "stmt.h"
+#include "wal.h"
+
+/* 索引定位：-1 时重建再查（调用方语义与原来一致） */
+static int locate(const char *db_path, int64_t qid, int64_t *off_out)
+{
+    int rc = idx_lookup(db_path, qid, off_out);
+    if (rc == -1)
+    {
+        if (build_index(db_path) != 0)
+        {
+            return -2;
+        }
+        rc = idx_lookup(db_path, qid, off_out);
+    }
+    return rc;
+}
+
+int exec_query(const char *db_path, const stmt_t *st, struct timespec t0)
+{
+    return exec_query_cb(db_path, st, t0, NULL, NULL);
+}
+
+int exec_scan(const char *db_path, const stmt_t *st, struct timespec t0)
+{
+    return exec_scan_cb(db_path, st, t0, NULL, NULL);
+}
+
+/* 行输出：有回调则走回调，否则 stdout */
+static void emit_row(const student_t *r, exec_row_cb cb, void *ctx)
+{
+    if (cb != NULL)
+    {
+        cb(r, ctx);
+        return;
+    }
+    db_print_row(r);
+}
+
+int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
+                  exec_row_cb cb, void *ctx)
+{
+    int64_t target_off = -1;
+    int rc = locate(db_path, st->qid, &target_off);
+    if (rc == -1)
+    {
+        return exec_scan_cb(db_path, st, t0, cb, ctx);
+    }
+    if (rc < 0)
+    {
+        return -1;
+    }
+    if (rc == 0)
+    {
+        struct timespec t1;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
+                            (t1.tv_nsec - t0.tv_nsec) / 1e6;
+        fprintf(stderr, "查询用时: %.3f ms (索引命中失败)\n", elapsed_ms);
+        fprintf(stderr, "未找到 ID 为 %lld 的行\n", (long long)st->qid);
+        return 1;
+    }
+
+    FILE *fp = fopen(db_path, "rb");
+    if (fp == NULL)
+    {
+        perror("打开文件失败");
+        return -2;
+    }
+    db_header_t hdr;
+    if (db_read_header(fp, &hdr) != 0 || hdr.row_size != sizeof(student_t))
+    {
+        fprintf(stderr, "不是 CSDB 数据文件或版本不支持: %s\n", db_path);
+        fclose(fp);
+        return -2;
+    }
+    if (fseeko(fp, target_off, SEEK_SET) != 0)
+    {
+        perror("数据文件 seek 失败");
+        fclose(fp);
+        return -2;
+    }
+    student_t r;
+    if (fread(&r, sizeof(r), 1, fp) != 1)
+    {
+        perror("读取记录失败");
+        fclose(fp);
+        return -2;
+    }
+    fclose(fp);
+
+    /* 回验行 id */
+    if (r.id != st->qid)
+    {
+        fprintf(stderr, "索引与数据不一致，回退全表扫描，请重建索引\n");
+        return exec_scan_cb(db_path, st, t0, cb, ctx);
+    }
+    emit_row(&r, cb, ctx);
+
+    struct timespec t1;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
+                        (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    fprintf(stderr, "查询用时: %.3f ms (索引命中)\n", elapsed_ms);
+    return 0;
+}
+
+int exec_scan_cb(const char *db_path, const stmt_t *st, struct timespec t0,
+                 exec_row_cb cb, void *ctx)
+{
+    FILE *fp = fopen(db_path, "rb");
+    if (fp == NULL)
+    {
+        perror("打开文件失败");
+        return -2;
+    }
+    db_header_t hdr;
+    if (db_read_header(fp, &hdr) != 0 || hdr.row_size != sizeof(student_t))
+    {
+        fprintf(stderr, "不是 CSDB 数据文件或版本不支持: %s\n", db_path);
+        fclose(fp);
+        return -2;
+    }
+
+    student_t r;
+    int found = 0;
+    for (uint64_t i = 0; i < hdr.row_count; i++)
+    {
+        if (fread(&r, sizeof(r), 1, fp) != 1)
+        {
+            perror("读取记录失败");
+            fclose(fp);
+            return -2;
+        }
+        /* 跳过墓碑 */
+        if (r.id <= 0)
+        {
+            continue;
+        }
+        if (r.id == st->qid)
+        {
+            emit_row(&r, cb, ctx);
+            found = 1;
+            break;
+        }
+    }
+    fclose(fp);
+
+    struct timespec t1;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
+                        (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    fprintf(stderr, "查询用时: %.3f ms (定长扫描)\n", elapsed_ms);
+
+    if (!found)
+    {
+        fprintf(stderr, "未找到 ID 为 %lld 的行\n", (long long)st->qid);
+        return 1;
+    }
+    return 0;
+}
+
+int exec_update(const char *db_path, const stmt_t *st)
+{
+    int64_t target_off = -1;
+    int rc = locate(db_path, st->qid, &target_off);
+    if (rc == 0)
+    {
+        fprintf(stderr, "未找到 ID 为 %lld 的行\n", (long long)st->qid);
+        return 1;
+    }
+    if (rc < 0)
+    {
+        return -1;
+    }
+
+    /* 先写 WAL 再改数据 */
+    if (wal_cell(db_path, target_off + (long long)st->assign.off,
+                 st->assign.val, st->assign.size) != 0)
+    {
+        return -2;
+    }
+    FILE *fp = fopen(db_path, "r+b");
+    if (fp == NULL)
+    {
+        perror("打开文件失败");
+        return -2;
+    }
+    if (fseeko(fp, target_off + (long long)st->assign.off, SEEK_SET) != 0)
+    {
+        perror("数据文件 seek 失败");
+        fclose(fp);
+        return -2;
+    }
+    if (fwrite(st->assign.val, st->assign.size, 1, fp) != 1)
+    {
+        perror("写入记录失败");
+        fclose(fp);
+        return -2;
+    }
+    fflush(fp);
+    if (file_fsync(fp) != 0)
+    {
+        perror("数据 fsync 失败");
+        fclose(fp);
+        return -2;
+    }
+    fclose(fp);
+    if (wal_checkpoint(db_path) != 0)
+    {
+        return -2;
+    }
+
+    /* 只刷索引头 */
+    if (idx_refresh(db_path) != 0)
+    {
+        fprintf(stderr, "数据已更新，但索引头刷新失败，请手动执行 index\n");
+        return -2;
+    }
+    return 0;
+}
+
+int exec_delete(const char *db_path, const stmt_t *st)
+{
+    int64_t target_off = -1;
+    int rc = locate(db_path, st->qid, &target_off);
+    if (rc == 0)
+    {
+        fprintf(stderr, "未找到 ID 为 %lld 的行（或已被删除）\n", (long long)st->qid);
+        return 1;
+    }
+    if (rc < 0)
+    {
+        return -1;
+    }
+
+    FILE *fp = fopen(db_path, "r+b");
+    if (fp == NULL)
+    {
+        perror("打开文件失败");
+        return -2;
+    }
+    if (fseeko(fp, target_off, SEEK_SET) != 0)
+    {
+        perror("数据文件 seek 失败");
+        fclose(fp);
+        return -2;
+    }
+    student_t r;
+    if (fread(&r, sizeof(r), 1, fp) != 1)
+    {
+        perror("读取记录失败");
+        fclose(fp);
+        return -2;
+    }
+    /* 回验行 id */
+    if (r.id != st->qid)
+    {
+        fprintf(stderr, "索引与数据不一致，请重建索引\n");
+        fclose(fp);
+        return 1;
+    }
+    /* 先读旧链头，WAL 记预期值 */
+    db_header_t pre;
+    if (fseeko(fp, 0, SEEK_SET) != 0 || db_read_header(fp, &pre) != 0)
+    {
+        fprintf(stderr, "读取文件头失败\n");
+        fclose(fp);
+        return -2;
+    }
+    int64_t tomb = TOMBSTONE_ID;
+    db_header_t post = pre;
+    post.free_head = (uint64_t)target_off;
+    int64_t old_head = (int64_t)pre.free_head;
+    if (wal_cell(db_path, target_off, &tomb, sizeof(tomb)) != 0 ||
+        wal_cell(db_path, target_off + FREE_NEXT_OFF, &old_head, sizeof(old_head)) != 0 ||
+        wal_head(db_path, &post) != 0)
+    {
+        fclose(fp);
+        return -2;
+    }
+    if (fseeko(fp, target_off, SEEK_SET) != 0)
+    {
+        perror("数据文件 seek 失败");
+        fclose(fp);
+        return -2;
+    }
+    /* 写墓碑并入空闲链 */
+    if (fwrite(&tomb, sizeof(tomb), 1, fp) != 1)
+    {
+        perror("写入墓碑失败");
+        fclose(fp);
+        return -2;
+    }
+    if (db_free_push(fp, target_off) != 0)
+    {
+        fprintf(stderr, "空闲链更新失败\n");
+        fclose(fp);
+        return -2;
+    }
+    fflush(fp);
+    if (file_fsync(fp) != 0)
+    {
+        perror("数据 fsync 失败");
+        fclose(fp);
+        return -2;
+    }
+    fclose(fp);
+    if (wal_checkpoint(db_path) != 0)
+    {
+        return -2;
+    }
+
+    /* 索引减一（无索引则全量重建） */
+    int prc = idx_remove(db_path, st->qid);
+    if (prc == -1)
+    {
+        if (build_index(db_path) != 0)
+        {
+            fprintf(stderr, "数据已标记删除，但索引重建失败，请手动执行 index\n");
+            return -2;
+        }
+    }
+    else if (prc != 1)
+    {
+        fprintf(stderr, "索引与数据不一致，请重建索引\n");
+        return 1;
+    }
+    return 0;
+}
+
+int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
+{
+    /* 判重（无索引/过期先重建） */
+    {
+        int64_t dummy = -1;
+        int rc = locate(db_path, st->qid, &dummy);
+        if (rc == 1)
+        {
+            fprintf(stderr, "ID 已存在: %lld\n", (long long)st->qid);
+            return 1;
+        }
+        if (rc < 0)
+        {
+            return -1;
+        }
+    }
+
+    FILE *fp = fopen(db_path, "r+b");
+    if (fp == NULL)
+    {
+        perror("打开文件失败");
+        return -2;
+    }
+    db_header_t hdr;
+    if (fseeko(fp, 0, SEEK_SET) != 0 || db_read_header(fp, &hdr) != 0 ||
+        hdr.row_size != sizeof(student_t))
+    {
+        fprintf(stderr, "不是 CSDB 数据文件或版本不支持: %s\n", db_path);
+        fclose(fp);
+        return -2;
+    }
+    if (fseeko(fp, 0, SEEK_END) != 0)
+    {
+        perror("数据文件 seek 失败");
+        fclose(fp);
+        return -2;
+    }
+    long long fsize = ftello(fp);
+    long long expect = (long long)sizeof(db_header_t) +
+                       (long long)hdr.row_count * (long long)sizeof(student_t);
+    if (fsize != expect)
+    {
+        fprintf(stderr, "数据文件大小与头不一致（可能损坏），请检查: %s\n", db_path);
+        fclose(fp);
+        return -2;
+    }
+
+    /* 空闲链优先；链空回退全表扫描 */
+    int64_t slot_off = -1;
+    int frc = db_free_pop(fp, &slot_off);
+    if (frc < 0)
+    {
+        fprintf(stderr, "空闲链读取失败\n");
+        fclose(fp);
+        return -2;
+    }
+    student_t r;
+    if (frc != 0)
+    {
+        slot_off = -1;
+        for (uint64_t i = 0; i < hdr.row_count; i++)
+        {
+            long long off = (long long)sizeof(db_header_t) +
+                            (long long)i * (long long)sizeof(student_t);
+            if (fseeko(fp, off, SEEK_SET) != 0 || fread(&r, sizeof(r), 1, fp) != 1)
+            {
+                perror("读取记录失败");
+                fclose(fp);
+                return -2;
+            }
+            if (r.id <= 0)
+            {
+                slot_off = (int64_t)off;
+                break;
+            }
+        }
+    }
+
+    uint64_t old_count = hdr.row_count;
+    int reused = (slot_off >= 0);
+    int64_t write_off = reused ? slot_off : expect;
+    /* WAL：行 + pop/回填后的头 */
+    db_header_t post;
+    if (fseeko(fp, 0, SEEK_SET) != 0 || db_read_header(fp, &post) != 0)
+    {
+        fprintf(stderr, "读取文件头失败\n");
+        fclose(fp);
+        return -2;
+    }
+    if (!reused)
+    {
+        post.row_count = old_count + 1;
+    }
+    if (wal_row(db_path, write_off, st->row) != 0 ||
+        wal_head(db_path, &post) != 0)
+    {
+        fclose(fp);
+        return -2;
+    }
+    if (fseeko(fp, write_off, SEEK_SET) != 0 ||
+        fwrite(st->row, sizeof(st->row), 1, fp) != 1)
+    {
+        perror("写入记录失败");
+        fclose(fp);
+        return -2;
+    }
+    if (!reused)
+    {
+        /* 先写行、再回填头 */
+        hdr.row_count = old_count + 1;
+        if (fseeko(fp, 0, SEEK_SET) != 0 ||
+            fwrite(&hdr, sizeof(hdr), 1, fp) != 1)
+        {
+            perror("回填文件头失败");
+            fclose(fp);
+            return -2;
+        }
+    }
+    fflush(fp);
+    if (file_fsync(fp) != 0)
+    {
+        perror("数据 fsync 失败");
+        fclose(fp);
+        return -2;
+    }
+    fclose(fp);
+    if (wal_checkpoint(db_path) != 0)
+    {
+        return -2;
+    }
+
+    /* 索引加一（无索引则全量重建） */
+    int prc = idx_insert(db_path, st->qid, write_off);
+    if (prc == -1)
+    {
+        if (build_index(db_path) != 0)
+        {
+            fprintf(stderr, "数据已写入，但索引重建失败，请手动执行 index\n");
+            return -2;
+        }
+    }
+    else if (prc != 0)
+    {
+        fprintf(stderr, "索引与数据不一致，请重建索引\n");
+        return 1;
+    }
+    if (out != NULL)
+    {
+        out->reused = reused;
+        out->write_off = write_off;
+        out->old_count = old_count;
+    }
+    return 0;
+}

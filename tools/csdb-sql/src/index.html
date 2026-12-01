@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>csdb-sql</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; background: #1e1e1e; color: #d4d4d4; }
+  #top { display: flex; gap: 8px; align-items: center; padding: 8px 12px; background: #252526; border-bottom: 1px solid #333; }
+  #top input { background: #3c3c3c; color: #fff; border: 1px solid #555; padding: 4px 8px; border-radius: 4px; }
+  #top button { background: #0e639c; color: #fff; border: 0; padding: 5px 14px; border-radius: 4px; cursor: pointer; }
+  #top button:hover { background: #1177bb; }
+  #status { margin-left: auto; font-size: 12px; color: #888; }
+  #main { display: flex; height: calc(100% - 45px); }
+  #left { width: 50%; display: flex; flex-direction: column; border-right: 1px solid #333; }
+  #editor { flex: 1; overflow: auto; }
+  #runbar { padding: 8px; background: #252526; border-top: 1px solid #333; display: flex; gap: 8px; align-items: center; }
+  #run { background: #16825d; }
+  #run:hover { background: #1a9e70; }
+  kbd { background: #3c3c3c; padding: 1px 6px; border-radius: 3px; font-size: 12px; }
+  #right { width: 50%; overflow: auto; padding: 8px 12px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { border: 1px solid #444; padding: 4px 8px; text-align: left; }
+  th { background: #2d2d2d; color: #9cdcfe; position: sticky; top: 0; }
+  td { color: #d4d4d4; word-break: break-all; }
+  .meta { color: #888; font-size: 12px; margin: 4px 0 12px; }
+  .err { color: #f48771; white-space: pre-wrap; }
+  .ok { color: #6a9955; }
+  .cm-editor { height: 100%; }
+</style>
+</head>
+<body>
+<div id="top">
+  <span>后端</span>
+  <input id="base" value="http://127.0.0.1:18080" size="26">
+  <button id="ping">连接测试</button>
+  <span id="status">未连接</span>
+</div>
+<div id="main">
+  <div id="left">
+    <div id="editor"></div>
+    <div id="runbar">
+      <button id="run">执行 <kbd>Ctrl+Enter</kbd></button>
+      <button id="sample">填入示例</button>
+      <span id="hint"></span>
+    </div>
+  </div>
+  <div id="right"><div class="meta">执行结果显示在这里</div></div>
+</div>
+<script src="./app.js"></script>
+</body>
+</html>

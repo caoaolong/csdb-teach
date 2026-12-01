@@ -1,3 +1,17 @@
 .codemap
 
 /build/
+
+# 构建产物
+*.o
+*.exe
+!tools/**/*.exe
+
+# 数据与运行时文件（保留 scripts/ 下的 SQL 模板）
+*.dbd
+*.dbi
+*.wal
+*.tmp
+*.csv
+!scripts/**/*.sql
+!tools/**/test/**/*.csv

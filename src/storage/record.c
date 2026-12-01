@@ -82,30 +82,71 @@ int db_free_pop(FILE *fp, int64_t *slot_out)
     return 0;
 }
 
-static void print_esc(const char *s)
-{
-    char e[256];
-    csv_escape(s, e, sizeof(e));
-    fputs(e, stdout);
-}
-
 void db_print_row(const student_t *r)
 {
-    printf("%lld,", (long long)r->id);
-    print_esc(r->student_no);
-    putchar(',');
-    print_esc(r->name);
-    putchar(',');
-    print_esc(r->gender);
-    printf(",%d,", (int)r->age);
-    print_esc(r->major);
-    putchar(',');
-    print_esc(r->grade);
-    putchar(',');
-    print_esc(r->course);
-    printf(",%d,", (int)r->score);
-    print_esc(r->email);
-    putchar(',');
-    print_esc(r->phone);
-    putchar('\n');
+    char buf[1024];
+    if (db_row_to_csv(r, buf, sizeof(buf)) == 0)
+    {
+        printf("%s\n", buf);
+    }
+}
+
+int db_row_to_csv(const student_t *r, char *out, size_t cap)
+{
+    char e[256];
+    int n = snprintf(out, cap, "%lld,", (long long)r->id);
+    if (n < 0 || (size_t)n >= cap)
+    {
+        return -1;
+    }
+    size_t pos = (size_t)n;
+    const char *texts[] = {r->student_no, r->name, r->gender, r->major,
+                           r->grade, r->course, r->email, r->phone};
+    /* 文本列输出顺序：sn,name,gender | major,grade,course | email,phone */
+    for (size_t i = 0; i < 3; i++)
+    {
+        csv_escape(texts[i], e, sizeof(e));
+        n = snprintf(out + pos, cap - pos, "%s,", e);
+        if (n < 0 || (size_t)n >= cap - pos)
+        {
+            return -1;
+        }
+        pos += (size_t)n;
+    }
+    n = snprintf(out + pos, cap - pos, "%d,", (int)r->age);
+    if (n < 0 || (size_t)n >= cap - pos)
+    {
+        return -1;
+    }
+    pos += (size_t)n;
+    for (size_t i = 3; i < 6; i++)
+    {
+        csv_escape(texts[i], e, sizeof(e));
+        n = snprintf(out + pos, cap - pos, "%s,", e);
+        if (n < 0 || (size_t)n >= cap - pos)
+        {
+            return -1;
+        }
+        pos += (size_t)n;
+    }
+    n = snprintf(out + pos, cap - pos, "%d,", (int)r->score);
+    if (n < 0 || (size_t)n >= cap - pos)
+    {
+        return -1;
+    }
+    pos += (size_t)n;
+    csv_escape(texts[6], e, sizeof(e));
+    n = snprintf(out + pos, cap - pos, "%s,", e);
+    if (n < 0 || (size_t)n >= cap - pos)
+    {
+        return -1;
+    }
+    pos += (size_t)n;
+    csv_escape(texts[7], e, sizeof(e));
+    n = snprintf(out + pos, cap - pos, "%s", e);
+    if (n < 0 || (size_t)n >= cap - pos)
+    {
+        return -1;
+    }
+    return 0;
 }
