@@ -27,6 +27,10 @@ int build_index(const char *db_path);
 
 int idx_lookup(const char *db_path, int64_t qid, int64_t *offset_out);
 
+/* 单条目删/插（调用前须已 lookup，索引新鲜） */
+int idx_remove(const char *db_path, int64_t qid); /* 1 删掉；0 本无；-1 无索引；-2 损坏 */
+int idx_insert(const char *db_path, int64_t qid, int64_t offset); /* 0 写入；1 已存在；-1 无索引；-2 损坏 */
+
 int idx_refresh(const char *db_path);
 
 #endif

@@ -75,11 +75,17 @@ int delete_db_row(const char *db_path, const char *id_str)
         fclose(fp);
         return 1;
     }
-    /* 删除行标志标记：只改 8 字节 id */
+    /* 写删除行标志并入空闲链 */
     int64_t tomb = TOMBSTONE_ID;
     if (fwrite(&tomb, sizeof(tomb), 1, fp) != 1)
     {
         perror("写入删除行标志失败");
+        fclose(fp);
+        return 1;
+    }
+    if (db_free_push(fp, target_off) != 0)
+    {
+        fprintf(stderr, "空闲链更新失败\n");
         fclose(fp);
         return 1;
     }
@@ -92,16 +98,26 @@ int delete_db_row(const char *db_path, const char *id_str)
     }
     fclose(fp);
 
-    if (build_index(db_path) != 0)
+    /* 索引减一（无索引则全量重建） */
+    int prc = idx_remove(db_path, qid);
+    if (prc == -1)
     {
-        fprintf(stderr, "数据已标记删除，但索引重建失败，请手动执行 index\n");
+        if (build_index(db_path) != 0)
+        {
+            fprintf(stderr, "数据已标记删除，但索引重建失败，请手动执行 index\n");
+            return 1;
+        }
+    }
+    else if (prc != 1)
+    {
+        fprintf(stderr, "索引与数据不一致，请重建索引\n");
         return 1;
     }
 
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
                         (t1.tv_nsec - t0.tv_nsec) / 1e6;
-    fprintf(stderr, "已删除 ID=%s (删除行标志标记，索引已重建)\n", id_str);
-    fprintf(stderr, "删除用时: %.3f ms (二分定位 + 删除行标志写 + 索引重建)\n", elapsed_ms);
+    fprintf(stderr, "已删除 ID=%s (删除行标志标记，索引已更新)\n", id_str);
+    fprintf(stderr, "删除用时: %.3f ms (二分定位 + 删除行标志写 + 索引更新)\n", elapsed_ms);
     return 0;
 }

@@ -157,22 +157,33 @@ int insert_db_row(const char *db_path, const char *csv_line)
         return 1;
     }
 
+    /* 空闲链优先；链空回退全表扫描（兼容老墓碑） */
     int64_t slot_off = -1;
-    student_t r;
-    for (uint64_t i = 0; i < hdr.row_count; i++)
+    int frc = db_free_pop(fp, &slot_off);
+    if (frc < 0)
     {
-        long long off = (long long)sizeof(db_header_t) +
-                        (long long)i * (long long)sizeof(student_t);
-        if (fseeko(fp, off, SEEK_SET) != 0 || fread(&r, sizeof(r), 1, fp) != 1)
+        fprintf(stderr, "空闲链读取失败\n");
+        fclose(fp);
+        return 1;
+    }
+    student_t r;
+    if (frc != 0)
+    {
+        for (uint64_t i = 0; i < hdr.row_count; i++)
         {
-            perror("读取记录失败");
-            fclose(fp);
-            return 1;
-        }
-        if (r.id <= 0)
-        {
-            slot_off = (int64_t)off; /* 第一个删除行标志槽位 */
-            break;
+            long long off = (long long)sizeof(db_header_t) +
+                            (long long)i * (long long)sizeof(student_t);
+            if (fseeko(fp, off, SEEK_SET) != 0 || fread(&r, sizeof(r), 1, fp) != 1)
+            {
+                perror("读取记录失败");
+                fclose(fp);
+                return 1;
+            }
+            if (r.id <= 0)
+            {
+                slot_off = (int64_t)off;
+                break;
+            }
         }
     }
 
@@ -207,10 +218,19 @@ int insert_db_row(const char *db_path, const char *csv_line)
     }
     fclose(fp);
 
-    /* 4. id/offset 变化，只刷头不够，必须重建索引 */
-    if (build_index(db_path) != 0)
+    /* 索引加一（无索引则全量重建） */
+    int prc = idx_insert(db_path, qid, write_off);
+    if (prc == -1)
     {
-        fprintf(stderr, "数据已写入，但索引重建失败，请手动执行 index\n");
+        if (build_index(db_path) != 0)
+        {
+            fprintf(stderr, "数据已写入，但索引重建失败，请手动执行 index\n");
+            return 1;
+        }
+    }
+    else if (prc != 0)
+    {
+        fprintf(stderr, "索引与数据不一致，请重建索引\n");
         return 1;
     }
 
@@ -219,7 +239,7 @@ int insert_db_row(const char *db_path, const char *csv_line)
                         (t1.tv_nsec - t0.tv_nsec) / 1e6;
     if (reused)
     {
-        fprintf(stderr, "已插入 ID=%lld (复用删除行标志槽位 offset=%lld，行数不变 %llu)\n",
+        fprintf(stderr, "已插入 ID=%lld (复用空闲槽位 offset=%lld，行数不变 %llu)\n",
                 (long long)qid, (long long)write_off,
                 (unsigned long long)old_count);
     }
@@ -230,7 +250,7 @@ int insert_db_row(const char *db_path, const char *csv_line)
                 (unsigned long long)old_count,
                 (unsigned long long)(old_count + 1));
     }
-    fprintf(stderr, "插入用时: %.3f ms (判重 + 写行 + 索引重建)\n", elapsed_ms);
+    fprintf(stderr, "插入用时: %.3f ms (判重 + 写行 + 索引更新)\n", elapsed_ms);
     return 0;
 
 missing:

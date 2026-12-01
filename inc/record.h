@@ -27,7 +27,7 @@ typedef struct
     uint32_t version;
     uint32_t row_size;
     uint64_t row_count;
-    uint64_t reserved;
+    uint64_t free_head;
 } db_header_t;
 
 typedef struct
@@ -50,6 +50,13 @@ long long db_row_offset(uint64_t rid, uint32_t row_size);
 
 /* 读并校验文件头，成功返回 0 */
 int db_read_header(FILE *fp, db_header_t *out);
+
+/* 空闲槽位链：头指针存文件头 free_head，链指针存槽位 [8,16) */
+#define FREE_NEXT_OFF ((long long)offsetof(student_t, student_no))
+
+/* 头指针入链/出链（内部 seek；出链空返回 1） */
+int db_free_push(FILE *fp, int64_t slot_off);
+int db_free_pop(FILE *fp, int64_t *slot_out);
 
 /* 按 CSV 列序打印一行（文本列做转义），供 query 输出 */
 void db_print_row(const student_t *r);

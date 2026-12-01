@@ -66,7 +66,7 @@ int import_csv(const char *csv_path, const char *db_path)
     hdr.version = DB_VERSION;
     hdr.row_size = (uint32_t)sizeof(student_t);
     hdr.row_count = 0;
-    hdr.reserved = 0;
+    hdr.free_head = 0;
     if (fwrite(&hdr, sizeof(hdr), 1, out) != 1)
     {
         perror("写入文件头失败");

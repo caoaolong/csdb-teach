@@ -65,6 +65,10 @@ static void idx_fill_header(idx_header_t *h, int64_t db_size, int64_t db_mtime, 
     h->count = count;
 }
 
+/* 读入整份索引并校验（调用方 free） */
+static int idx_load(const char *idx_path, idx_header_t *hdr_out,
+                    idx_entry_t **arr_out, size_t *cnt_out);
+
 int build_index(const char *db_path)
 {
     struct timespec t0, t1;
@@ -198,12 +202,63 @@ int idx_lookup(const char *db_path, int64_t qid, int64_t *offset_out)
 {
     char idx_path[PATH_CAP];
     derive_dbi_path(db_path, idx_path, sizeof(idx_path));
-    FILE *idx = (idx_path[0] != '\0') ? fopen(idx_path, "rb") : NULL;
-    if (idx == NULL)
+    if (idx_path[0] == '\0')
     {
-        return -1; /* 无索引文件：调用方重建或回退扫描 */
+        return -1;
     }
 
+    /* 读入校验走公共函数 */
+    idx_header_t hdr;
+    idx_entry_t *arr = NULL;
+    size_t cnt = 0;
+    int rc = idx_load(idx_path, &hdr, &arr, &cnt);
+    if (rc != 0)
+    {
+        return rc;
+    }
+
+    /* 过期检测：数据文件变化后索引不可信 */
+    struct stat st;
+    if (stat(db_path, &st) == 0)
+    {
+        if ((int64_t)st.st_size != hdr.db_size || (int64_t)st.st_mtime != hdr.db_mtime)
+        {
+            free(arr);
+            return -1;
+        }
+    }
+
+    size_t lo = 0, hi = cnt;
+    while (lo < hi)
+    {
+        size_t mid = lo + (hi - lo) / 2;
+        if (arr[mid].id < qid)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    int found = (lo < cnt && arr[lo].id == qid);
+    if (found)
+    {
+        *offset_out = arr[lo].offset;
+    }
+    free(arr);
+    return found ? 1 : 0;
+}
+
+/* 读入整份索引并校验（调用方 free） */
+static int idx_load(const char *idx_path, idx_header_t *hdr_out,
+                    idx_entry_t **arr_out, size_t *cnt_out)
+{
+    FILE *idx = fopen(idx_path, "rb");
+    if (idx == NULL)
+    {
+        return -1;
+    }
     if (fseeko(idx, 0, SEEK_END) != 0)
     {
         perror("索引 seek 失败");
@@ -244,18 +299,6 @@ int idx_lookup(const char *db_path, int64_t qid, int64_t *offset_out)
         fclose(idx);
         return -2;
     }
-
-    /* 过期检测：数据文件变化后索引不可信 */
-    struct stat st;
-    if (stat(db_path, &st) == 0)
-    {
-        if ((int64_t)st.st_size != hdr.db_size || (int64_t)st.st_mtime != hdr.db_mtime)
-        {
-            fclose(idx);
-            return -1;
-        }
-    }
-
     idx_entry_t *arr = NULL;
     if (cnt > 0)
     {
@@ -275,7 +318,81 @@ int idx_lookup(const char *db_path, int64_t qid, int64_t *offset_out)
         }
     }
     fclose(idx);
+    *hdr_out = hdr;
+    *arr_out = arr;
+    *cnt_out = cnt;
+    return 0;
+}
 
+/* 原子回写整份索引（指纹取当前数据文件） */
+static int idx_store(const char *idx_path, const char *db_path,
+                     const idx_entry_t *arr, size_t cnt)
+{
+    struct stat st;
+    if (stat(db_path, &st) != 0)
+    {
+        perror("stat 数据文件失败");
+        return -1;
+    }
+    char tmp_path[TMP_CAP];
+    if (make_tmp_path(idx_path, tmp_path, sizeof(tmp_path)) != 0)
+    {
+        fprintf(stderr, "路径过长\n");
+        return -1;
+    }
+    FILE *out = fopen(tmp_path, "wb");
+    if (out == NULL)
+    {
+        perror("创建索引文件失败");
+        return -1;
+    }
+    idx_header_t hdr;
+    idx_fill_header(&hdr, (int64_t)st.st_size, (int64_t)st.st_mtime, (uint64_t)cnt);
+    if (fwrite(&hdr, sizeof(hdr), 1, out) != 1)
+    {
+        perror("写入索引头失败");
+        fclose(out);
+        remove(tmp_path);
+        return -1;
+    }
+    if (cnt > 0 && fwrite(arr, sizeof(idx_entry_t), cnt, out) != cnt)
+    {
+        perror("写入索引文件失败");
+        fclose(out);
+        remove(tmp_path);
+        return -1;
+    }
+    fflush(out);
+    if (file_fsync(out) != 0)
+    {
+        perror("索引 fsync 失败(继续尝试替换)");
+    }
+    fclose(out);
+    if (file_replace(tmp_path, idx_path) != 0)
+    {
+        perror("索引原子替换失败");
+        remove(tmp_path);
+        return -1;
+    }
+    return 0;
+}
+
+int idx_remove(const char *db_path, int64_t qid)
+{
+    char idx_path[PATH_CAP];
+    derive_dbi_path(db_path, idx_path, sizeof(idx_path));
+    if (idx_path[0] == '\0')
+    {
+        return -1;
+    }
+    idx_header_t hdr;
+    idx_entry_t *arr = NULL;
+    size_t cnt = 0;
+    int rc = idx_load(idx_path, &hdr, &arr, &cnt);
+    if (rc != 0)
+    {
+        return rc;
+    }
     size_t lo = 0, hi = cnt;
     while (lo < hi)
     {
@@ -289,13 +406,67 @@ int idx_lookup(const char *db_path, int64_t qid, int64_t *offset_out)
             hi = mid;
         }
     }
-    int found = (lo < cnt && arr[lo].id == qid);
-    if (found)
+    if (lo >= cnt || arr[lo].id != qid)
     {
-        *offset_out = arr[lo].offset;
+        free(arr);
+        return 0;
     }
+    memmove(&arr[lo], &arr[lo + 1], (cnt - lo - 1) * sizeof(*arr));
+    cnt--;
+    rc = idx_store(idx_path, db_path, arr, cnt);
     free(arr);
-    return found ? 1 : 0;
+    return (rc == 0) ? 1 : -1;
+}
+
+int idx_insert(const char *db_path, int64_t qid, int64_t offset)
+{
+    char idx_path[PATH_CAP];
+    derive_dbi_path(db_path, idx_path, sizeof(idx_path));
+    if (idx_path[0] == '\0')
+    {
+        return -1;
+    }
+    idx_header_t hdr;
+    idx_entry_t *arr = NULL;
+    size_t cnt = 0;
+    int rc = idx_load(idx_path, &hdr, &arr, &cnt);
+    if (rc != 0)
+    {
+        return rc;
+    }
+    size_t lo = 0, hi = cnt;
+    while (lo < hi)
+    {
+        size_t mid = lo + (hi - lo) / 2;
+        if (arr[mid].id < qid)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    if (lo < cnt && arr[lo].id == qid)
+    {
+        free(arr);
+        return 1;
+    }
+    idx_entry_t *grown = (idx_entry_t *)realloc(arr, (cnt + 1) * sizeof(*arr));
+    if (grown == NULL)
+    {
+        fprintf(stderr, "内存分配失败\n");
+        free(arr);
+        return -1;
+    }
+    arr = grown;
+    memmove(&arr[lo + 1], &arr[lo], (cnt - lo) * sizeof(*arr));
+    arr[lo].id = qid;
+    arr[lo].offset = offset;
+    cnt++;
+    rc = idx_store(idx_path, db_path, arr, cnt);
+    free(arr);
+    return (rc == 0) ? 0 : -1;
 }
 
 int idx_refresh(const char *db_path)
