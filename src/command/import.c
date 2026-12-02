@@ -7,6 +7,7 @@
 
 #include "engine.h"
 #include "import.h"
+#include "pager.h"
 #include "record.h"
 
 /* 期望列（按 CSV 列序无关，靠表头名定位） */
@@ -52,26 +53,28 @@ int import_csv(const char *csv_path, const char *db_path)
         fclose(fp);
         return 1;
     }
-    FILE *out = fopen(tmp_path, "wb");
-    if (!out)
+
+    pager_t *pg = pager_create(tmp_path);
+    if (pg == NULL)
     {
-        perror("创建临时文件失败");
+        perror("创建临时库失败");
         fclose(fp);
         return 1;
     }
 
     /* 先占位头，行数扫完再回填 */
     db_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
     memcpy(hdr.magic, DB_MAGIC, DB_MAGIC_LEN);
     hdr.version = DB_VERSION;
     hdr.row_size = (uint32_t)sizeof(student_t);
     hdr.row_count = 0;
     hdr.free_head = 0;
-    if (fwrite(&hdr, sizeof(hdr), 1, out) != 1)
+    if (db_header_store(pg, &hdr) != 0)
     {
-        perror("写入文件头失败");
+        fprintf(stderr, "写入文件头失败\n");
+        pager_close(pg);
         fclose(fp);
-        fclose(out);
         remove(tmp_path);
         return 1;
     }
@@ -120,7 +123,7 @@ int import_csv(const char *csv_path, const char *db_path)
                     fprintf(stderr, "表头缺少列: %s\n", WANT[k]);
                     free(line);
                     fclose(fp);
-                    fclose(out);
+                    pager_close(pg);
                     remove(tmp_path);
                     return 1;
                 }
@@ -185,12 +188,14 @@ int import_csv(const char *csv_path, const char *db_path)
         {
             set_text(r.phone, sizeof(r.phone), v);
         }
-        if (fwrite(&r, sizeof(r), 1, out) != 1)
+
+        long long off = db_row_offset(count, sizeof(student_t));
+        if (off < 0 || pager_write(pg, off, &r, sizeof(r)) != 0)
         {
-            perror("写入记录失败");
+            fprintf(stderr, "写入记录失败\n");
             free(line);
             fclose(fp);
-            fclose(out);
+            pager_close(pg);
             remove(tmp_path);
             return 1;
         }
@@ -201,16 +206,14 @@ int import_csv(const char *csv_path, const char *db_path)
 
     /* 回填行数 */
     hdr.row_count = count;
-    if (fseeko(out, 0, SEEK_SET) != 0 || fwrite(&hdr, sizeof(hdr), 1, out) != 1)
+    if (db_header_store(pg, &hdr) != 0 || pager_flush(pg) != 0)
     {
-        perror("回填文件头失败");
-        fclose(out);
+        fprintf(stderr, "回填文件头失败\n");
+        pager_close(pg);
         remove(tmp_path);
         return 1;
     }
-    fflush(out);
-    file_fsync(out);
-    fclose(out);
+    pager_close(pg);
 
     if (file_replace(tmp_path, db_path) != 0)
     {
@@ -222,8 +225,9 @@ int import_csv(const char *csv_path, const char *db_path)
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
                         (t1.tv_nsec - t0.tv_nsec) / 1e6;
-    fprintf(stderr, "已导入: %s (共 %llu 行, 每行 %u 字节)\n",
-            db_path, (unsigned long long)count, (unsigned)sizeof(student_t));
+    fprintf(stderr, "已导入: %s (共 %llu 行, 每行 %u 字节, 页大小 %u)\n",
+            db_path, (unsigned long long)count, (unsigned)sizeof(student_t),
+            (unsigned)PAGE_SIZE);
     fprintf(stderr, "导入用时: %.3f ms\n", elapsed_ms);
     return 0;
 }

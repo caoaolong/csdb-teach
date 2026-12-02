@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
 import { CsdbHttpClient } from './client.js';
-import { runRepl } from './repl.js';
+import { runRepl, runSqlBatch } from './repl.js';
 
 const program = new Command();
 
@@ -12,7 +12,8 @@ program
   .helpOption('--help', '显示帮助')
   .option('-h, --host <host>', '后端主机', '127.0.0.1')
   .option('-P, --port <n>', '后端端口', '18080')
-  .action(async (opts: { host: string; port: string }) => {
+  .option('-e, --execute <sql>', '执行 SQL 后退出（可多条，以 ; 分隔）')
+  .action(async (opts: { host: string; port: string; execute?: string }) => {
     const port = Number(opts.port);
     if (!Number.isInteger(port) || port <= 0 || port > 65535) {
       console.error(`错误: 非法端口 ${opts.port}`);
@@ -34,6 +35,11 @@ program
           `请先启动: csdbm <dbd> --serve ${port}`,
       );
       process.exit(1);
+    }
+
+    if (opts.execute !== undefined) {
+      const ok = await runSqlBatch(client, opts.execute);
+      process.exit(ok ? 0 : 1);
     }
 
     console.log(`Connected to csdb at ${opts.host}:${port}`);

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L /* fseeko 需要 */
 
+#include <stdio.h>
 #include <string.h>
 
 #include "engine.h"
@@ -9,10 +10,42 @@ _Static_assert(sizeof(db_header_t) == 32, "db_header_t must be 32 bytes");
 _Static_assert(sizeof(student_t) == 280, "student_t must be 280 bytes");
 _Static_assert((size_t)FREE_NEXT_OFF + sizeof(int64_t) <= sizeof(student_t),
                "free link must fit in a row");
+_Static_assert(PAGE_SIZE / 280u >= 1u, "page must hold at least one student row");
+
+uint32_t db_rows_per_page(uint32_t row_size)
+{
+    if (row_size == 0 || row_size > PAGE_SIZE)
+    {
+        return 0;
+    }
+    return PAGE_SIZE / row_size;
+}
 
 long long db_row_offset(uint64_t rid, uint32_t row_size)
 {
-    return (long long)(sizeof(db_header_t) + rid * (uint64_t)row_size);
+    uint32_t rpp = db_rows_per_page(row_size);
+    if (rpp == 0)
+    {
+        return -1;
+    }
+    uint64_t page = 1ull + rid / rpp;
+    uint64_t slot = rid % rpp;
+    return (long long)(page * (uint64_t)PAGE_SIZE + slot * (uint64_t)row_size);
+}
+
+long long db_file_size_for_rows(uint64_t row_count, uint32_t row_size)
+{
+    uint32_t rpp = db_rows_per_page(row_size);
+    if (rpp == 0)
+    {
+        return -1;
+    }
+    if (row_count == 0)
+    {
+        return (long long)PAGE_SIZE;
+    }
+    uint64_t data_pages = (row_count + rpp - 1) / rpp;
+    return (long long)((1ull + data_pages) * (uint64_t)PAGE_SIZE);
 }
 
 int db_read_header(FILE *fp, db_header_t *out)
@@ -28,33 +61,46 @@ int db_read_header(FILE *fp, db_header_t *out)
     return 0;
 }
 
-/* 槽位入链：链指针写槽位 [8,16)，头指针指向本槽 */
-int db_free_push(FILE *fp, int64_t slot_off)
+int db_header_load(pager_t *pg, db_header_t *out)
 {
-    db_header_t hdr;
-    if (fseeko(fp, 0, SEEK_SET) != 0 || db_read_header(fp, &hdr) != 0)
+    if (pager_read(pg, 0, out, sizeof(*out)) != 0)
     {
         return -1;
     }
-    int64_t head = (int64_t)hdr.free_head;
-    if (fseeko(fp, slot_off + FREE_NEXT_OFF, SEEK_SET) != 0 ||
-        fwrite(&head, sizeof(head), 1, fp) != 1)
-    {
-        return -1;
-    }
-    hdr.free_head = (uint64_t)slot_off;
-    if (fseeko(fp, 0, SEEK_SET) != 0 || fwrite(&hdr, sizeof(hdr), 1, fp) != 1)
+    if (memcmp(out->magic, DB_MAGIC, DB_MAGIC_LEN) != 0 || out->version != DB_VERSION)
     {
         return -1;
     }
     return 0;
 }
 
-/* 头指针出链：返回槽位偏移；空链返回 1 */
-int db_free_pop(FILE *fp, int64_t *slot_out)
+int db_header_store(pager_t *pg, const db_header_t *hdr)
+{
+    return pager_write(pg, 0, hdr, sizeof(*hdr));
+}
+
+/* 槽位入链：链指针写槽位 [8,16)，头指针指向本槽 */
+int db_free_push(pager_t *pg, int64_t slot_off)
 {
     db_header_t hdr;
-    if (fseeko(fp, 0, SEEK_SET) != 0 || db_read_header(fp, &hdr) != 0)
+    if (db_header_load(pg, &hdr) != 0)
+    {
+        return -1;
+    }
+    int64_t head = (int64_t)hdr.free_head;
+    if (pager_write(pg, slot_off + FREE_NEXT_OFF, &head, sizeof(head)) != 0)
+    {
+        return -1;
+    }
+    hdr.free_head = (uint64_t)slot_off;
+    return db_header_store(pg, &hdr);
+}
+
+/* 头指针出链：返回槽位偏移；空链返回 1 */
+int db_free_pop(pager_t *pg, int64_t *slot_out)
+{
+    db_header_t hdr;
+    if (db_header_load(pg, &hdr) != 0)
     {
         return -1;
     }
@@ -63,18 +109,17 @@ int db_free_pop(FILE *fp, int64_t *slot_out)
         return 1;
     }
     int64_t slot = (int64_t)hdr.free_head;
-    if (slot < (int64_t)sizeof(db_header_t))
+    if (slot < (int64_t)PAGE_SIZE)
     {
         return -1;
     }
     int64_t next = 0;
-    if (fseeko(fp, slot + FREE_NEXT_OFF, SEEK_SET) != 0 ||
-        fread(&next, sizeof(next), 1, fp) != 1)
+    if (pager_read(pg, slot + FREE_NEXT_OFF, &next, sizeof(next)) != 0)
     {
         return -1;
     }
     hdr.free_head = (uint64_t)next;
-    if (fseeko(fp, 0, SEEK_SET) != 0 || fwrite(&hdr, sizeof(hdr), 1, fp) != 1)
+    if (db_header_store(pg, &hdr) != 0)
     {
         return -1;
     }

@@ -8,12 +8,38 @@ import type { Buffer } from 'node:buffer';
  * 这里一律按 LE 解码。换大端机器需同步两边（教学暂不处理）。
  */
 
-export const DBD_MAGIC = 'CSDBD001';
+export const DBD_MAGIC = 'CSDBD002';
 export const DBI_MAGIC = 'CSDBIDX1';
 export const DBD_HEADER_SIZE = 32;
 export const DBD_ROW_SIZE = 280;
+export const PAGE_SIZE = 4096;
 export const DBI_HEADER_SIZE = 32;
 export const DBI_ENTRY_SIZE = 16;
+
+/** 每页可容纳完整行数（行不跨页） */
+export function rowsPerPage(rowSize: number = DBD_ROW_SIZE): number {
+  return Math.floor(PAGE_SIZE / rowSize);
+}
+
+/** 第 rid 行首字节偏移（数据从 page 1 起） */
+export function rowOffset(rid: number, rowSize: number = DBD_ROW_SIZE): number {
+  const rpp = rowsPerPage(rowSize);
+  const page = 1 + Math.floor(rid / rpp);
+  const slot = rid % rpp;
+  return page * PAGE_SIZE + slot * rowSize;
+}
+
+/** 绝对偏移 → 行号；非法返回 -1 */
+export function offsetToRid(off: bigint, rowSize: number = DBD_ROW_SIZE): number {
+  if (off < BigInt(PAGE_SIZE)) return -1;
+  const rpp = BigInt(rowsPerPage(rowSize));
+  const page = off / BigInt(PAGE_SIZE);
+  const pageOff = off % BigInt(PAGE_SIZE);
+  if (pageOff % BigInt(rowSize) !== 0n) return -1;
+  const slot = pageOff / BigInt(rowSize);
+  if (slot >= rpp) return -1;
+  return Number((page - 1n) * rpp + slot);
+}
 
 export type FileKind = 'dbd' | 'dbi' | 'unknown';
 
@@ -79,10 +105,10 @@ export function freeChain(buf: Buffer): number[] {
     const key = off.toString();
     if (seen.has(key)) break;
     seen.add(key);
-    const rid = Number((off - BigInt(DBD_HEADER_SIZE)) / BigInt(h.rowSize));
+    const rid = offsetToRid(off, h.rowSize);
     if (!Number.isInteger(rid) || rid < 0 || rid >= total) break;
     out.push(rid);
-    const base = DBD_HEADER_SIZE + rid * h.rowSize;
+    const base = rowOffset(rid, h.rowSize);
     if (base + DBD_ROW_SIZE > buf.length) break;
     off = parseFreeNext(buf, base);
   }
@@ -134,7 +160,7 @@ export function cstr(buf: Buffer, off: number, len: number): string {
 
 export function parseDbdRow(buf: Buffer, index: number, rowSize: number = DBD_ROW_SIZE): StudentRow {
   if (index < 0) throw new RangeError(`行号越界: ${index}`);
-  const base = DBD_HEADER_SIZE + index * rowSize;
+  const base = rowOffset(index, rowSize);
   if (base + rowSize > buf.length) throw new RangeError(`行 #${index} 越界（文件 ${buf.length} 字节）`);
   const dv = new DataView(buf.buffer, buf.byteOffset + base, rowSize);
   return {

@@ -5,9 +5,11 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define DB_MAGIC "CSDBD001"
+#include "pager.h"
+
+#define DB_MAGIC "CSDBD002"
 #define DB_MAGIC_LEN 8
-#define DB_VERSION 1u
+#define DB_VERSION 2u
 
 /* 删除行标志哨兵：id <= 0 的行视为已删除（真实 id 从 1 开始） */
 #define TOMBSTONE_ID ((int64_t)-1)
@@ -27,7 +29,7 @@ typedef struct
     uint32_t version;
     uint32_t row_size;
     uint64_t row_count;
-    uint64_t free_head;
+    uint64_t free_head; /* 空闲槽绝对文件偏移；0 表示空 */
 } db_header_t;
 
 typedef struct
@@ -45,18 +47,27 @@ typedef struct
     char phone[PHONE_LEN];   /* 248 */
 } student_t;                 /* 共 280 字节 */
 
-/* 第 rid 行首字节偏移（rid 从 0 起） */
+/* 每页可容纳完整行数（行不跨页） */
+uint32_t db_rows_per_page(uint32_t row_size);
+
+/* 第 rid 行首字节偏移（rid 从 0 起；数据从 page 1 起） */
 long long db_row_offset(uint64_t rid, uint32_t row_size);
 
-/* 读并校验文件头，成功返回 0 */
+/* 容纳 row_count 行所需文件字节数（页对齐） */
+long long db_file_size_for_rows(uint64_t row_count, uint32_t row_size);
+
+/* 读并校验文件头（FILE*，供 index/WAL 等仍直接开文件的路径） */
 int db_read_header(FILE *fp, db_header_t *out);
+
+/* 经 Pager 读写页 0 上的文件头 */
+int db_header_load(pager_t *pg, db_header_t *out);
+int db_header_store(pager_t *pg, const db_header_t *hdr);
 
 /* 空闲槽位链：头指针存文件头 free_head，链指针存槽位 [8,16) */
 #define FREE_NEXT_OFF ((long long)offsetof(student_t, student_no))
 
-/* 头指针入链/出链（内部 seek；出链空返回 1） */
-int db_free_push(FILE *fp, int64_t slot_off);
-int db_free_pop(FILE *fp, int64_t *slot_out);
+int db_free_push(pager_t *pg, int64_t slot_off);
+int db_free_pop(pager_t *pg, int64_t *slot_out);
 
 /* 按 CSV 列序打印一行（文本列做转义），供 query 输出 */
 void db_print_row(const student_t *r);

@@ -181,7 +181,7 @@ static int parse_where_id(lexer_t *lx, char *idbuf, size_t cap)
 
 static int parse_select(lexer_t *lx, stmt_t *out)
 {
-    /* SELECT * FROM students WHERE id = N */
+    /* SELECT * FROM students [WHERE id = N] */
     lex_next(lx);
     if (lx->kind != T_STAR)
     {
@@ -201,6 +201,11 @@ static int parse_select(lexer_t *lx, stmt_t *out)
         return 1;
     }
     lex_next(lx);
+    /* 无 WHERE：全表；有 WHERE：仅 id = N */
+    if (lx->kind == T_EOF || lx->kind == T_SEMI)
+    {
+        return stmt_parse_query_all(out);
+    }
     char idbuf[64];
     if (parse_where_id(lx, idbuf, sizeof(idbuf)) != 0)
     {

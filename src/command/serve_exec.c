@@ -193,7 +193,7 @@ char *sql_exec_json(const char *db_path, const char *sql)
     memset(&st, 0, sizeof(st));
     if (sql_parse(sql, &st) != 0)
     {
-        return json_err("SQL 解析失败（只支持 SELECT * / INSERT / UPDATE / DELETE / SHOW，WHERE id = N）");
+        return json_err("SQL 解析失败（只支持 SELECT * [WHERE id = N] / INSERT / UPDATE / DELETE / SHOW）");
     }
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -207,7 +207,7 @@ char *sql_exec_json(const char *db_path, const char *sql)
         int rc = exec_query_cb(db_path, &st, t0, collect_row, &r);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-        if (rc == 1)
+        if (rc == 1 && st.has_where)
         {
             free(r.buf);
             return json_err("未找到该 ID 的行");

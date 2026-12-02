@@ -16,12 +16,18 @@ node dist/cli.js
 # 或
 node dist/cli.js -h 127.0.0.1 -P 18080
 
+# 一次性执行（不进 REPL）
+node dist/cli.js -e "SHOW TABLES;"
+node dist/cli.js -e "SELECT * FROM students WHERE id = 1;"
+
 npm link   # 可选：全局命令 csdb-client
 ```
 
 需要 Node.js >= 18。
 
 ## 用法
+
+交互：
 
 ```
 csdb> SELECT * FROM students WHERE id = 1;
@@ -35,7 +41,8 @@ csdb> exit
 
 | 操作 | 说明 |
 |------|------|
-| `;` | 结束并执行语句（支持多行） |
+| `-e, --execute <sql>` | 执行后退出；可多条，以 `;` 分隔；末尾分号可省略 |
+| `;` | REPL 中结束并执行语句（支持多行） |
 | `exit` / `quit` / `\q` | 退出 |
 | `Ctrl+C` | 清空当前缓冲；空缓冲再按一次退出 |
 | `Ctrl+D` | 退出 |

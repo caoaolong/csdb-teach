@@ -10,6 +10,7 @@
 #include "engine.h"
 #include "exec.h"
 #include "index.h"
+#include "pager.h"
 #include "record.h"
 #include "stmt.h"
 #include "wal.h"
@@ -50,9 +51,59 @@ static void emit_row(const student_t *r, exec_row_cb cb, void *ctx)
     db_print_row(r);
 }
 
+int exec_scan_all_cb(const char *db_path, const stmt_t *st, struct timespec t0,
+                     exec_row_cb cb, void *ctx)
+{
+    (void)st;
+    pager_t *pg = pager_open(db_path, 0);
+    if (pg == NULL)
+    {
+        perror("打开文件失败");
+        return -2;
+    }
+    db_header_t hdr;
+    if (db_header_load(pg, &hdr) != 0 || hdr.row_size != sizeof(student_t))
+    {
+        fprintf(stderr, "不是 CSDB 数据文件或版本不支持: %s\n", db_path);
+        pager_close(pg);
+        return -2;
+    }
+
+    student_t r;
+    for (uint64_t i = 0; i < hdr.row_count; i++)
+    {
+        long long off = db_row_offset(i, hdr.row_size);
+        if (off < 0 || pager_read(pg, off, &r, sizeof(r)) != 0)
+        {
+            fprintf(stderr, "读取记录失败\n");
+            pager_close(pg);
+            return -2;
+        }
+        /* 跳过墓碑 */
+        if (r.id <= 0)
+        {
+            continue;
+        }
+        emit_row(&r, cb, ctx);
+    }
+    pager_close(pg);
+
+    struct timespec t1;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
+                        (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    fprintf(stderr, "查询用时: %.3f ms (全表扫描)\n", elapsed_ms);
+    return 0;
+}
+
 int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
                   exec_row_cb cb, void *ctx)
 {
+    if (!st->has_where)
+    {
+        return exec_scan_all_cb(db_path, st, t0, cb, ctx);
+    }
+
     int64_t target_off = -1;
     int rc = locate(db_path, st->qid, &target_off);
     if (rc == -1)
@@ -74,33 +125,27 @@ int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
         return 1;
     }
 
-    FILE *fp = fopen(db_path, "rb");
-    if (fp == NULL)
+    pager_t *pg = pager_open(db_path, 0);
+    if (pg == NULL)
     {
         perror("打开文件失败");
         return -2;
     }
     db_header_t hdr;
-    if (db_read_header(fp, &hdr) != 0 || hdr.row_size != sizeof(student_t))
+    if (db_header_load(pg, &hdr) != 0 || hdr.row_size != sizeof(student_t))
     {
         fprintf(stderr, "不是 CSDB 数据文件或版本不支持: %s\n", db_path);
-        fclose(fp);
-        return -2;
-    }
-    if (fseeko(fp, target_off, SEEK_SET) != 0)
-    {
-        perror("数据文件 seek 失败");
-        fclose(fp);
+        pager_close(pg);
         return -2;
     }
     student_t r;
-    if (fread(&r, sizeof(r), 1, fp) != 1)
+    if (pager_read(pg, target_off, &r, sizeof(r)) != 0)
     {
-        perror("读取记录失败");
-        fclose(fp);
+        fprintf(stderr, "读取记录失败\n");
+        pager_close(pg);
         return -2;
     }
-    fclose(fp);
+    pager_close(pg);
 
     /* 回验行 id */
     if (r.id != st->qid)
@@ -121,17 +166,17 @@ int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
 int exec_scan_cb(const char *db_path, const stmt_t *st, struct timespec t0,
                  exec_row_cb cb, void *ctx)
 {
-    FILE *fp = fopen(db_path, "rb");
-    if (fp == NULL)
+    pager_t *pg = pager_open(db_path, 0);
+    if (pg == NULL)
     {
         perror("打开文件失败");
         return -2;
     }
     db_header_t hdr;
-    if (db_read_header(fp, &hdr) != 0 || hdr.row_size != sizeof(student_t))
+    if (db_header_load(pg, &hdr) != 0 || hdr.row_size != sizeof(student_t))
     {
         fprintf(stderr, "不是 CSDB 数据文件或版本不支持: %s\n", db_path);
-        fclose(fp);
+        pager_close(pg);
         return -2;
     }
 
@@ -139,10 +184,11 @@ int exec_scan_cb(const char *db_path, const stmt_t *st, struct timespec t0,
     int found = 0;
     for (uint64_t i = 0; i < hdr.row_count; i++)
     {
-        if (fread(&r, sizeof(r), 1, fp) != 1)
+        long long off = db_row_offset(i, hdr.row_size);
+        if (off < 0 || pager_read(pg, off, &r, sizeof(r)) != 0)
         {
-            perror("读取记录失败");
-            fclose(fp);
+            fprintf(stderr, "读取记录失败\n");
+            pager_close(pg);
             return -2;
         }
         /* 跳过墓碑 */
@@ -157,7 +203,7 @@ int exec_scan_cb(const char *db_path, const stmt_t *st, struct timespec t0,
             break;
         }
     }
-    fclose(fp);
+    pager_close(pg);
 
     struct timespec t1;
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -193,32 +239,21 @@ int exec_update(const char *db_path, const stmt_t *st)
     {
         return -2;
     }
-    FILE *fp = fopen(db_path, "r+b");
-    if (fp == NULL)
+    pager_t *pg = pager_open(db_path, 1);
+    if (pg == NULL)
     {
         perror("打开文件失败");
         return -2;
     }
-    if (fseeko(fp, target_off + (long long)st->assign.off, SEEK_SET) != 0)
+    if (pager_write(pg, target_off + (long long)st->assign.off,
+                    st->assign.val, st->assign.size) != 0 ||
+        pager_flush(pg) != 0)
     {
-        perror("数据文件 seek 失败");
-        fclose(fp);
+        fprintf(stderr, "写入记录失败\n");
+        pager_close(pg);
         return -2;
     }
-    if (fwrite(st->assign.val, st->assign.size, 1, fp) != 1)
-    {
-        perror("写入记录失败");
-        fclose(fp);
-        return -2;
-    }
-    fflush(fp);
-    if (file_fsync(fp) != 0)
-    {
-        perror("数据 fsync 失败");
-        fclose(fp);
-        return -2;
-    }
-    fclose(fp);
+    pager_close(pg);
     if (wal_checkpoint(db_path) != 0)
     {
         return -2;
@@ -247,38 +282,32 @@ int exec_delete(const char *db_path, const stmt_t *st)
         return -1;
     }
 
-    FILE *fp = fopen(db_path, "r+b");
-    if (fp == NULL)
+    pager_t *pg = pager_open(db_path, 1);
+    if (pg == NULL)
     {
         perror("打开文件失败");
         return -2;
     }
-    if (fseeko(fp, target_off, SEEK_SET) != 0)
-    {
-        perror("数据文件 seek 失败");
-        fclose(fp);
-        return -2;
-    }
     student_t r;
-    if (fread(&r, sizeof(r), 1, fp) != 1)
+    if (pager_read(pg, target_off, &r, sizeof(r)) != 0)
     {
-        perror("读取记录失败");
-        fclose(fp);
+        fprintf(stderr, "读取记录失败\n");
+        pager_close(pg);
         return -2;
     }
     /* 回验行 id */
     if (r.id != st->qid)
     {
         fprintf(stderr, "索引与数据不一致，请重建索引\n");
-        fclose(fp);
+        pager_close(pg);
         return 1;
     }
     /* 先读旧链头，WAL 记预期值 */
     db_header_t pre;
-    if (fseeko(fp, 0, SEEK_SET) != 0 || db_read_header(fp, &pre) != 0)
+    if (db_header_load(pg, &pre) != 0)
     {
         fprintf(stderr, "读取文件头失败\n");
-        fclose(fp);
+        pager_close(pg);
         return -2;
     }
     int64_t tomb = TOMBSTONE_ID;
@@ -289,36 +318,29 @@ int exec_delete(const char *db_path, const stmt_t *st)
         wal_cell(db_path, target_off + FREE_NEXT_OFF, &old_head, sizeof(old_head)) != 0 ||
         wal_head(db_path, &post) != 0)
     {
-        fclose(fp);
-        return -2;
-    }
-    if (fseeko(fp, target_off, SEEK_SET) != 0)
-    {
-        perror("数据文件 seek 失败");
-        fclose(fp);
+        pager_close(pg);
         return -2;
     }
     /* 写墓碑并入空闲链 */
-    if (fwrite(&tomb, sizeof(tomb), 1, fp) != 1)
+    if (pager_write(pg, target_off, &tomb, sizeof(tomb)) != 0)
     {
-        perror("写入墓碑失败");
-        fclose(fp);
+        fprintf(stderr, "写入墓碑失败\n");
+        pager_close(pg);
         return -2;
     }
-    if (db_free_push(fp, target_off) != 0)
+    if (db_free_push(pg, target_off) != 0)
     {
         fprintf(stderr, "空闲链更新失败\n");
-        fclose(fp);
+        pager_close(pg);
         return -2;
     }
-    fflush(fp);
-    if (file_fsync(fp) != 0)
+    if (pager_flush(pg) != 0)
     {
-        perror("数据 fsync 失败");
-        fclose(fp);
+        fprintf(stderr, "数据 fsync 失败\n");
+        pager_close(pg);
         return -2;
     }
-    fclose(fp);
+    pager_close(pg);
     if (wal_checkpoint(db_path) != 0)
     {
         return -2;
@@ -359,43 +381,36 @@ int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
         }
     }
 
-    FILE *fp = fopen(db_path, "r+b");
-    if (fp == NULL)
+    pager_t *pg = pager_open(db_path, 1);
+    if (pg == NULL)
     {
         perror("打开文件失败");
         return -2;
     }
     db_header_t hdr;
-    if (fseeko(fp, 0, SEEK_SET) != 0 || db_read_header(fp, &hdr) != 0 ||
-        hdr.row_size != sizeof(student_t))
+    if (db_header_load(pg, &hdr) != 0 || hdr.row_size != sizeof(student_t))
     {
         fprintf(stderr, "不是 CSDB 数据文件或版本不支持: %s\n", db_path);
-        fclose(fp);
+        pager_close(pg);
         return -2;
     }
-    if (fseeko(fp, 0, SEEK_END) != 0)
-    {
-        perror("数据文件 seek 失败");
-        fclose(fp);
-        return -2;
-    }
-    long long fsize = ftello(fp);
-    long long expect = (long long)sizeof(db_header_t) +
-                       (long long)hdr.row_count * (long long)sizeof(student_t);
-    if (fsize != expect)
+
+    long long expect_size = db_file_size_for_rows(hdr.row_count, hdr.row_size);
+    long long fsize = (long long)pager_npage(pg) * (long long)PAGE_SIZE;
+    if (expect_size < 0 || fsize != expect_size)
     {
         fprintf(stderr, "数据文件大小与头不一致（可能损坏），请检查: %s\n", db_path);
-        fclose(fp);
+        pager_close(pg);
         return -2;
     }
 
     /* 空闲链优先；链空回退全表扫描 */
     int64_t slot_off = -1;
-    int frc = db_free_pop(fp, &slot_off);
+    int frc = db_free_pop(pg, &slot_off);
     if (frc < 0)
     {
         fprintf(stderr, "空闲链读取失败\n");
-        fclose(fp);
+        pager_close(pg);
         return -2;
     }
     student_t r;
@@ -404,12 +419,11 @@ int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
         slot_off = -1;
         for (uint64_t i = 0; i < hdr.row_count; i++)
         {
-            long long off = (long long)sizeof(db_header_t) +
-                            (long long)i * (long long)sizeof(student_t);
-            if (fseeko(fp, off, SEEK_SET) != 0 || fread(&r, sizeof(r), 1, fp) != 1)
+            long long off = db_row_offset(i, hdr.row_size);
+            if (off < 0 || pager_read(pg, off, &r, sizeof(r)) != 0)
             {
-                perror("读取记录失败");
-                fclose(fp);
+                fprintf(stderr, "读取记录失败\n");
+                pager_close(pg);
                 return -2;
             }
             if (r.id <= 0)
@@ -422,13 +436,20 @@ int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
 
     uint64_t old_count = hdr.row_count;
     int reused = (slot_off >= 0);
-    int64_t write_off = reused ? slot_off : expect;
+    int64_t write_off = reused ? slot_off : db_row_offset(old_count, hdr.row_size);
+    if (write_off < 0)
+    {
+        fprintf(stderr, "计算写入偏移失败\n");
+        pager_close(pg);
+        return -2;
+    }
+
     /* WAL：行 + pop/回填后的头 */
     db_header_t post;
-    if (fseeko(fp, 0, SEEK_SET) != 0 || db_read_header(fp, &post) != 0)
+    if (db_header_load(pg, &post) != 0)
     {
         fprintf(stderr, "读取文件头失败\n");
-        fclose(fp);
+        pager_close(pg);
         return -2;
     }
     if (!reused)
@@ -438,36 +459,33 @@ int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
     if (wal_row(db_path, write_off, st->row) != 0 ||
         wal_head(db_path, &post) != 0)
     {
-        fclose(fp);
+        pager_close(pg);
         return -2;
     }
-    if (fseeko(fp, write_off, SEEK_SET) != 0 ||
-        fwrite(st->row, sizeof(st->row), 1, fp) != 1)
+    if (pager_write(pg, write_off, st->row, sizeof(st->row)) != 0)
     {
-        perror("写入记录失败");
-        fclose(fp);
+        fprintf(stderr, "写入记录失败\n");
+        pager_close(pg);
         return -2;
     }
     if (!reused)
     {
         /* 先写行、再回填头 */
         hdr.row_count = old_count + 1;
-        if (fseeko(fp, 0, SEEK_SET) != 0 ||
-            fwrite(&hdr, sizeof(hdr), 1, fp) != 1)
+        if (db_header_store(pg, &hdr) != 0)
         {
-            perror("回填文件头失败");
-            fclose(fp);
+            fprintf(stderr, "回填文件头失败\n");
+            pager_close(pg);
             return -2;
         }
     }
-    fflush(fp);
-    if (file_fsync(fp) != 0)
+    if (pager_flush(pg) != 0)
     {
-        perror("数据 fsync 失败");
-        fclose(fp);
+        fprintf(stderr, "数据 fsync 失败\n");
+        pager_close(pg);
         return -2;
     }
-    fclose(fp);
+    pager_close(pg);
     if (wal_checkpoint(db_path) != 0)
     {
         return -2;

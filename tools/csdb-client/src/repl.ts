@@ -73,6 +73,29 @@ export async function runRepl(client: CsdbHttpClient): Promise<void> {
   }
 }
 
+/**
+ * 非交互执行一段 SQL（供 -e）。
+ * 以 ; 拆多条；末尾无分号的剩余部分也当作一条执行。
+ * 任一条失败返回 false（仍会继续跑完后续语句）。
+ */
+export async function runSqlBatch(client: CsdbHttpClient, sqlText: string): Promise<boolean> {
+  const { done, rest } = takeCompleteStatements(sqlText);
+  const stmts = [...done];
+  if (rest.trim().length > 0) {
+    stmts.push(rest.trim());
+  }
+  if (stmts.length === 0) {
+    process.stderr.write('错误: -e 的 SQL 为空\n');
+    return false;
+  }
+  let allOk = true;
+  for (const sql of stmts) {
+    const ok = await runOne(client, sql);
+    if (!ok) allOk = false;
+  }
+  return allOk;
+}
+
 /** 从缓冲中拆出以 ; 结束的完整语句；未闭合部分留在 rest */
 function takeCompleteStatements(text: string): { done: string[]; rest: string } {
   const done: string[] = [];
@@ -88,14 +111,15 @@ function takeCompleteStatements(text: string): { done: string[]; rest: string } 
   return { done, rest: rest.trim().length > 0 ? rest : '' };
 }
 
-async function runOne(client: CsdbHttpClient, sql: string): Promise<void> {
+/** @returns 是否成功（ok=1） */
+async function runOne(client: CsdbHttpClient, sql: string): Promise<boolean> {
   const t0 = performance.now();
   try {
     const j = await client.execSql(sql);
     const sec = ((performance.now() - t0) / 1000).toFixed(3);
     if (j.ok !== 1) {
       process.stdout.write(`ERROR: ${j.error ?? '未知错误'}\n`);
-      return;
+      return false;
     }
     const rows = Array.isArray(j.rows) ? j.rows : [];
     if (rows.length > 0) {
@@ -113,9 +137,11 @@ async function runOne(client: CsdbHttpClient, sql: string): Promise<void> {
     if (j.extra && rows.length > 0) {
       process.stdout.write(`${j.extra}\n`);
     }
+    return true;
   } catch (e) {
     process.stdout.write(
       `ERROR: request failed: ${e instanceof Error ? e.message : String(e)}\n`,
     );
+    return false;
   }
 }

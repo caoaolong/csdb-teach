@@ -65,7 +65,7 @@ function parseNum(s: string, what: string): number {
 if (opts.head) {
   if (kind === 'dbd') {
     const h = parseDbdHeader(loaded!.buf);
-    console.log(`kind=dbd magic=CSDBD001 version=${h.version} row_size=${h.rowSize} row_count=${String(h.rowCount)} free_head=${String(h.freeHead)} bytes=${loaded!.size}`);
+    console.log(`kind=dbd magic=CSDBD002 version=${h.version} row_size=${h.rowSize} row_count=${String(h.rowCount)} free_head=${String(h.freeHead)} bytes=${loaded!.size}`);
   } else {
     const h = parseDbiHeader(loaded!.buf);
     console.log(`kind=dbi magic=CSDBIDX1 db_size=${String(h.dbSize)} db_mtime=${String(h.dbMtime)} count=${String(h.count)} bytes=${loaded!.size}`);

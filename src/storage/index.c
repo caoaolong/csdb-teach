@@ -113,8 +113,9 @@ int build_index(const char *db_path)
     student_t r;
     for (uint64_t i = 0; i < hdr.row_count; i++)
     {
-        long long off = (long long)(sizeof(db_header_t) + i * (uint64_t)sizeof(student_t));
-        if (fread(&r, sizeof(r), 1, fp) != 1)
+        long long off = db_row_offset(i, hdr.row_size);
+        if (off < 0 || fseeko(fp, off, SEEK_SET) != 0 ||
+            fread(&r, sizeof(r), 1, fp) != 1)
         {
             perror("读取记录失败");
             free(arr);

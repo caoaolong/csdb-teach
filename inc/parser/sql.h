@@ -4,7 +4,7 @@
 #include "stmt.h"
 
 /* SQL 子集 -> stmt_t（不碰文件）。
- * SELECT * FROM students WHERE id = N
+ * SELECT * FROM students [WHERE id = N]
  * INSERT INTO students VALUES (11 列 CSV 语义，括号内逗号分隔，文本可加单引号)
  * UPDATE students SET col = val WHERE id = N
  * DELETE FROM students WHERE id = N

@@ -18,6 +18,9 @@ int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
                   exec_row_cb cb, void *ctx);
 int exec_scan_cb(const char *db_path, const stmt_t *st, struct timespec t0,
                  exec_row_cb cb, void *ctx);
+/* 全表：emit 所有有效行（跳过墓碑），0 行也算成功 */
+int exec_scan_all_cb(const char *db_path, const stmt_t *st, struct timespec t0,
+                     exec_row_cb cb, void *ctx);
 int exec_update(const char *db_path, const stmt_t *st);
 int exec_delete(const char *db_path, const stmt_t *st);
 

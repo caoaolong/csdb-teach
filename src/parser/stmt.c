@@ -71,7 +71,17 @@ int stmt_parse_query(const char *id_str, stmt_t *out)
 {
     memset(out, 0, sizeof(*out));
     out->type = STMT_QUERY;
+    out->has_where = 1;
     return check_qid(id_str, 0, &out->qid);
+}
+
+int stmt_parse_query_all(stmt_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->type = STMT_QUERY;
+    out->has_where = 0;
+    out->qid = 0;
+    return 0;
 }
 
 int stmt_parse_delete(const char *id_str, stmt_t *out)

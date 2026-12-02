@@ -221,7 +221,7 @@ function LayoutView({ file, cursor }: { file: FmInput; cursor: number }) {
   const marks = [0, count - 1, cursor].filter((v, i, a) => v >= 0 && v < count && a.indexOf(v) === i);
   return (
     <Box flexDirection="column">
-      <Text>[0 .. 31] 文件头 32B magic=CSDBD001 version={h.version} free_head={String(h.freeHead)}</Text>
+      <Text>[0 .. 31] 文件头 32B magic=CSDBD002 version={h.version} free_head={String(h.freeHead)}</Text>
       <Text>
         [32 .. {32 + count * DBD_ROW_SIZE - 1}] 记录区 {count} × {DBD_ROW_SIZE}B
         {chain.length > 0 ? `（空闲链: ${chain.map((r) => `#${r}`).join(' -> ')} -> 空）` : '（无空闲槽）'}
