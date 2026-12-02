@@ -11,7 +11,7 @@
 int main(int argc, char *argv[])
 {
     /* HTTP 服务：csdbm <数据.dbd> --serve <port> */
-    if (argc == 4 && strcmp(argv[2], "--serve") == 0)
+    if (strcmp(argv[2], "--serve") == 0)
     {
         char *end = NULL;
         long port = strtol(argv[3], &end, 10);

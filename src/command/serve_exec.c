@@ -86,17 +86,30 @@ static int collect_row(const void *row, void *ctx)
     return rows_push((rows_t *)ctx, csv);
 }
 
-static char *json_ok(rows_t *r, const char *extra)
+/* columns_json 形如 ["Database"]；为 NULL 时不输出 columns 字段 */
+static char *json_ok_cols(rows_t *r, const char *extra, const char *columns_json)
 {
-    /* {"ok":1,"rows":[...],"count":N,"extra":"..."} */
+    /* {"ok":1,"columns":[...],"rows":[...],"count":N,"extra":"..."} */
     size_t xlen = (extra != NULL) ? strlen(extra) * 2 + 16 : 0;
-    size_t cap = 64 + r->len + xlen;
+    size_t clen = (columns_json != NULL) ? strlen(columns_json) + 16 : 0;
+    size_t cap = 64 + r->len + xlen + clen;
     char *out = (char *)malloc(cap);
     if (out == NULL)
     {
         return NULL;
     }
-    if (extra != NULL)
+    if (columns_json != NULL && extra != NULL)
+    {
+        snprintf(out, cap,
+                 "{\"ok\":1,\"columns\":%s,\"rows\":[%s],\"count\":%d,\"extra\":\"%s\"}",
+                 columns_json, (r->buf != NULL) ? r->buf : "", r->count, extra);
+    }
+    else if (columns_json != NULL)
+    {
+        snprintf(out, cap, "{\"ok\":1,\"columns\":%s,\"rows\":[%s],\"count\":%d}",
+                 columns_json, (r->buf != NULL) ? r->buf : "", r->count);
+    }
+    else if (extra != NULL)
     {
         snprintf(out, cap, "{\"ok\":1,\"rows\":[%s],\"count\":%d,\"extra\":\"%s\"}",
                  (r->buf != NULL) ? r->buf : "", r->count, extra);
@@ -107,6 +120,37 @@ static char *json_ok(rows_t *r, const char *extra)
                  (r->buf != NULL) ? r->buf : "", r->count);
     }
     return out;
+}
+
+static char *json_ok(rows_t *r, const char *extra)
+{
+    return json_ok_cols(r, extra, NULL);
+}
+
+/* 从 .dbd 路径取库名（去掉目录与 .dbd 后缀） */
+static void db_name_from_path(const char *path, char *out, size_t cap)
+{
+    const char *base = path;
+    for (const char *p = path; *p != '\0'; p++)
+    {
+        if (*p == '/' || *p == '\\')
+        {
+            base = p + 1;
+        }
+    }
+    snprintf(out, cap, "%s", base);
+    size_t n = strlen(out);
+    if (n >= 4)
+    {
+        const char *ext = out + n - 4;
+        if (ext[0] == '.' &&
+            (ext[1] == 'd' || ext[1] == 'D') &&
+            (ext[2] == 'b' || ext[2] == 'B') &&
+            (ext[3] == 'd' || ext[3] == 'D'))
+        {
+            out[n - 4] = '\0';
+        }
+    }
 }
 
 static char *json_err(const char *msg)
@@ -149,7 +193,7 @@ char *sql_exec_json(const char *db_path, const char *sql)
     memset(&st, 0, sizeof(st));
     if (sql_parse(sql, &st) != 0)
     {
-        return json_err("SQL 解析失败（只支持 SELECT * / INSERT / UPDATE / DELETE，WHERE id = N）");
+        return json_err("SQL 解析失败（只支持 SELECT * / INSERT / UPDATE / DELETE / SHOW，WHERE id = N）");
     }
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -234,6 +278,41 @@ char *sql_exec_json(const char *db_path, const char *sql)
             snprintf(extra, sizeof(extra), "已插入 ID=%lld（追加）", (long long)st.qid);
         }
         return json_ok(&r, extra);
+    }
+    if (st.type == STMT_SHOW_DATABASES || st.type == STMT_SHOW_TABLES)
+    {
+        char dbname[256];
+        db_name_from_path(db_path, dbname, sizeof(dbname));
+        if (dbname[0] == '\0')
+        {
+            snprintf(dbname, sizeof(dbname), "csdb");
+        }
+
+        rows_t r;
+        memset(&r, 0, sizeof(r));
+        char cols[320];
+        if (st.type == STMT_SHOW_DATABASES)
+        {
+            if (rows_push(&r, dbname) != 0)
+            {
+                free(r.buf);
+                return json_err("内存不足");
+            }
+            snprintf(cols, sizeof(cols), "[\"Database\"]");
+        }
+        else
+        {
+            /* 教学库固定一张 students 表 */
+            if (rows_push(&r, "students") != 0)
+            {
+                free(r.buf);
+                return json_err("内存不足");
+            }
+            snprintf(cols, sizeof(cols), "[\"Tables_in_%s\"]", dbname);
+        }
+        char *out = json_ok_cols(&r, NULL, cols);
+        free(r.buf);
+        return (out != NULL) ? out : json_err("内存不足");
     }
     return json_err("未知语句类型");
 }

@@ -1,0 +1,39 @@
+{
+  "name": "csdb-client",
+  "version": "0.1.0",
+  "description": "csdb-client: 终端 SQL 客户端（类 mysql），连接 csdb --serve",
+  "type": "module",
+  "license": "MIT",
+  "author": "csdb-teach",
+  "bin": {
+    "csdb-client": "dist/cli.js"
+  },
+  "main": "dist/cli.js",
+  "files": [
+    "dist/*.js",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json && node dist/cli.js",
+    "start": "node dist/cli.js",
+    "test": "tsc -p tsconfig.json && node --test \"dist/test/**/*.test.js\""
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "csdb",
+    "sql",
+    "client",
+    "repl",
+    "teaching"
+  ],
+  "dependencies": {
+    "commander": "^14.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -10,7 +10,9 @@ typedef enum
     STMT_QUERY,
     STMT_UPDATE,
     STMT_DELETE,
-    STMT_INSERT
+    STMT_INSERT,
+    STMT_SHOW_DATABASES,
+    STMT_SHOW_TABLES
 } stmt_type_t;
 
 /* 列赋值（update 用）：列在行内的字节偏移 + 值 */

@@ -279,6 +279,31 @@ static int parse_update(lexer_t *lx, stmt_t *out)
     return stmt_parse_update(idbuf, col, val, out);
 }
 
+static int parse_show(lexer_t *lx, stmt_t *out)
+{
+    /* SHOW DATABASES | SHOW TABLES */
+    lex_next(lx);
+    if (lx->kind != T_IDENT)
+    {
+        fprintf(stderr, "SQL 错误：SHOW 后需要 DATABASES 或 TABLES\n");
+        return 1;
+    }
+    if (kw_is(lx->text, "databases") || kw_is(lx->text, "database"))
+    {
+        out->type = STMT_SHOW_DATABASES;
+        lex_next(lx);
+        return 0;
+    }
+    if (kw_is(lx->text, "tables") || kw_is(lx->text, "table"))
+    {
+        out->type = STMT_SHOW_TABLES;
+        lex_next(lx);
+        return 0;
+    }
+    fprintf(stderr, "SQL 错误：SHOW 只支持 DATABASES / TABLES\n");
+    return 1;
+}
+
 static int parse_insert(lexer_t *lx, stmt_t *out)
 {
     /* INSERT INTO students VALUES (v1, v2, ... 11 列) */
@@ -372,9 +397,13 @@ int sql_parse(const char *sql, stmt_t *out)
     {
         rc = parse_insert(&lx, out);
     }
+    else if (kw_is(lx.text, "show"))
+    {
+        rc = parse_show(&lx, out);
+    }
     else
     {
-        fprintf(stderr, "SQL 错误：只支持 SELECT/INSERT/UPDATE/DELETE\n");
+        fprintf(stderr, "SQL 错误：只支持 SELECT/INSERT/UPDATE/DELETE/SHOW\n");
         return 1;
     }
     if (rc != 0)

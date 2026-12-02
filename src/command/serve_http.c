@@ -164,6 +164,7 @@ int serve_http(const char *db_path, int port)
     }
     fprintf(stderr, "csdb 服务已启动: %s (db=%s)\n", addr, db_path);
     fprintf(stderr, "接口: POST /sql {\"sql\":\"SELECT * FROM students WHERE id = 1\"}\n");
+    fprintf(stderr, "      另支持 SHOW DATABASES / SHOW TABLES\n");
     for (;;)
     {
         mg_mgr_poll(&mgr, 1000);
