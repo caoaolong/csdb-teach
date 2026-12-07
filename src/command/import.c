@@ -5,8 +5,10 @@
 #include <string.h>
 #include <time.h>
 
+#include "btree.h"
 #include "engine.h"
 #include "import.h"
+#include "page.h"
 #include "pager.h"
 #include "record.h"
 
@@ -32,6 +34,46 @@ static int32_t to_i32(const char *v)
         return 0; /* 脏数据归零，import 只保证不断行 */
     }
     return (int32_t)x;
+}
+
+static int cmp_rec(const void *a, const void *b)
+{
+    const idx_rec_t *x = (const idx_rec_t *)a;
+    const idx_rec_t *y = (const idx_rec_t *)b;
+    if (x->key < y->key)
+    {
+        return -1;
+    }
+    if (x->key > y->key)
+    {
+        return 1;
+    }
+    return 0;
+}
+
+/* 条目数组：1M 行约 16MB，一次性排序后批量建树 */
+typedef struct
+{
+    idx_rec_t *v;
+    size_t n;
+    size_t cap;
+} rec_vec_t;
+
+static int vec_push(rec_vec_t *a, idx_rec_t r)
+{
+    if (a->n == a->cap)
+    {
+        size_t ncap = (a->cap == 0) ? 1024 : a->cap * 2;
+        idx_rec_t *g = (idx_rec_t *)realloc(a->v, ncap * sizeof(idx_rec_t));
+        if (g == NULL)
+        {
+            return -1;
+        }
+        a->v = g;
+        a->cap = ncap;
+    }
+    a->v[a->n++] = r;
+    return 0;
 }
 
 int import_csv(const char *csv_path, const char *db_path)
@@ -62,17 +104,23 @@ int import_csv(const char *csv_path, const char *db_path)
         return 1;
     }
 
-    /* 先占位头，行数扫完再回填 */
+    /* page 0：元数据页，先写页头再写 v3 元数据 */
     db_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
     memcpy(hdr.magic, DB_MAGIC, DB_MAGIC_LEN);
     hdr.version = DB_VERSION;
     hdr.row_size = (uint32_t)sizeof(student_t);
     hdr.row_count = 0;
-    hdr.free_head = 0;
-    if (db_header_store(pg, &hdr) != 0)
+    hdr.data_first = 0;
+    hdr.data_last = 0;
+    hdr.index_root = 0;
+    hdr.index_height = 0;
+    hdr.free_slot_head = 0;
+    hdr.free_page_head = 0;
+
+    if (pager_init_page(pg, 0, PT_META, 0) != 0 || db_header_store(pg, &hdr) != 0)
     {
-        fprintf(stderr, "写入文件头失败\n");
+        fprintf(stderr, "写入元数据页失败\n");
         pager_close(pg);
         fclose(fp);
         remove(tmp_path);
@@ -85,8 +133,14 @@ int import_csv(const char *csv_path, const char *db_path)
     long lineno = 0;
     size_t col[NCOL];
     int have_col = 0;
-    uint64_t count = 0;
+    uint64_t count = 0;    /* 已分配槽数（含墓碑） */
+    uint32_t cur_page = 0; /* 当前数据页 */
+    uint32_t cur_slot = 0;
+    uint32_t rpp = db_rows_per_page((uint32_t)sizeof(student_t));
     char v[256];
+    rec_vec_t vec;
+    memset(&vec, 0, sizeof(vec));
+    int rc = 1;
 
     while ((nread = getline(&line, &len, fp)) != -1)
     {
@@ -121,11 +175,7 @@ int import_csv(const char *csv_path, const char *db_path)
                 if (col[k] == (size_t)-1)
                 {
                     fprintf(stderr, "表头缺少列: %s\n", WANT[k]);
-                    free(line);
-                    fclose(fp);
-                    pager_close(pg);
-                    remove(tmp_path);
-                    return 1;
+                    goto done;
                 }
             }
             have_col = 1;
@@ -140,9 +190,9 @@ int import_csv(const char *csv_path, const char *db_path)
             continue;
         }
         int64_t id = 0;
-        if (!parse_id(v, &id))
+        if (!parse_id(v, &id) || id <= 0)
         {
-            continue; /* 跳过非数字 ID 行，与建索引一致 */
+            continue; /* 跳过非数字 / 非正 ID（<=0 与墓碑哨兵冲突） */
         }
 
         student_t r;
@@ -189,32 +239,99 @@ int import_csv(const char *csv_path, const char *db_path)
             set_text(r.phone, sizeof(r.phone), v);
         }
 
-        long long off = db_row_offset(count, sizeof(student_t));
+        /* 当前页写满就新开一页，数据页靠 prev/next 串成全表扫描链 */
+        if (cur_page == 0 || cur_slot >= rpp)
+        {
+            if (db_data_page_new(pg, &hdr, &cur_page) != 0)
+            {
+                fprintf(stderr, "分配数据页失败\n");
+                goto done;
+            }
+            cur_slot = 0;
+        }
+        long long off = db_slot_to_off(cur_page, (uint16_t)cur_slot, sizeof(student_t));
         if (off < 0 || pager_write(pg, off, &r, sizeof(r)) != 0)
         {
             fprintf(stderr, "写入记录失败\n");
-            free(line);
-            fclose(fp);
-            pager_close(pg);
-            remove(tmp_path);
-            return 1;
+            goto done;
         }
+        /* 页头 n_slots 是"已用槽数"，全表扫描靠它决定读几行 */
+        {
+            unsigned char *pp = NULL;
+            if (pager_get(pg, cur_page, &pp) != 0)
+            {
+                fprintf(stderr, "读数据页失败\n");
+                goto done;
+            }
+            page_hdr(pp)->n_slots = (uint16_t)(cur_slot + 1);
+            if (pager_mark_dirty(pg, cur_page) != 0)
+            {
+                fprintf(stderr, "标记数据页失败\n");
+                goto done;
+            }
+        }
+        idx_rec_t e;
+        e.key = id;
+        e.page = cur_page;
+        e.slot = (uint16_t)cur_slot;
+        e.pad = 0;
+        if (vec_push(&vec, e) != 0)
+        {
+            fprintf(stderr, "内存不足\n");
+            goto done;
+        }
+        cur_slot++;
         count++;
     }
-    free(line);
-    fclose(fp);
 
-    /* 回填行数 */
-    hdr.row_count = count;
-    if (db_header_store(pg, &hdr) != 0 || pager_flush(pg) != 0)
+    /* 按 id 排序后批量建树；重复 id 留一条，其余槽位写成墓碑退回空闲链 */
+    if (vec.n > 1)
     {
-        fprintf(stderr, "回填文件头失败\n");
-        pager_close(pg);
+        qsort(vec.v, vec.n, sizeof(idx_rec_t), cmp_rec);
+    }
+    size_t uniq = 0;
+    size_t dup = 0;
+    for (size_t i = 0; i < vec.n; i++)
+    {
+        if (uniq > 0 && vec.v[i].key == vec.v[uniq - 1].key)
+        {
+            int64_t tomb = TOMBSTONE_ID;
+            long long off = db_slot_to_off(vec.v[i].page, vec.v[i].slot, sizeof(student_t));
+            if (off < 0 || pager_write(pg, off, &tomb, sizeof(tomb)) != 0 ||
+                db_free_push(pg, &hdr, off) != 0)
+            {
+                fprintf(stderr, "处理重复 ID 失败: %lld\n", (long long)vec.v[i].key);
+                goto done;
+            }
+            dup++;
+            continue;
+        }
+        vec.v[uniq++] = vec.v[i];
+    }
+
+    hdr.row_count = count;
+    if (btree_build(pg, &hdr, vec.v, uniq) != 0)
+    {
+        fprintf(stderr, "构建索引失败\n");
+        goto done;
+    }
+    if (pager_flush(pg) != 0)
+    {
+        fprintf(stderr, "刷盘失败\n");
+        goto done;
+    }
+    rc = 0;
+
+done:
+    free(line);
+    free(vec.v);
+    fclose(fp);
+    pager_close(pg);
+    if (rc != 0)
+    {
         remove(tmp_path);
         return 1;
     }
-    pager_close(pg);
-
     if (file_replace(tmp_path, db_path) != 0)
     {
         perror("原子替换失败");
@@ -225,9 +342,15 @@ int import_csv(const char *csv_path, const char *db_path)
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
                         (t1.tv_nsec - t0.tv_nsec) / 1e6;
-    fprintf(stderr, "已导入: %s (共 %llu 行, 每行 %u 字节, 页大小 %u)\n",
+    fprintf(stderr, "已导入: %s (共 %llu 行, 每行 %u 字节, 每页 %u 行, 页大小 %u)\n",
             db_path, (unsigned long long)count, (unsigned)sizeof(student_t),
-            (unsigned)PAGE_SIZE);
+            (unsigned)rpp, (unsigned)PAGE_SIZE);
+    if (dup > 0)
+    {
+        fprintf(stderr, "重复 ID 已置墓碑: %llu 条\n", (unsigned long long)dup);
+    }
+    fprintf(stderr, "索引: 根页 %u, 树高 %u, 叶页 %u\n",
+            hdr.index_root, hdr.index_height, (unsigned)((uniq + IDX_REC_CAP - 1) / IDX_REC_CAP));
     fprintf(stderr, "导入用时: %.3f ms\n", elapsed_ms);
     return 0;
 }

@@ -20,6 +20,7 @@ struct pager
     FILE *fp;
     int writable;
     uint32_t npage;
+    int cursor; /* 轮转淘汰游标（CLOCK 简化） */
     pager_frame_t frames[PAGER_CACHE_CAP];
 };
 
@@ -88,20 +89,25 @@ static pager_frame_t *find_frame(pager_t *pg, uint32_t page_no)
 
 static pager_frame_t *evict_slot(pager_t *pg)
 {
-    /* 教学用：优先空槽，否则踢 0 号（先刷脏） */
-    for (int i = 0; i < PAGER_CACHE_CAP; i++)
+    /* 轮转淘汰：优先空槽；全满时淘汰游标所指帧（先刷脏）。
+     * 早先版本恒踢 0 号帧，而 0 号页正是元数据页，等于每次都把最热的页踢掉。 */
+    for (int n = 0; n < PAGER_CACHE_CAP; n++)
     {
+        int i = (pg->cursor + n) % PAGER_CACHE_CAP;
         if (pg->frames[i].page_no < 0)
         {
+            pg->cursor = (i + 1) % PAGER_CACHE_CAP;
             return &pg->frames[i];
         }
     }
-    if (flush_frame(pg, &pg->frames[0]) != 0)
+    int i = pg->cursor;
+    if (flush_frame(pg, &pg->frames[i]) != 0)
     {
         return NULL;
     }
-    pg->frames[0].page_no = -1;
-    return &pg->frames[0];
+    pg->frames[i].page_no = -1;
+    pg->cursor = (i + 1) % PAGER_CACHE_CAP;
+    return &pg->frames[i];
 }
 
 pager_t *pager_open(const char *path, int writable)
@@ -192,6 +198,59 @@ int pager_ensure(pager_t *pg, uint32_t page_count)
         pg->npage++;
     }
     return 0;
+}
+
+int pager_grow(pager_t *pg, uint32_t *page_out)
+{
+    if (pg == NULL || !pg->writable || page_out == NULL)
+    {
+        return -1;
+    }
+    uint32_t no = pg->npage;
+    if (pager_ensure(pg, no + 1) != 0)
+    {
+        return -1;
+    }
+    *page_out = no;
+    return 0;
+}
+
+int pager_init_page(pager_t *pg, uint32_t page_no, uint16_t type, uint16_t level)
+{
+    unsigned char *p = NULL;
+    if (pager_get(pg, page_no, &p) != 0)
+    {
+        return -1;
+    }
+    memset(p, 0, PAGE_SIZE);
+    page_hdr_t *h = page_hdr(p);
+    h->page_no = page_no;
+    h->page_type = type;
+    h->level = level;
+    h->n_slots = 0;
+    h->free_off = (uint16_t)PAGE_BODY_OFF;
+    h->prev_page = 0;
+    h->next_page = 0;
+    return pager_mark_dirty(pg, page_no);
+}
+
+const char *page_type_name(uint16_t type)
+{
+    switch (type)
+    {
+    case PT_FREE:
+        return "free";
+    case PT_META:
+        return "meta";
+    case PT_DATA:
+        return "data";
+    case PT_IDX_LEAF:
+        return "index-leaf";
+    case PT_IDX_INNER:
+        return "index-inner";
+    default:
+        return "unknown";
+    }
 }
 
 int pager_get(pager_t *pg, uint32_t page_no, unsigned char **page_out)

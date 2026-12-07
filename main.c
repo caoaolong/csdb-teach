@@ -8,11 +8,32 @@
 #include "serve.h"
 #include "wal.h"
 
+static void usage(const char *prog)
+{
+    fprintf(stderr, "csdbm v3（页式存储，索引内嵌为 B+ 树）\n");
+    fprintf(stderr, "导入 CSV:   %s <csv文件> import <输出.dbd>\n", prog);
+    fprintf(stderr, "重建索引:   %s <数据.dbd> index\n", prog);
+    fprintf(stderr, "HTTP 服务:  %s <数据.dbd> --serve <port>\n", prog);
+    fprintf(stderr, "示例:       %s students.csv import students.dbd\n", prog);
+    fprintf(stderr, "            %s students.dbd --serve 8000\n", prog);
+}
+
 int main(int argc, char *argv[])
 {
+    if (argc < 3)
+    {
+        usage(argv[0]);
+        return 2;
+    }
+
     /* HTTP 服务：csdbm <数据.dbd> --serve <port> */
     if (strcmp(argv[2], "--serve") == 0)
     {
+        if (argc != 4)
+        {
+            usage(argv[0]);
+            return 2;
+        }
         char *end = NULL;
         long port = strtol(argv[3], &end, 10);
         if (end == argv[3] || *end != '\0' || port <= 0 || port > 65535)
@@ -27,18 +48,6 @@ int main(int argc, char *argv[])
         }
         return serve_http(argv[1], (int)port);
     }
-    if (argc < 3)
-    {
-        /* 导入CSV数据 */
-        fprintf(stderr, "用法: %s <csv文件> import <输出.dbd>\n", argv[0]);
-        fprintf(stderr, "示例: %s students.csv import students.dbd\n", argv[0]);
-        /* 创建索引 */
-        fprintf(stderr, "用法: %s <数据.dbd> index\n", argv[0]);
-        /* HTTP 服务（SQL 统一入口） */
-        fprintf(stderr, "用法: %s <数据.dbd> --serve <port>\n", argv[0]);
-        fprintf(stderr, "示例: %s students.dbd --serve 8000\n", argv[0]);
-        return 2;
-    }
 
     if (strcmp(argv[2], "import") == 0)
     {
@@ -49,6 +58,7 @@ int main(int argc, char *argv[])
         }
         return import_csv(argv[1], argv[3]);
     }
+
     /* 读/写 .dbd 前先重放 WAL */
     if (wal_recover(argv[1]) != 0)
     {
@@ -60,5 +70,6 @@ int main(int argc, char *argv[])
         return build_index(argv[1]);
     }
     fprintf(stderr, "未知命令: %s（CRUD 请走 SQL: POST /sql）\n", argv[2]);
+    usage(argv[0]);
     return 2;
 }

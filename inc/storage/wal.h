@@ -9,7 +9,8 @@ void derive_wal_path(const char *db_path, char *out, unsigned long cap);
 
 /* 追加一条日志并 fsync（调用方决定顺序） */
 int wal_cell(const char *db_path, int64_t off, const void *data, unsigned long len);
-int wal_head(const char *db_path, const void *hdr32);
+/* 元数据页正文（page 0 页头之后），v3 起长度为 56 字节 */
+int wal_head(const char *db_path, const void *hdr, unsigned long len);
 int wal_row(const char *db_path, int64_t off, const void *row);
 int wal_checkpoint(const char *db_path);
 

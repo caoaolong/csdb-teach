@@ -3,7 +3,10 @@
 
 #include <stdint.h>
 
-#define PAGE_SIZE 4096u
+#include "page.h"
+
+/* 缓存帧数：B+ 树一次下探最多同时用到 root/内部/叶/数据 4 页，
+ * 16 帧足够覆盖一条查找路径 */
 #define PAGER_CACHE_CAP 16
 
 typedef struct pager pager_t;
@@ -26,6 +29,12 @@ int pager_flush(pager_t *pg);
 
 /* 确保文件至少有 page_count 页（不足则扩零页） */
 int pager_ensure(pager_t *pg, uint32_t page_count);
+
+/* 在文件尾追加一页（全零），返回新页号 */
+int pager_grow(pager_t *pg, uint32_t *page_out);
+
+/* 初始化一页的页头（类型 / 层级），页体清零并标脏 */
+int pager_init_page(pager_t *pg, uint32_t page_no, uint16_t type, uint16_t level);
 
 uint32_t pager_npage(const pager_t *pg);
 

@@ -3,31 +3,62 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/types.h>
 #include <time.h>
 
+#include "btree.h"
 #include "engine.h"
 #include "exec.h"
-#include "index.h"
+#include "page.h"
 #include "pager.h"
 #include "record.h"
 #include "stmt.h"
 #include "wal.h"
 
-/* 索引定位：-1 时重建再查（调用方语义与原来一致） */
-static int locate(const char *db_path, int64_t qid, int64_t *off_out)
+/* 打开库并读元数据页 */
+static pager_t *open_db(const char *db_path, int writable, db_header_t *hdr)
 {
-    int rc = idx_lookup(db_path, qid, off_out);
-    if (rc == -1)
+    pager_t *pg = pager_open(db_path, writable);
+    if (pg == NULL)
     {
-        if (build_index(db_path) != 0)
-        {
-            return -2;
-        }
-        rc = idx_lookup(db_path, qid, off_out);
+        perror("打开数据文件失败");
+        return NULL;
+    }
+    if (db_header_load(pg, hdr) != 0 || hdr->row_size != sizeof(student_t))
+    {
+        fprintf(stderr, "不是 CSDB v3 数据文件或版本不支持: %s\n", db_path);
+        pager_close(pg);
+        return NULL;
+    }
+    return pg;
+}
+
+/* 点查定位：0 命中；1 未找到；-1 索引缺失/损坏 */
+static int locate(pager_t *pg, const db_header_t *hdr, int64_t qid, row_loc_t *loc)
+{
+    int rc = btree_lookup(pg, hdr, qid, loc);
+    if (rc == 1 && hdr->index_root == 0 && hdr->row_count > 0)
+    {
+        fprintf(stderr, "索引缺失（根页为空），请执行 index 子命令重建\n");
+        return -1;
     }
     return rc;
+}
+
+static void emit_row(const student_t *r, exec_row_cb cb, void *ctx)
+{
+    if (cb != NULL)
+    {
+        cb(r, ctx);
+        return;
+    }
+    db_print_row(r);
+}
+
+static double elapsed_ms(const struct timespec *t0)
+{
+    struct timespec t1;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    return (t1.tv_sec - t0->tv_sec) * 1000.0 + (t1.tv_nsec - t0->tv_nsec) / 1e6;
 }
 
 int exec_query(const char *db_path, const stmt_t *st, struct timespec t0)
@@ -40,62 +71,6 @@ int exec_scan(const char *db_path, const stmt_t *st, struct timespec t0)
     return exec_scan_cb(db_path, st, t0, NULL, NULL);
 }
 
-/* 行输出：有回调则走回调，否则 stdout */
-static void emit_row(const student_t *r, exec_row_cb cb, void *ctx)
-{
-    if (cb != NULL)
-    {
-        cb(r, ctx);
-        return;
-    }
-    db_print_row(r);
-}
-
-int exec_scan_all_cb(const char *db_path, const stmt_t *st, struct timespec t0,
-                     exec_row_cb cb, void *ctx)
-{
-    (void)st;
-    pager_t *pg = pager_open(db_path, 0);
-    if (pg == NULL)
-    {
-        perror("打开文件失败");
-        return -2;
-    }
-    db_header_t hdr;
-    if (db_header_load(pg, &hdr) != 0 || hdr.row_size != sizeof(student_t))
-    {
-        fprintf(stderr, "不是 CSDB 数据文件或版本不支持: %s\n", db_path);
-        pager_close(pg);
-        return -2;
-    }
-
-    student_t r;
-    for (uint64_t i = 0; i < hdr.row_count; i++)
-    {
-        long long off = db_row_offset(i, hdr.row_size);
-        if (off < 0 || pager_read(pg, off, &r, sizeof(r)) != 0)
-        {
-            fprintf(stderr, "读取记录失败\n");
-            pager_close(pg);
-            return -2;
-        }
-        /* 跳过墓碑 */
-        if (r.id <= 0)
-        {
-            continue;
-        }
-        emit_row(&r, cb, ctx);
-    }
-    pager_close(pg);
-
-    struct timespec t1;
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
-                        (t1.tv_nsec - t0.tv_nsec) / 1e6;
-    fprintf(stderr, "查询用时: %.3f ms (全表扫描)\n", elapsed_ms);
-    return 0;
-}
-
 int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
                   exec_row_cb cb, void *ctx)
 {
@@ -104,113 +79,87 @@ int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
         return exec_scan_all_cb(db_path, st, t0, cb, ctx);
     }
 
-    int64_t target_off = -1;
-    int rc = locate(db_path, st->qid, &target_off);
-    if (rc == -1)
+    db_header_t hdr;
+    pager_t *pg = open_db(db_path, 0, &hdr);
+    if (pg == NULL)
     {
-        return exec_scan_cb(db_path, st, t0, cb, ctx);
+        return -2;
     }
-    if (rc < 0)
+    row_loc_t loc;
+    int rc = locate(pg, &hdr, st->qid, &loc);
+    if (rc == 1)
     {
-        return -1;
-    }
-    if (rc == 0)
-    {
-        struct timespec t1;
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
-                            (t1.tv_nsec - t0.tv_nsec) / 1e6;
-        fprintf(stderr, "查询用时: %.3f ms (索引命中失败)\n", elapsed_ms);
+        pager_close(pg);
+        fprintf(stderr, "查询用时: %.3f ms (索引未命中)\n", elapsed_ms(&t0));
         fprintf(stderr, "未找到 ID 为 %lld 的行\n", (long long)st->qid);
         return 1;
     }
-
-    pager_t *pg = pager_open(db_path, 0);
-    if (pg == NULL)
+    if (rc < 0)
     {
-        perror("打开文件失败");
-        return -2;
-    }
-    db_header_t hdr;
-    if (db_header_load(pg, &hdr) != 0 || hdr.row_size != sizeof(student_t))
-    {
-        fprintf(stderr, "不是 CSDB 数据文件或版本不支持: %s\n", db_path);
         pager_close(pg);
-        return -2;
+        return -1;
     }
+
     student_t r;
-    if (pager_read(pg, target_off, &r, sizeof(r)) != 0)
+    long long off = db_slot_to_off(loc.page, loc.slot, hdr.row_size);
+    if (off < 0 || pager_read(pg, off, &r, sizeof(r)) != 0)
     {
-        fprintf(stderr, "读取记录失败\n");
         pager_close(pg);
         return -2;
     }
-    pager_close(pg);
-
-    /* 回验行 id */
     if (r.id != st->qid)
     {
+        /* 索引与数据不一致：回退全表扫描 */
+        pager_close(pg);
         fprintf(stderr, "索引与数据不一致，回退全表扫描，请重建索引\n");
         return exec_scan_cb(db_path, st, t0, cb, ctx);
     }
     emit_row(&r, cb, ctx);
-
-    struct timespec t1;
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
-                        (t1.tv_nsec - t0.tv_nsec) / 1e6;
-    fprintf(stderr, "查询用时: %.3f ms (索引命中)\n", elapsed_ms);
+    pager_close(pg);
+    fprintf(stderr, "查询用时: %.3f ms (B+ 树 %u 层, 叶页 %u 槽 %u)\n",
+            elapsed_ms(&t0), hdr.index_height, loc.page, (unsigned)loc.slot);
     return 0;
 }
 
 int exec_scan_cb(const char *db_path, const stmt_t *st, struct timespec t0,
                  exec_row_cb cb, void *ctx)
 {
-    pager_t *pg = pager_open(db_path, 0);
+    db_header_t hdr;
+    pager_t *pg = open_db(db_path, 0, &hdr);
     if (pg == NULL)
     {
-        perror("打开文件失败");
         return -2;
     }
-    db_header_t hdr;
-    if (db_header_load(pg, &hdr) != 0 || hdr.row_size != sizeof(student_t))
-    {
-        fprintf(stderr, "不是 CSDB 数据文件或版本不支持: %s\n", db_path);
-        pager_close(pg);
-        return -2;
-    }
-
-    student_t r;
+    uint32_t page = hdr.data_first;
     int found = 0;
-    for (uint64_t i = 0; i < hdr.row_count; i++)
+    while (page != 0 && !found)
     {
-        long long off = db_row_offset(i, hdr.row_size);
-        if (off < 0 || pager_read(pg, off, &r, sizeof(r)) != 0)
+        unsigned char *p = NULL;
+        if (pager_get(pg, page, &p) != 0)
         {
-            fprintf(stderr, "读取记录失败\n");
             pager_close(pg);
             return -2;
         }
-        /* 跳过墓碑 */
-        if (r.id <= 0)
+        page_hdr_t *h = page_hdr(p);
+        uint32_t next = h->next_page;
+        for (uint32_t s = 0; s < h->n_slots; s++)
         {
-            continue;
+            const student_t *r = (const student_t *)(const void *)(p + page_slot_off(s, hdr.row_size));
+            if (r->id <= 0)
+            {
+                continue;
+            }
+            if (r->id == st->qid)
+            {
+                emit_row(r, cb, ctx);
+                found = 1;
+                break;
+            }
         }
-        if (r.id == st->qid)
-        {
-            emit_row(&r, cb, ctx);
-            found = 1;
-            break;
-        }
+        page = next;
     }
     pager_close(pg);
-
-    struct timespec t1;
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
-                        (t1.tv_nsec - t0.tv_nsec) / 1e6;
-    fprintf(stderr, "查询用时: %.3f ms (定长扫描)\n", elapsed_ms);
-
+    fprintf(stderr, "查询用时: %.3f ms (定长扫描)\n", elapsed_ms(&t0));
     if (!found)
     {
         fprintf(stderr, "未找到 ID 为 %lld 的行\n", (long long)st->qid);
@@ -219,50 +168,98 @@ int exec_scan_cb(const char *db_path, const stmt_t *st, struct timespec t0,
     return 0;
 }
 
+int exec_scan_all_cb(const char *db_path, const stmt_t *st, struct timespec t0,
+                     exec_row_cb cb, void *ctx)
+{
+    (void)st;
+    db_header_t hdr;
+    pager_t *pg = open_db(db_path, 0, &hdr);
+    if (pg == NULL)
+    {
+        return -2;
+    }
+    uint32_t page = hdr.data_first;
+    uint64_t emitted = 0;
+    while (page != 0)
+    {
+        unsigned char *p = NULL;
+        if (pager_get(pg, page, &p) != 0)
+        {
+            pager_close(pg);
+            return -2;
+        }
+        page_hdr_t *h = page_hdr(p);
+        uint32_t next = h->next_page;
+        for (uint32_t s = 0; s < h->n_slots; s++)
+        {
+            const student_t *r = (const student_t *)(const void *)(p + page_slot_off(s, hdr.row_size));
+            if (r->id <= 0)
+            {
+                continue;
+            }
+            emit_row(r, cb, ctx);
+            emitted++;
+        }
+        page = next;
+    }
+    pager_close(pg);
+    fprintf(stderr, "查询用时: %.3f ms (全表扫描 %llu 行)\n", elapsed_ms(&t0),
+            (unsigned long long)emitted);
+    return 0;
+}
+
 int exec_update(const char *db_path, const stmt_t *st)
 {
-    int64_t target_off = -1;
-    int rc = locate(db_path, st->qid, &target_off);
-    if (rc == 0)
+    db_header_t hdr;
+    pager_t *pg = open_db(db_path, 1, &hdr);
+    if (pg == NULL)
     {
+        return -2;
+    }
+    row_loc_t loc;
+    int rc = locate(pg, &hdr, st->qid, &loc);
+    if (rc == 1)
+    {
+        pager_close(pg);
         fprintf(stderr, "未找到 ID 为 %lld 的行\n", (long long)st->qid);
         return 1;
     }
     if (rc < 0)
     {
+        pager_close(pg);
         return -1;
     }
 
-    /* 先写 WAL 再改数据 */
-    if (wal_cell(db_path, target_off + (long long)st->assign.off,
-                 st->assign.val, st->assign.size) != 0)
+    long long off = db_slot_to_off(loc.page, loc.slot, hdr.row_size);
+    student_t cur;
+    if (off < 0 || pager_read(pg, off, &cur, sizeof(cur)) != 0)
     {
+        pager_close(pg);
         return -2;
     }
-    pager_t *pg = pager_open(db_path, 1);
-    if (pg == NULL)
+    if (cur.id != st->qid)
     {
-        perror("打开文件失败");
+        pager_close(pg);
+        fprintf(stderr, "索引与数据不一致，请重建索引\n");
+        return 1;
+    }
+
+    /* 只改非主键列，索引不受影响：WAL 记被覆盖片段，再写数据页 */
+    if (wal_cell(db_path, off + (long long)st->assign.off, st->assign.val, st->assign.size) != 0)
+    {
+        pager_close(pg);
         return -2;
     }
-    if (pager_write(pg, target_off + (long long)st->assign.off,
-                    st->assign.val, st->assign.size) != 0 ||
+    if (pager_write(pg, off + (long long)st->assign.off, st->assign.val, st->assign.size) != 0 ||
         pager_flush(pg) != 0)
     {
-        fprintf(stderr, "写入记录失败\n");
+        perror("更新失败");
         pager_close(pg);
         return -2;
     }
     pager_close(pg);
     if (wal_checkpoint(db_path) != 0)
     {
-        return -2;
-    }
-
-    /* 只刷索引头 */
-    if (idx_refresh(db_path) != 0)
-    {
-        fprintf(stderr, "数据已更新，但索引头刷新失败，请手动执行 index\n");
         return -2;
     }
     return 0;
@@ -270,73 +267,62 @@ int exec_update(const char *db_path, const stmt_t *st)
 
 int exec_delete(const char *db_path, const stmt_t *st)
 {
-    int64_t target_off = -1;
-    int rc = locate(db_path, st->qid, &target_off);
-    if (rc == 0)
+    db_header_t hdr;
+    pager_t *pg = open_db(db_path, 1, &hdr);
+    if (pg == NULL)
     {
+        return -2;
+    }
+    row_loc_t loc;
+    int rc = locate(pg, &hdr, st->qid, &loc);
+    if (rc == 1)
+    {
+        pager_close(pg);
         fprintf(stderr, "未找到 ID 为 %lld 的行（或已被删除）\n", (long long)st->qid);
         return 1;
     }
     if (rc < 0)
     {
+        pager_close(pg);
         return -1;
     }
 
-    pager_t *pg = pager_open(db_path, 1);
-    if (pg == NULL)
+    long long off = db_slot_to_off(loc.page, loc.slot, hdr.row_size);
+    student_t cur;
+    if (off < 0 || pager_read(pg, off, &cur, sizeof(cur)) != 0)
     {
-        perror("打开文件失败");
-        return -2;
-    }
-    student_t r;
-    if (pager_read(pg, target_off, &r, sizeof(r)) != 0)
-    {
-        fprintf(stderr, "读取记录失败\n");
         pager_close(pg);
         return -2;
     }
-    /* 回验行 id */
-    if (r.id != st->qid)
+    if (cur.id != st->qid)
     {
+        pager_close(pg);
         fprintf(stderr, "索引与数据不一致，请重建索引\n");
-        pager_close(pg);
         return 1;
     }
-    /* 先读旧链头，WAL 记预期值 */
-    db_header_t pre;
-    if (db_header_load(pg, &pre) != 0)
-    {
-        fprintf(stderr, "读取文件头失败\n");
-        pager_close(pg);
-        return -2;
-    }
+
     int64_t tomb = TOMBSTONE_ID;
-    db_header_t post = pre;
-    post.free_head = (uint64_t)target_off;
-    int64_t old_head = (int64_t)pre.free_head;
-    if (wal_cell(db_path, target_off, &tomb, sizeof(tomb)) != 0 ||
-        wal_cell(db_path, target_off + FREE_NEXT_OFF, &old_head, sizeof(old_head)) != 0 ||
-        wal_head(db_path, &post) != 0)
+    int64_t old_head = (int64_t)hdr.free_slot_head;
+    if (wal_cell(db_path, off, &tomb, sizeof(tomb)) != 0 ||
+        wal_cell(db_path, off + FREE_NEXT_OFF, &old_head, sizeof(old_head)) != 0)
     {
         pager_close(pg);
         return -2;
     }
-    /* 写墓碑并入空闲链 */
-    if (pager_write(pg, target_off, &tomb, sizeof(tomb)) != 0)
+    db_header_t post = hdr;
+    post.free_slot_head = (uint64_t)off;
+    if (wal_head(db_path, &post, sizeof(post)) != 0)
     {
-        fprintf(stderr, "写入墓碑失败\n");
         pager_close(pg);
         return -2;
     }
-    if (db_free_push(pg, target_off) != 0)
+
+    if (pager_write(pg, off, &tomb, sizeof(tomb)) != 0 ||
+        db_free_push(pg, &hdr, off) != 0 ||
+        btree_delete(pg, &hdr, st->qid) != 0 ||
+        pager_flush(pg) != 0)
     {
-        fprintf(stderr, "空闲链更新失败\n");
-        pager_close(pg);
-        return -2;
-    }
-    if (pager_flush(pg) != 0)
-    {
-        fprintf(stderr, "数据 fsync 失败\n");
+        fprintf(stderr, "删除失败\n");
         pager_close(pg);
         return -2;
     }
@@ -344,144 +330,155 @@ int exec_delete(const char *db_path, const stmt_t *st)
     if (wal_checkpoint(db_path) != 0)
     {
         return -2;
-    }
-
-    /* 索引减一（无索引则全量重建） */
-    int prc = idx_remove(db_path, st->qid);
-    if (prc == -1)
-    {
-        if (build_index(db_path) != 0)
-        {
-            fprintf(stderr, "数据已标记删除，但索引重建失败，请手动执行 index\n");
-            return -2;
-        }
-    }
-    else if (prc != 1)
-    {
-        fprintf(stderr, "索引与数据不一致，请重建索引\n");
-        return 1;
     }
     return 0;
 }
 
 int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
 {
-    /* 判重（无索引/过期先重建） */
-    {
-        int64_t dummy = -1;
-        int rc = locate(db_path, st->qid, &dummy);
-        if (rc == 1)
-        {
-            fprintf(stderr, "ID 已存在: %lld\n", (long long)st->qid);
-            return 1;
-        }
-        if (rc < 0)
-        {
-            return -1;
-        }
-    }
-
-    pager_t *pg = pager_open(db_path, 1);
+    db_header_t hdr;
+    pager_t *pg = open_db(db_path, 1, &hdr);
     if (pg == NULL)
     {
-        perror("打开文件失败");
-        return -2;
-    }
-    db_header_t hdr;
-    if (db_header_load(pg, &hdr) != 0 || hdr.row_size != sizeof(student_t))
-    {
-        fprintf(stderr, "不是 CSDB 数据文件或版本不支持: %s\n", db_path);
-        pager_close(pg);
         return -2;
     }
 
-    long long expect_size = db_file_size_for_rows(hdr.row_count, hdr.row_size);
-    long long fsize = (long long)pager_npage(pg) * (long long)PAGE_SIZE;
-    if (expect_size < 0 || fsize != expect_size)
+    /* 判重 */
+    row_loc_t dup;
+    int rc = btree_lookup(pg, &hdr, st->qid, &dup);
+    if (rc == 0)
     {
-        fprintf(stderr, "数据文件大小与头不一致（可能损坏），请检查: %s\n", db_path);
         pager_close(pg);
-        return -2;
+        fprintf(stderr, "ID 已存在: %lld\n", (long long)st->qid);
+        return 1;
+    }
+    if (rc < 0)
+    {
+        pager_close(pg);
+        return -1;
     }
 
-    /* 空闲链优先；链空回退全表扫描 */
+    uint32_t rpp = db_rows_per_page(hdr.row_size);
+    int reused = 0;
     int64_t slot_off = -1;
+    uint32_t page = 0;
+    uint16_t slot = 0;
+    uint64_t old_count = hdr.row_count;
+
+    /* 优先复用空闲槽，否则追加到最后一个数据页（满了就新开一页） */
     int frc = db_free_pop(pg, &slot_off);
     if (frc < 0)
     {
-        fprintf(stderr, "空闲链读取失败\n");
         pager_close(pg);
         return -2;
     }
-    student_t r;
-    if (frc != 0)
+    if (frc == 0)
     {
-        slot_off = -1;
-        for (uint64_t i = 0; i < hdr.row_count; i++)
+        if (db_off_to_slot(slot_off, hdr.row_size, &page, &slot) != 0)
         {
-            long long off = db_row_offset(i, hdr.row_size);
-            if (off < 0 || pager_read(pg, off, &r, sizeof(r)) != 0)
+            pager_close(pg);
+            return -1;
+        }
+        reused = 1;
+    }
+    else
+    {
+        uint32_t last = hdr.data_last;
+        uint32_t used = 0;
+        if (last != 0)
+        {
+            unsigned char *p = NULL;
+            if (pager_get(pg, last, &p) != 0)
             {
-                fprintf(stderr, "读取记录失败\n");
                 pager_close(pg);
                 return -2;
             }
-            if (r.id <= 0)
-            {
-                slot_off = (int64_t)off;
-                break;
-            }
+            used = page_hdr(p)->n_slots;
         }
+        if (last == 0 || used >= rpp)
+        {
+            if (db_data_page_new(pg, &hdr, &last) != 0)
+            {
+                pager_close(pg);
+                return -2;
+            }
+            used = 0;
+        }
+        page = last;
+        slot = (uint16_t)used;
     }
 
-    uint64_t old_count = hdr.row_count;
-    int reused = (slot_off >= 0);
-    int64_t write_off = reused ? slot_off : db_row_offset(old_count, hdr.row_size);
-    if (write_off < 0)
+    long long off = db_slot_to_off(page, slot, hdr.row_size);
+    if (off < 0)
     {
-        fprintf(stderr, "计算写入偏移失败\n");
+        pager_close(pg);
+        return -1;
+    }
+
+    /* 目标数据页的新页头：追加时槽数 +1，复用槽时不变 */
+    unsigned char *pp = NULL;
+    if (pager_get(pg, page, &pp) != 0)
+    {
         pager_close(pg);
         return -2;
     }
-
-    /* WAL：行 + pop/回填后的头 */
-    db_header_t post;
-    if (db_header_load(pg, &post) != 0)
+    page_hdr_t post_page = *page_hdr(pp);
+    if (!reused)
     {
-        fprintf(stderr, "读取文件头失败\n");
-        pager_close(pg);
-        return -2;
+        post_page.n_slots = (uint16_t)(post_page.n_slots + 1);
     }
+    db_header_t post = hdr;
     if (!reused)
     {
         post.row_count = old_count + 1;
-    }
-    if (wal_row(db_path, write_off, st->row) != 0 ||
-        wal_head(db_path, &post) != 0)
-    {
-        pager_close(pg);
-        return -2;
-    }
-    if (pager_write(pg, write_off, st->row, sizeof(st->row)) != 0)
-    {
-        fprintf(stderr, "写入记录失败\n");
-        pager_close(pg);
-        return -2;
-    }
-    if (!reused)
-    {
-        /* 先写行、再回填头 */
-        hdr.row_count = old_count + 1;
-        if (db_header_store(pg, &hdr) != 0)
+        if (hdr.data_last == 0)
         {
-            fprintf(stderr, "回填文件头失败\n");
-            pager_close(pg);
-            return -2;
+            post.data_first = page;
+            post.data_last = page;
+        }
+        else
+        {
+            post.data_last = page;
         }
     }
-    if (pager_flush(pg) != 0)
+
+    /* 先写 WAL：行 + 数据页页头 + 元数据页（索引不入 WAL，可重建） */
+    if (wal_row(db_path, off, st->row) != 0 ||
+        wal_cell(db_path, (int64_t)page * (int64_t)PAGE_SIZE, &post_page, sizeof(post_page)) != 0 ||
+        wal_head(db_path, &post, sizeof(post)) != 0)
     {
-        fprintf(stderr, "数据 fsync 失败\n");
+        pager_close(pg);
+        return -2;
+    }
+
+    if (pager_write(pg, off, st->row, sizeof(student_t)) != 0)
+    {
+        pager_close(pg);
+        return -2;
+    }
+    if (pager_get(pg, page, &pp) != 0)
+    {
+        pager_close(pg);
+        return -2;
+    }
+    *page_hdr(pp) = post_page;
+    if (pager_mark_dirty(pg, page) != 0)
+    {
+        pager_close(pg);
+        return -2;
+    }
+    hdr = post;
+    if (db_header_store(pg, &hdr) != 0)
+    {
+        pager_close(pg);
+        return -2;
+    }
+    row_loc_t loc;
+    loc.page = page;
+    loc.slot = slot;
+    if (btree_insert(pg, &hdr, st->qid, loc) != 0 || pager_flush(pg) != 0)
+    {
+        fprintf(stderr, "插入成功但索引更新失败，请重建索引\n");
         pager_close(pg);
         return -2;
     }
@@ -491,25 +488,10 @@ int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
         return -2;
     }
 
-    /* 索引加一（无索引则全量重建） */
-    int prc = idx_insert(db_path, st->qid, write_off);
-    if (prc == -1)
-    {
-        if (build_index(db_path) != 0)
-        {
-            fprintf(stderr, "数据已写入，但索引重建失败，请手动执行 index\n");
-            return -2;
-        }
-    }
-    else if (prc != 0)
-    {
-        fprintf(stderr, "索引与数据不一致，请重建索引\n");
-        return 1;
-    }
     if (out != NULL)
     {
         out->reused = reused;
-        out->write_off = write_off;
+        out->write_off = off;
         out->old_count = old_count;
     }
     return 0;

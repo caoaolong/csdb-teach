@@ -9,6 +9,7 @@
 
 #include "engine.h"
 #include "index.h"
+#include "page.h"
 #include "wal.h"
 
 #define WAL_MAGIC "CSDBWAL1"
@@ -97,9 +98,10 @@ int wal_cell(const char *db_path, int64_t off, const void *data, unsigned long l
     return wal_append(db_path, WAL_CELL, off, data, (uint32_t)len);
 }
 
-int wal_head(const char *db_path, const void *hdr32)
+int wal_head(const char *db_path, const void *hdr, unsigned long len)
 {
-    return wal_append(db_path, WAL_HEAD, 0, hdr32, 32);
+    /* v3：元数据在 page 0 的页头之后，不再是文件前 32 字节 */
+    return wal_append(db_path, WAL_HEAD, (int64_t)PAGE_BODY_OFF, hdr, (uint32_t)len);
 }
 
 int wal_row(const char *db_path, int64_t off, const void *row)
@@ -226,7 +228,7 @@ int wal_recover(const char *db_path)
                 rc = 1;
                 break;
             }
-            long long dst = (f.type == WAL_HEAD) ? 0 : f.off;
+            long long dst = (f.type == WAL_HEAD) ? (long long)PAGE_BODY_OFF : f.off;
             if (fseeko(db, dst, SEEK_SET) != 0 ||
                 fwrite(payload, f.len, 1, db) != 1)
             {

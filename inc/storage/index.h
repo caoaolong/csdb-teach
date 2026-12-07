@@ -4,33 +4,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define IDX_MAGIC "CSDBIDX1"
-#define IDX_MAGIC_LEN 8
-
-typedef struct
-{
-    int64_t id;
-    int64_t offset;
-} idx_entry_t;
-
-typedef struct
-{
-    char magic[IDX_MAGIC_LEN];
-    int64_t db_size;
-    int64_t db_mtime;
-    uint64_t count;
-} idx_header_t;
-
+/* v3 起索引内嵌在 .dbd 的索引页里（见 btree.h），不再有独立索引文件。
+ * 本模块只保留两件事：.wal 路径推导、从数据页全量重建 B+ 树。
+ * derive_dbi_path 名字沿用旧称，作用是把 ".dbd" 换成 ".dbi"/".wal"。 */
 void derive_dbi_path(const char *db_path, char *out, size_t cap);
 
+/* 扫描所有数据页重建索引；成功 0，失败 -1 */
 int build_index(const char *db_path);
-
-int idx_lookup(const char *db_path, int64_t qid, int64_t *offset_out);
-
-/* 单条目删/插（调用前须已 lookup，索引新鲜） */
-int idx_remove(const char *db_path, int64_t qid); /* 1 删掉；0 本无；-1 无索引；-2 损坏 */
-int idx_insert(const char *db_path, int64_t qid, int64_t offset); /* 0 写入；1 已存在；-1 无索引；-2 损坏 */
-
-int idx_refresh(const char *db_path);
 
 #endif
