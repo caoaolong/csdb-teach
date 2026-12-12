@@ -127,7 +127,7 @@ static char *json_ok(rows_t *r, const char *extra)
     return json_ok_cols(r, extra, NULL);
 }
 
-/* 从 .dbd 路径取库名（去掉目录与 .dbd 后缀） */
+/* 从 .csdb 路径取库名（去掉目录与 .csdb 后缀） */
 static void db_name_from_path(const char *path, char *out, size_t cap)
 {
     const char *base = path;
@@ -140,15 +140,17 @@ static void db_name_from_path(const char *path, char *out, size_t cap)
     }
     snprintf(out, cap, "%s", base);
     size_t n = strlen(out);
-    if (n >= 4)
+    if (n >= 5)
     {
-        const char *ext = out + n - 4;
-        if (ext[0] == '.' &&
-            (ext[1] == 'd' || ext[1] == 'D') &&
-            (ext[2] == 'b' || ext[2] == 'B') &&
-            (ext[3] == 'd' || ext[3] == 'D'))
+        const char *ext = out + n - 5;
+        int is_csdb = ext[0] == '.' &&
+                      (ext[1] == 'c' || ext[1] == 'C') &&
+                      (ext[2] == 's' || ext[2] == 'S') &&
+                      (ext[3] == 'd' || ext[3] == 'D') &&
+                      (ext[4] == 'b' || ext[4] == 'B');
+        if (is_csdb)
         {
-            out[n - 4] = '\0';
+            out[n - 5] = '\0';
         }
     }
 }

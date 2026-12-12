@@ -25,14 +25,14 @@ program
       const ok = await client.health();
       if (!ok) {
         console.error(
-          `错误: 后端异常（${client.base}/health）。请先启动: csdbm <dbd> --serve ${port}`,
+          `错误: 后端异常（${client.base}/health）。请先启动: csdbm <库.csdb> --serve ${port}`,
         );
         process.exit(1);
       }
     } catch (e) {
       console.error(
         `错误: 连接失败 ${client.base}（${e instanceof Error ? e.message : String(e)}）\n` +
-          `请先启动: csdbm <dbd> --serve ${port}`,
+          `请先启动: csdbm <库.csdb> --serve ${port}`,
       );
       process.exit(1);
     }

@@ -189,6 +189,21 @@ int import_csv(const char *csv_path, const char *db_path)
             set_text(r.phone, sizeof(r.phone), v);
         }
 
+        uint32_t rpp = db_rows_per_page(sizeof(student_t));
+        if (rpp > 0 && count % rpp == 0)
+        {
+            uint32_t page_no = 1u + (uint32_t)(count / rpp);
+            if (pager_format_page(pg, page_no, PAGE_TYPE_DATA,
+                                  CSDB_TABLE_STUDENTS, 0, 0) != 0)
+            {
+                fprintf(stderr, "格式化数据页失败\n");
+                free(line);
+                fclose(fp);
+                pager_close(pg);
+                remove(tmp_path);
+                return 1;
+            }
+        }
         long long off = db_row_offset(count, sizeof(student_t));
         if (off < 0 || pager_write(pg, off, &r, sizeof(r)) != 0)
         {
@@ -204,7 +219,23 @@ int import_csv(const char *csv_path, const char *db_path)
     free(line);
     fclose(fp);
 
-    /* 回填行数 */
+    /* 回填每页槽数与行数 */
+    {
+        uint32_t rpp = db_rows_per_page(sizeof(student_t));
+        uint32_t data_pages = db_data_page_count(count, sizeof(student_t));
+        for (uint32_t p = 0; p < data_pages; p++)
+        {
+            uint64_t remain = count - (uint64_t)p * rpp;
+            uint16_t slots = (uint16_t)(remain > rpp ? rpp : remain);
+            if (pager_set_slot_count(pg, 1u + p, slots) != 0)
+            {
+                fprintf(stderr, "回填页头失败\n");
+                pager_close(pg);
+                remove(tmp_path);
+                return 1;
+            }
+        }
+    }
     hdr.row_count = count;
     if (db_header_store(pg, &hdr) != 0 || pager_flush(pg) != 0)
     {

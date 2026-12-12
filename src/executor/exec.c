@@ -233,20 +233,32 @@ int exec_update(const char *db_path, const stmt_t *st)
         return -1;
     }
 
-    /* 先写 WAL 再改数据 */
-    if (wal_cell(db_path, target_off + (long long)st->assign.off,
-                 st->assign.val, st->assign.size) != 0)
-    {
-        return -2;
-    }
     pager_t *pg = pager_open(db_path, 1);
     if (pg == NULL)
     {
         perror("打开文件失败");
         return -2;
     }
+    db_header_t pre;
+    if (db_header_load(pg, &pre) != 0)
+    {
+        fprintf(stderr, "读取文件头失败\n");
+        pager_close(pg);
+        return -2;
+    }
+    db_header_t post = pre;
+    post.data_version = pre.data_version + 1;
+    /* 先写 WAL 再改数据 */
+    if (wal_cell(db_path, target_off + (long long)st->assign.off,
+                 st->assign.val, st->assign.size) != 0 ||
+        wal_head(db_path, &post) != 0)
+    {
+        pager_close(pg);
+        return -2;
+    }
     if (pager_write(pg, target_off + (long long)st->assign.off,
                     st->assign.val, st->assign.size) != 0 ||
+        db_header_store(pg, &post) != 0 ||
         pager_flush(pg) != 0)
     {
         fprintf(stderr, "写入记录失败\n");
@@ -259,10 +271,10 @@ int exec_update(const char *db_path, const stmt_t *st)
         return -2;
     }
 
-    /* 只刷索引头 */
+    /* 索引内容不变，只同步索引版本 */
     if (idx_refresh(db_path) != 0)
     {
-        fprintf(stderr, "数据已更新，但索引头刷新失败，请手动执行 index\n");
+        fprintf(stderr, "数据已更新，但索引信息刷新失败，请手动执行 index\n");
         return -2;
     }
     return 0;
@@ -313,6 +325,7 @@ int exec_delete(const char *db_path, const stmt_t *st)
     int64_t tomb = TOMBSTONE_ID;
     db_header_t post = pre;
     post.free_head = (uint64_t)target_off;
+    post.data_version = pre.data_version + 1;
     int64_t old_head = (int64_t)pre.free_head;
     if (wal_cell(db_path, target_off, &tomb, sizeof(tomb)) != 0 ||
         wal_cell(db_path, target_off + FREE_NEXT_OFF, &old_head, sizeof(old_head)) != 0 ||
@@ -333,6 +346,23 @@ int exec_delete(const char *db_path, const stmt_t *st)
         fprintf(stderr, "空闲链更新失败\n");
         pager_close(pg);
         return -2;
+    }
+    /* db_free_push 会重写文件头，这里补回本次数据版本 */
+    {
+        db_header_t cur;
+        if (db_header_load(pg, &cur) != 0)
+        {
+            fprintf(stderr, "读取文件头失败\n");
+            pager_close(pg);
+            return -2;
+        }
+        cur.data_version = post.data_version;
+        if (db_header_store(pg, &cur) != 0)
+        {
+            fprintf(stderr, "回填文件头失败\n");
+            pager_close(pg);
+            return -2;
+        }
     }
     if (pager_flush(pg) != 0)
     {
@@ -397,7 +427,8 @@ int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
 
     long long expect_size = db_file_size_for_rows(hdr.row_count, hdr.row_size);
     long long fsize = (long long)pager_npage(pg) * (long long)PAGE_SIZE;
-    if (expect_size < 0 || fsize != expect_size)
+    /* 主文件尾部还可能有索引区/待复用页，因此只校验数据区下限 */
+    if (expect_size < 0 || fsize < expect_size)
     {
         fprintf(stderr, "数据文件大小与头不一致（可能损坏），请检查: %s\n", db_path);
         pager_close(pg);
@@ -452,13 +483,49 @@ int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
         pager_close(pg);
         return -2;
     }
+    post.data_version = post.data_version + 1;
     if (!reused)
     {
         post.row_count = old_count + 1;
+        /* 追加写若覆盖索引区首个页，先废弃旧索引，写后由 idx_insert 触发重建 */
+        if (post.index_first_page != 0 &&
+            write_off >= (int64_t)post.index_first_page * (int64_t)PAGE_SIZE)
+        {
+            post.index_first_page = 0;
+            post.index_count = 0;
+            post.index_version = 0;
+        }
+    }
+    /* 追加到新数据页时，先在 WAL 中记录该页页头，保证重放后类型正确 */
+    uint32_t rpp = db_rows_per_page(hdr.row_size);
+    int need_format = !reused && rpp > 0 && (old_count % rpp) == 0;
+    uint32_t write_page = (uint32_t)((uint64_t)write_off / PAGE_SIZE);
+    if (need_format)
+    {
+        page_header_t phdr;
+        memset(&phdr, 0, sizeof(phdr));
+        memcpy(phdr.magic, PAGE_MAGIC, sizeof(phdr.magic));
+        phdr.type = PAGE_TYPE_DATA;
+        phdr.page_no = write_page;
+        phdr.table_id = CSDB_TABLE_STUDENTS;
+        if (wal_cell(db_path, (int64_t)write_page * (int64_t)PAGE_SIZE,
+                     &phdr, sizeof(phdr)) != 0)
+        {
+            pager_close(pg);
+            return -2;
+        }
     }
     if (wal_row(db_path, write_off, st->row) != 0 ||
         wal_head(db_path, &post) != 0)
     {
+        pager_close(pg);
+        return -2;
+    }
+    if (need_format &&
+        pager_format_page(pg, write_page, PAGE_TYPE_DATA,
+                          CSDB_TABLE_STUDENTS, 0, 0) != 0)
+    {
+        fprintf(stderr, "格式化数据页失败\n");
         pager_close(pg);
         return -2;
     }
@@ -468,16 +535,20 @@ int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
         pager_close(pg);
         return -2;
     }
-    if (!reused)
+    /* 先写行、再回填头（复用槽也要更新数据版本与空闲链头） */
+    if (db_header_store(pg, &post) != 0)
     {
-        /* 先写行、再回填头 */
-        hdr.row_count = old_count + 1;
-        if (db_header_store(pg, &hdr) != 0)
-        {
-            fprintf(stderr, "回填文件头失败\n");
-            pager_close(pg);
-            return -2;
-        }
+        fprintf(stderr, "回填文件头失败\n");
+        pager_close(pg);
+        return -2;
+    }
+    if (!reused &&
+        pager_set_slot_count(pg, write_page,
+                             (uint16_t)((old_count % rpp) + 1)) != 0)
+    {
+        fprintf(stderr, "回填页头失败\n");
+        pager_close(pg);
+        return -2;
     }
     if (pager_flush(pg) != 0)
     {

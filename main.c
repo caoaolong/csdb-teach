@@ -10,7 +10,7 @@
 
 int main(int argc, char *argv[])
 {
-    /* HTTP 服务：csdbm <数据.dbd> --serve <port> */
+    /* HTTP 服务：csdbm <数据.csdb> --serve <port> */
     if (strcmp(argv[2], "--serve") == 0)
     {
         char *end = NULL;
@@ -30,13 +30,13 @@ int main(int argc, char *argv[])
     if (argc < 3)
     {
         /* 导入CSV数据 */
-        fprintf(stderr, "用法: %s <csv文件> import <输出.dbd>\n", argv[0]);
-        fprintf(stderr, "示例: %s students.csv import students.dbd\n", argv[0]);
+        fprintf(stderr, "用法: %s <csv文件> import <输出.csdb>\n", argv[0]);
+        fprintf(stderr, "示例: %s students.csv import students.csdb\n", argv[0]);
         /* 创建索引 */
-        fprintf(stderr, "用法: %s <数据.dbd> index\n", argv[0]);
+        fprintf(stderr, "用法: %s <数据.csdb> index\n", argv[0]);
         /* HTTP 服务（SQL 统一入口） */
-        fprintf(stderr, "用法: %s <数据.dbd> --serve <port>\n", argv[0]);
-        fprintf(stderr, "示例: %s students.dbd --serve 8000\n", argv[0]);
+        fprintf(stderr, "用法: %s <数据.csdb> --serve <port>\n", argv[0]);
+        fprintf(stderr, "示例: %s students.csdb --serve 8000\n", argv[0]);
         return 2;
     }
 
@@ -44,12 +44,12 @@ int main(int argc, char *argv[])
     {
         if (argc != 4)
         {
-            fprintf(stderr, "用法: %s <csv文件> import <输出.dbd>\n", argv[0]);
+            fprintf(stderr, "用法: %s <csv文件> import <输出.csdb>\n", argv[0]);
             return 2;
         }
         return import_csv(argv[1], argv[3]);
     }
-    /* 读/写 .dbd 前先重放 WAL */
+    /* 读/写 .csdb 前先重放 WAL */
     if (wal_recover(argv[1]) != 0)
     {
         fprintf(stderr, "WAL 恢复失败，请检查数据文件\n");

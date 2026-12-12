@@ -1,7 +1,7 @@
 {
   "name": "csdb-fm",
   "version": "0.1.0",
-  "description": "csdb-fm: 可视化查看 csdb-teach 二进制格式（.dbd 数据文件 / .dbi 索引文件）的 TUI 工具",
+  "description": "csdb-fm: 可视化查看 csdb-teach 二进制格式（.csdb 主文件 / .dbi 索引文件）的 TUI 工具",
   "type": "module",
   "license": "MIT",
   "author": "csdb-teach",

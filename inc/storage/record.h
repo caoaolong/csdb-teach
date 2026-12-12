@@ -7,9 +7,13 @@
 
 #include "pager.h"
 
-#define DB_MAGIC "CSDBD002"
+#define DB_MAGIC "CSDB0001"
 #define DB_MAGIC_LEN 8
-#define DB_VERSION 2u
+#define DB_VERSION 1u
+
+/* 当前固定教学表的页头标识（多表时由目录提供） */
+#define CSDB_TABLE_STUDENTS 1u
+#define CSDB_INDEX_PRIMARY 1u
 
 /* 删除行标志哨兵：id <= 0 的行视为已删除（真实 id 从 1 开始） */
 #define TOMBSTONE_ID ((int64_t)-1)
@@ -30,6 +34,11 @@ typedef struct
     uint32_t row_size;
     uint64_t row_count;
     uint64_t free_head; /* 空闲槽绝对文件偏移；0 表示空 */
+    uint64_t index_count; /* 内嵌索引条目数 */
+    uint64_t data_version; /* 每次数据变更递增 */
+    uint64_t index_version; /* 索引同步时的数据版本 */
+    uint32_t index_first_page; /* 索引区首个页号；0 表示无索引 */
+    uint32_t reserved;
 } db_header_t;
 
 typedef struct
@@ -50,13 +59,16 @@ typedef struct
 /* 每页可容纳完整行数（行不跨页） */
 uint32_t db_rows_per_page(uint32_t row_size);
 
+/* 数据区页数（不含 Page 0 与索引区） */
+uint32_t db_data_page_count(uint64_t row_count, uint32_t row_size);
+
 /* 第 rid 行首字节偏移（rid 从 0 起；数据从 page 1 起） */
 long long db_row_offset(uint64_t rid, uint32_t row_size);
 
-/* 容纳 row_count 行所需文件字节数（页对齐） */
+/* 容纳 row_count 行的数据区文件字节数（页对齐，不含索引区） */
 long long db_file_size_for_rows(uint64_t row_count, uint32_t row_size);
 
-/* 读并校验文件头（FILE*，供 index/WAL 等仍直接开文件的路径） */
+/* 读并校验文件头（FILE*，供 WAL 等仍直接开文件的路径） */
 int db_read_header(FILE *fp, db_header_t *out);
 
 /* 经 Pager 读写页 0 上的文件头 */

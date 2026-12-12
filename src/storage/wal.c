@@ -8,7 +8,7 @@
 #include <sys/types.h>
 
 #include "engine.h"
-#include "index.h"
+#include "record.h"
 #include "wal.h"
 
 #define WAL_MAGIC "CSDBWAL1"
@@ -37,9 +37,10 @@ _Static_assert(sizeof(wal_frame_t) == WAL_HDR_SIZE, "wal frame must be 32 bytes"
 
 void derive_wal_path(const char *db_path, char *out, unsigned long cap)
 {
-    derive_dbi_path(db_path, out, cap); /* 复用去后缀逻辑 */
-    size_t n = strlen(out);
-    if (n + 4 >= cap)
+    /* WAL 与主文件同生命周期但独立成文件：students.csdb -> students.csdb-wal */
+    size_t n = strlen(db_path);
+    const char suffix[] = "-wal";
+    if (n + sizeof(suffix) > (size_t)cap)
     {
         if (cap > 0)
         {
@@ -47,7 +48,8 @@ void derive_wal_path(const char *db_path, char *out, unsigned long cap)
         }
         return;
     }
-    memcpy(out + n - 4, ".wal", 5); /* 盖掉 .dbi */
+    memcpy(out, db_path, n);
+    memcpy(out + n, suffix, sizeof(suffix)); /* 含 NUL */
 }
 
 /* 追加 frame + payload 并 fsync */
@@ -97,9 +99,9 @@ int wal_cell(const char *db_path, int64_t off, const void *data, unsigned long l
     return wal_append(db_path, WAL_CELL, off, data, (uint32_t)len);
 }
 
-int wal_head(const char *db_path, const void *hdr32)
+int wal_head(const char *db_path, const void *hdr)
 {
-    return wal_append(db_path, WAL_HEAD, 0, hdr32, 32);
+    return wal_append(db_path, WAL_HEAD, 0, hdr, (uint32_t)sizeof(db_header_t));
 }
 
 int wal_row(const char *db_path, int64_t off, const void *row)
@@ -226,7 +228,7 @@ int wal_recover(const char *db_path)
                 rc = 1;
                 break;
             }
-            long long dst = (f.type == WAL_HEAD) ? 0 : f.off;
+            long long dst = (f.type == WAL_HEAD) ? (long long)PAGE_HEADER_SIZE : f.off;
             if (fseeko(db, dst, SEEK_SET) != 0 ||
                 fwrite(payload, f.len, 1, db) != 1)
             {

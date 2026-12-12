@@ -6,7 +6,7 @@
 
 ```bash
 # 终端 1：启动后端
-./build/csdbm ./build/students.dbd --serve 18080
+./build/csdbm ./build/students.csdb --serve 18080
 
 # 终端 2：客户端
 cd tools/csdb-client

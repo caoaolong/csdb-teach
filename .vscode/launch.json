@@ -9,7 +9,7 @@
       "type": "cppdbg",
       "request": "launch",
       "program": "${workspaceFolder}/build/csdbm.exe",
-      "args": ["./build/students.dbd", "--serve", "18080"],
+      "args": ["./build/students.csdb", "--serve", "18080"],
       "stopAtEntry": false,
       "cwd": "${workspaceFolder}",
       "environment": [],

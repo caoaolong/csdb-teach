@@ -7,6 +7,9 @@ import {
   DBI_ENTRY_SIZE,
   DBI_HEADER_SIZE,
   DBD_FIELDS,
+  PAGE_HEADER_SIZE,
+  PAGE_SIZE,
+  PAGE_TYPE_NAMES,
   fmtOff,
   freeChain,
   hexDump,
@@ -15,6 +18,8 @@ import {
   parseDbdRow,
   parseDbiEntry,
   parseDbiHeader,
+  parsePageHeader,
+  rowOffset,
 } from './format.js';
 
 export interface FmInput {
@@ -49,13 +54,24 @@ function HeaderView({ file }: { file: FmInput }) {
   const rows: Array<[string, string, string]> =
     kind === 'dbd'
       ? (() => {
+          const p = parsePageHeader(buf, 0);
           const h = parseDbdHeader(buf);
           return [
-            ['0', '8', `magic = ${buf.subarray(0, 8).toString('ascii')}`],
-            ['8', '4', `version = ${h.version}`],
-            ['12', '4', `row_size = ${h.rowSize}`],
-            ['16', '8', `row_count = ${String(h.rowCount)}（含墓碑槽位）`],
-            ['24', '8', `free_head = ${String(h.freeHead)}（0=空闲链空）`],
+            ['0', '4', `page_magic = ${buf.subarray(0, 4).toString('ascii')}`],
+            ['4', '2', `page_type = ${p.type} (${PAGE_TYPE_NAMES[p.type] ?? 'UNKNOWN'})`],
+            ['8', '4', `page_no = ${p.pageNo}`],
+            ['12', '4', `table_id = ${p.tableId}`],
+            ['16', '4', `index_id = ${p.indexId}`],
+            ['20', '2', `slot_count = ${p.slotCount}`],
+            ['32', '8', `magic = ${buf.subarray(32, 40).toString('ascii')}`],
+            ['40', '4', `version = ${h.version}`],
+            ['44', '4', `row_size = ${h.rowSize}`],
+            ['48', '8', `row_count = ${String(h.rowCount)}（含墓碑槽位）`],
+            ['56', '8', `free_head = ${String(h.freeHead)}（0=空闲链空）`],
+            ['64', '8', `index_count = ${String(h.indexCount)}（内嵌索引条目数）`],
+            ['72', '8', `data_version = ${String(h.dataVersion)}`],
+            ['80', '8', `index_version = ${String(h.indexVersion)}`],
+            ['88', '4', `index_first_page = ${h.indexFirstPage}（0=无索引）`],
           ];
         })()
       : (() => {
@@ -77,7 +93,7 @@ function HeaderView({ file }: { file: FmInput }) {
       ))}
       <Box marginTop={1} flexDirection="column">
         <Text dimColor>-- 原始字节 --</Text>
-        {hexDump(buf.subarray(0, kind === 'dbd' ? DBD_HEADER_SIZE : DBI_HEADER_SIZE), 0).map((l, i) => (
+        {hexDump(buf.subarray(0, kind === 'dbd' ? PAGE_HEADER_SIZE + DBD_HEADER_SIZE : DBI_HEADER_SIZE), 0).map((l, i) => (
           <Text key={i}>{l}</Text>
         ))}
       </Box>
@@ -103,7 +119,7 @@ function RowsView({ file, cursor }: { file: FmInput; cursor: number }) {
       kind === 'dbd'
         ? (() => {
             const r = parseDbdRow(buf, i);
-            return `#${i} @${DBD_HEADER_SIZE + i * DBD_ROW_SIZE}  id=${String(r.id)}  ${r.studentNo}  ${r.name}`;
+            return `#${i} @${r.offset}  id=${String(r.id)}  ${r.studentNo}  ${r.name}`;
           })()
         : (() => {
             const e = parseDbiEntry(buf, i);
@@ -142,7 +158,7 @@ function DetailView({ file, cursor }: { file: FmInput; cursor: number }) {
           <Text color="cyan">+0 宽 8</Text> id = {String(e.id)}
         </Text>
         <Text>
-          <Text color="cyan">+8 宽 8</Text> offset = {fmtOff(e.offset)}（指向源 CSV 字节）
+          <Text color="cyan">+8 宽 8</Text> offset = {fmtOff(e.offset)}（指向 .csdb 记录偏移）
         </Text>
         <Box marginTop={1} flexDirection="column">
           {hexDump(buf.subarray(base, base + DBI_ENTRY_SIZE), base).map((l, i) => (
@@ -219,15 +235,24 @@ function LayoutView({ file, cursor }: { file: FmInput; cursor: number }) {
   const count = Number(h.rowCount);
   const chain = freeChain(buf);
   const marks = [0, count - 1, cursor].filter((v, i, a) => v >= 0 && v < count && a.indexOf(v) === i);
+  const firstRowOff = count > 0 ? rowOffset(0, h.rowSize) : PAGE_SIZE;
+  const lastRowOff = count > 0 ? rowOffset(count - 1, h.rowSize) : PAGE_SIZE;
+  const indexStart = h.indexFirstPage * PAGE_SIZE;
+  const indexEnd = indexStart + PAGE_HEADER_SIZE + Number(h.indexCount) * DBI_ENTRY_SIZE - 1;
   return (
     <Box flexDirection="column">
-      <Text>[0 .. 31] 文件头 32B magic=CSDBD002 version={h.version} free_head={String(h.freeHead)}</Text>
+      <Text>[0 .. {PAGE_SIZE - 1}] 文件头页（页头 {PAGE_HEADER_SIZE}B + 文件头 {DBD_HEADER_SIZE}B）magic=CSDB0001 version={h.version} free_head={String(h.freeHead)}</Text>
       <Text>
-        [32 .. {32 + count * DBD_ROW_SIZE - 1}] 记录区 {count} × {DBD_ROW_SIZE}B
+        [{firstRowOff} .. {count > 0 ? lastRowOff + DBD_ROW_SIZE - 1 : PAGE_SIZE - 1}] 记录区 {count} × {DBD_ROW_SIZE}B
         {chain.length > 0 ? `（空闲链: ${chain.map((r) => `#${r}`).join(' -> ')} -> 空）` : '（无空闲槽）'}
       </Text>
+      {h.indexFirstPage > 0 ? (
+        <Text>[{indexStart} .. {indexEnd}] 内嵌索引区 {String(h.indexCount)} 条（首个页号 {h.indexFirstPage}）</Text>
+      ) : (
+        <Text dimColor>尚无内嵌索引区（可执行 csdbm &lt;库.csdb&gt; index）</Text>
+      )}
       {marks.map((i) => {
-        const off = DBD_HEADER_SIZE + i * DBD_ROW_SIZE;
+        const off = rowOffset(i, h.rowSize);
         const tombMark = isTombstone(parseDbdRow(buf, i).id) ? ' [空闲槽]' : '';
         return (
           <Text key={i} color={i === cursor ? 'green' : undefined}>
@@ -238,7 +263,7 @@ function LayoutView({ file, cursor }: { file: FmInput; cursor: number }) {
         );
       })}
       <Text dimColor>
-        公式：行偏移 = 32 + rid × {DBD_ROW_SIZE} · 行定长所以改值不移位 · 文件共 {buf.length}{' '}
+        公式：行偏移 = (1 + rid / 每页行数) × {PAGE_SIZE} + {PAGE_HEADER_SIZE} + (rid % 每页行数) × {DBD_ROW_SIZE} · 文件共 {buf.length}{' '}
         字节（{path}）
       </Text>
     </Box>
@@ -279,7 +304,7 @@ export default function App({ file }: { file: FmInput }) {
     <Box flexDirection="column">
       <Box marginBottom={1}>
         <Text bold color="cyan">
-          {file.kind === 'dbd' ? '◉ .dbd 数据文件' : '◉ .dbi 索引文件'}
+          {file.kind === 'dbd' ? '◉ .csdb 主文件' : '◉ .dbi 索引文件'}
         </Text>
         <Text dimColor> {file.path}</Text>
       </Box>

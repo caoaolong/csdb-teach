@@ -4,24 +4,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define IDX_MAGIC "CSDBIDX1"
-#define IDX_MAGIC_LEN 8
-
+/* 内嵌索引条目：按 id 升序连续存放于 .csdb 数据页之后 */
 typedef struct
 {
     int64_t id;
     int64_t offset;
 } idx_entry_t;
 
-typedef struct
-{
-    char magic[IDX_MAGIC_LEN];
-    int64_t db_size;
-    int64_t db_mtime;
-    uint64_t count;
-} idx_header_t;
+/* 索引条目每页数量 */
+uint32_t idx_entries_per_page(void);
 
-void derive_dbi_path(const char *db_path, char *out, size_t cap);
+/* 容纳 count 个索引条目所需页数 */
+uint32_t idx_page_count(uint64_t count);
 
 int build_index(const char *db_path);
 

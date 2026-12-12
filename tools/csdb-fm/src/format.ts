@@ -8,35 +8,72 @@ import type { Buffer } from 'node:buffer';
  * 这里一律按 LE 解码。换大端机器需同步两边（教学暂不处理）。
  */
 
-export const DBD_MAGIC = 'CSDBD002';
+export const DBD_MAGIC = 'CSDB0001';
 export const DBI_MAGIC = 'CSDBIDX1';
-export const DBD_HEADER_SIZE = 32;
+export const PAGE_HEADER_SIZE = 32;
+export const DB_HEADER_OFFSET = PAGE_HEADER_SIZE;
+export const DBD_HEADER_SIZE = 64;
 export const DBD_ROW_SIZE = 280;
 export const PAGE_SIZE = 4096;
 export const DBI_HEADER_SIZE = 32;
 export const DBI_ENTRY_SIZE = 16;
 
-/** 每页可容纳完整行数（行不跨页） */
-export function rowsPerPage(rowSize: number = DBD_ROW_SIZE): number {
-  return Math.floor(PAGE_SIZE / rowSize);
+export const PAGE_TYPE_NAMES: Record<number, string> = {
+  0: 'FREE',
+  1: 'META',
+  2: 'DATA',
+  3: 'INDEX',
+};
+
+export interface PageHeader {
+  type: number;
+  level: number;
+  pageNo: number;
+  tableId: number;
+  indexId: number;
+  slotCount: number;
 }
 
-/** 第 rid 行首字节偏移（数据从 page 1 起） */
+export function parsePageHeader(buf: Buffer, pageNo: number): PageHeader {
+  const base = pageNo * PAGE_SIZE;
+  if (base + PAGE_HEADER_SIZE > buf.length) throw new RangeError(`页 #${pageNo} 越界（文件 ${buf.length} 字节）`);
+  if (buf.subarray(base, base + 4).toString('ascii') !== 'CSPG') throw new Error(`页 #${pageNo} 页头魔数不匹配`);
+  const dv = new DataView(buf.buffer, buf.byteOffset + base, PAGE_HEADER_SIZE);
+  const header = {
+    type: dv.getUint16(4, true),
+    level: dv.getUint16(6, true),
+    pageNo: dv.getUint32(8, true),
+    tableId: dv.getUint32(12, true),
+    indexId: dv.getUint32(16, true),
+    slotCount: dv.getUint16(20, true),
+  };
+  if (header.pageNo !== pageNo) throw new Error(`页头页号不匹配：文件位置 ${pageNo}，页头 ${header.pageNo}`);
+  return header;
+}
+
+/** 每页可容纳完整行数（行不跨页，扣除 32B 页头） */
+export function rowsPerPage(rowSize: number = DBD_ROW_SIZE): number {
+  return Math.floor((PAGE_SIZE - PAGE_HEADER_SIZE) / rowSize);
+}
+
+/** 第 rid 行首字节偏移（数据从 page 1 起，页内先跳过页头） */
 export function rowOffset(rid: number, rowSize: number = DBD_ROW_SIZE): number {
   const rpp = rowsPerPage(rowSize);
   const page = 1 + Math.floor(rid / rpp);
   const slot = rid % rpp;
-  return page * PAGE_SIZE + slot * rowSize;
+  return page * PAGE_SIZE + PAGE_HEADER_SIZE + slot * rowSize;
 }
 
 /** 绝对偏移 → 行号；非法返回 -1 */
 export function offsetToRid(off: bigint, rowSize: number = DBD_ROW_SIZE): number {
-  if (off < BigInt(PAGE_SIZE)) return -1;
+  if (off < BigInt(PAGE_SIZE + PAGE_HEADER_SIZE)) return -1;
   const rpp = BigInt(rowsPerPage(rowSize));
   const page = off / BigInt(PAGE_SIZE);
   const pageOff = off % BigInt(PAGE_SIZE);
-  if (pageOff % BigInt(rowSize) !== 0n) return -1;
-  const slot = pageOff / BigInt(rowSize);
+  if (pageOff < BigInt(PAGE_HEADER_SIZE)) return -1;
+  const payloadOff = pageOff - BigInt(PAGE_HEADER_SIZE);
+  if (payloadOff % BigInt(rowSize) !== 0n) return -1;
+  const slot = payloadOff / BigInt(rowSize);
   if (slot >= rpp) return -1;
   return Number((page - 1n) * rpp + slot);
 }
@@ -46,7 +83,10 @@ export type FileKind = 'dbd' | 'dbi' | 'unknown';
 export function detectKind(buf: Buffer): FileKind {
   if (buf.length < 8) return 'unknown';
   const magic = buf.subarray(0, 8).toString('ascii');
-  if (magic === DBD_MAGIC) return 'dbd';
+  const dbMagic = buf.length >= DB_HEADER_OFFSET + 8
+    ? buf.subarray(DB_HEADER_OFFSET, DB_HEADER_OFFSET + 8).toString('ascii')
+    : '';
+  if (dbMagic === DBD_MAGIC) return 'dbd';
   if (magic === DBI_MAGIC) return 'dbi';
   return 'unknown';
 }
@@ -63,25 +103,46 @@ export function loadFile(path: string): LoadedFile {
   return { path, buf: readFileSync(path), size: st.size };
 }
 
-/* ------------------------------- .dbd ------------------------------- */
+/* ------------------------------- .csdb ------------------------------- */
 
 export interface DbdHeader {
   version: number;
   rowSize: number;
   rowCount: bigint;
   freeHead: bigint;
+  indexCount: bigint;
+  dataVersion: bigint;
+  indexVersion: bigint;
+  indexFirstPage: number;
 }
 
 export function parseDbdHeader(buf: Buffer): DbdHeader {
-  if (buf.length < DBD_HEADER_SIZE) throw new Error(`文件过短（${buf.length} 字节），不是 .dbd`);
-  if (detectKind(buf) !== 'dbd') throw new Error('魔数不匹配，不是 .dbd 数据文件');
-  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (buf.length < DB_HEADER_OFFSET + DBD_HEADER_SIZE) throw new Error(`文件过短（${buf.length} 字节），不是 .csdb`);
+  if (detectKind(buf) !== 'dbd') throw new Error('魔数不匹配，不是 .csdb 主文件');
+  const dv = new DataView(buf.buffer, buf.byteOffset + DB_HEADER_OFFSET, DBD_HEADER_SIZE);
   return {
     version: dv.getUint32(8, true),
     rowSize: dv.getUint32(12, true),
     rowCount: dv.getBigUint64(16, true),
     freeHead: dv.getBigUint64(24, true),
+    indexCount: dv.getBigUint64(32, true),
+    dataVersion: dv.getBigUint64(40, true),
+    indexVersion: dv.getBigUint64(48, true),
+    indexFirstPage: dv.getUint32(56, true),
   };
+}
+
+/** 内嵌索引条目（位于 .csdb 数据页之后，每页先跳过页头） */
+export function parseEmbeddedIndexEntry(buf: Buffer, header: DbdHeader, index: number): DbiEntry {
+  if (index < 0) throw new RangeError(`索引条目号越界: ${index}`);
+  if (header.indexFirstPage === 0) throw new Error('主文件尚无内嵌索引');
+  const perPage = Math.floor((PAGE_SIZE - PAGE_HEADER_SIZE) / DBI_ENTRY_SIZE);
+  const page = header.indexFirstPage + Math.floor(index / perPage);
+  const slot = index % perPage;
+  const base = page * PAGE_SIZE + PAGE_HEADER_SIZE + slot * DBI_ENTRY_SIZE;
+  if (base + DBI_ENTRY_SIZE > buf.length) throw new RangeError(`索引条目 #${index} 越界（文件 ${buf.length} 字节）`);
+  const dv = new DataView(buf.buffer, buf.byteOffset + base, DBI_ENTRY_SIZE);
+  return { id: dv.getBigInt64(0, true), offset: dv.getBigInt64(8, true) };
 }
 
 /** 空闲链指针在行内偏移（与 C 端 FREE_NEXT_OFF 一致） */

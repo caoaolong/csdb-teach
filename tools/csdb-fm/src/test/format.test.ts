@@ -5,6 +5,7 @@ import {
   DBD_ROW_SIZE,
   DBI_ENTRY_SIZE,
   DBI_HEADER_SIZE,
+  PAGE_HEADER_SIZE,
   PAGE_SIZE,
   cstr,
   detectKind,
@@ -14,6 +15,7 @@ import {
   isTombstone,
   parseDbdHeader,
   parseDbdRow,
+  parsePageHeader,
   parseDbiEntry,
   parseDbiHeader,
   parseFreeNext,
@@ -21,14 +23,27 @@ import {
   rowToCsv,
 } from '../format.js';
 
-/** 构造 .dbd 测试块：页 0 头 + 页 1 上 2 行 */
+function writePageHeader(buf: Buffer, pageNo: number, type: number, slotCount: number): void {
+  const base = pageNo * PAGE_SIZE;
+  const dv = new DataView(buf.buffer, buf.byteOffset + base, PAGE_HEADER_SIZE);
+  buf.write('CSPG', base, 'ascii');
+  dv.setUint16(4, type, true);
+  dv.setUint32(8, pageNo, true);
+  dv.setUint32(12, type === 1 ? 0 : 1, true);
+  dv.setUint32(16, type === 3 ? 1 : 0, true);
+  dv.setUint16(20, slotCount, true);
+}
+
+/** 构造 .csdb 测试块：页 0 头 + 页 1 上 2 行 */
 function makeDbd(): Buffer {
   const buf = Buffer.alloc(PAGE_SIZE * 2);
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  buf.write('CSDBD002', 0, 'ascii');
-  dv.setUint32(8, 2, true);
-  dv.setUint32(12, DBD_ROW_SIZE, true);
-  dv.setBigUint64(16, 2n, true);
+  writePageHeader(buf, 0, 1, 0);
+  writePageHeader(buf, 1, 2, 2);
+  buf.write('CSDB0001', PAGE_HEADER_SIZE, 'ascii');
+  dv.setUint32(PAGE_HEADER_SIZE + 8, 1, true);
+  dv.setUint32(PAGE_HEADER_SIZE + 12, DBD_ROW_SIZE, true);
+  dv.setBigUint64(PAGE_HEADER_SIZE + 16, 2n, true);
   // 行 #0
   const b0 = rowOffset(0);
   dv.setBigInt64(b0, 7n, true);
@@ -71,13 +86,15 @@ describe('detectKind', () => {
   });
 });
 
-describe('dbd', () => {
+describe('csdb', () => {
   it('文件头解析正确', () => {
     const h = parseDbdHeader(makeDbd());
-    assert.equal(h.version, 2);
+    assert.equal(h.version, 1);
     assert.equal(h.rowSize, 280);
     assert.equal(h.rowCount, 2n);
     assert.equal(h.freeHead, 0n);
+    assert.equal(h.indexCount, 0n);
+    assert.equal(h.indexFirstPage, 0);
   });
 
   it('行解析正确（含中文与零填充）', () => {
@@ -88,11 +105,21 @@ describe('dbd', () => {
     assert.equal(r0.gender, '女');
     assert.equal(r0.age, 20);
     assert.equal(r0.score, 90);
-    assert.equal(r0.offset, PAGE_SIZE);
+    assert.equal(r0.offset, PAGE_SIZE + PAGE_HEADER_SIZE);
     const buf = makeDbd();
     const r1 = parseDbdRow(buf, 1);
     assert.equal(r1.name, 'doe, john');
-    assert.equal(r1.offset, PAGE_SIZE + DBD_ROW_SIZE);
+    assert.equal(r1.offset, PAGE_SIZE + PAGE_HEADER_SIZE + DBD_ROW_SIZE);
+  });
+
+  it('页头解析正确', () => {
+    const p0 = parsePageHeader(makeDbd(), 0);
+    assert.equal(p0.type, 1);
+    assert.equal(p0.pageNo, 0);
+    const p1 = parsePageHeader(makeDbd(), 1);
+    assert.equal(p1.type, 2);
+    assert.equal(p1.tableId, 1);
+    assert.equal(p1.slotCount, 2);
   });
 
   it('越界行抛 RangeError', () => {
