@@ -7,13 +7,10 @@
 
 #include "pager.h"
 
-#define DB_MAGIC "CSDB0001"
+/* v3：索引内嵌进 .csdb，魔数升级，旧库不兼容（需重新 import） */
+#define DB_MAGIC "CSDBD003"
 #define DB_MAGIC_LEN 8
-#define DB_VERSION 1u
-
-/* 当前固定教学表的页头标识（多表时由目录提供） */
-#define CSDB_TABLE_STUDENTS 1u
-#define CSDB_INDEX_PRIMARY 1u
+#define DB_VERSION 3u
 
 /* 删除行标志哨兵：id <= 0 的行视为已删除（真实 id 从 1 开始） */
 #define TOMBSTONE_ID ((int64_t)-1)
@@ -26,20 +23,6 @@
 #define COURSE_LEN 32
 #define EMAIL_LEN 64
 #define PHONE_LEN 32
-
-typedef struct
-{
-    char magic[DB_MAGIC_LEN];
-    uint32_t version;
-    uint32_t row_size;
-    uint64_t row_count;
-    uint64_t free_head; /* 空闲槽绝对文件偏移；0 表示空 */
-    uint64_t index_count; /* 内嵌索引条目数 */
-    uint64_t data_version; /* 每次数据变更递增 */
-    uint64_t index_version; /* 索引同步时的数据版本 */
-    uint32_t index_first_page; /* 索引区首个页号；0 表示无索引 */
-    uint32_t reserved;
-} db_header_t;
 
 typedef struct
 {
@@ -56,30 +39,56 @@ typedef struct
     char phone[PHONE_LEN];   /* 248 */
 } student_t;                 /* 共 280 字节 */
 
-/* 每页可容纳完整行数（行不跨页） */
+/* v3 元数据页（page 0）在 32B 页头之后的内容。
+ * 内存结构直接 memcpy 落盘，用 _Static_assert 锁死 56 字节布局。 */
+typedef struct
+{
+    char magic[DB_MAGIC_LEN]; /* 0  "CSDBD003" */
+    uint32_t version;         /* 8  = 3 */
+    uint32_t row_size;        /* 12 行宽 280 */
+    uint64_t row_count;       /* 16 已分配槽数（含墓碑） */
+    uint32_t data_first;      /* 24 数据页链头 */
+    uint32_t data_last;       /* 28 数据页链尾 */
+    uint32_t index_root;      /* 32 B+ 树根页号，0 表示空树 */
+    uint32_t index_height;    /* 36 树高（单叶树 height=1） */
+    uint64_t free_slot_head;  /* 40 空闲槽绝对偏移链头，0 表示空 */
+    uint32_t free_page_head;  /* 48 空闲页链头，0 表示空 */
+    uint32_t reserved;        /* 52 对齐 */
+} db_header_t;
+
+_Static_assert(sizeof(db_header_t) == 56, "db header must be 56 bytes");
+
+/* 每页可放整行数（行不跨页），v3 下为 14 */
 uint32_t db_rows_per_page(uint32_t row_size);
 
-/* 数据区页数（不含 Page 0 与索引区） */
-uint32_t db_data_page_count(uint64_t row_count, uint32_t row_size);
+/* 空闲槽链指针：借用行内 student_no 的前 8 字节存下一槽的绝对偏移 */
+#define FREE_NEXT_OFF ((long long)offsetof(student_t, student_no))
 
-/* 第 rid 行首字节偏移（rid 从 0 起；数据从 page 1 起） */
-long long db_row_offset(uint64_t rid, uint32_t row_size);
+/* (页号, 槽位) 与绝对文件偏移互转 */
+long long db_slot_to_off(uint32_t page_no, uint16_t slot, uint32_t row_size);
+int db_off_to_slot(long long off, uint32_t row_size, uint32_t *page_out, uint16_t *slot_out);
 
-/* 容纳 row_count 行的数据区文件字节数（页对齐，不含索引区） */
-long long db_file_size_for_rows(uint64_t row_count, uint32_t row_size);
-
-/* 读并校验文件头（FILE*，供 WAL 等仍直接开文件的路径） */
-int db_read_header(FILE *fp, db_header_t *out);
-
-/* 经 Pager 读写页 0 上的文件头 */
+/* 元数据页读写（经 Pager） */
 int db_header_load(pager_t *pg, db_header_t *out);
 int db_header_store(pager_t *pg, const db_header_t *hdr);
 
-/* 空闲槽位链：头指针存文件头 free_head，链指针存槽位 [8,16) */
-#define FREE_NEXT_OFF ((long long)offsetof(student_t, student_no))
+/* 兼容旧路径：直接从文件读元数据（校验 magic / 版本 / 行宽） */
+int db_read_header(FILE *fp, db_header_t *out);
 
-int db_free_push(pager_t *pg, int64_t slot_off);
-int db_free_pop(pager_t *pg, int64_t *slot_out);
+/* 数据页链：新建一页挂到链尾，返回页号 */
+int db_data_page_new(pager_t *pg, db_header_t *hdr, uint32_t *page_out);
+
+/* 从空闲槽链取一个槽（绝对偏移）；链空返回 1，损坏返回 -1 */
+int db_free_pop(pager_t *pg, int64_t *slot_off_out);
+
+/* 把槽压回空闲链（成为新链头） */
+int db_free_push(pager_t *pg, db_header_t *hdr, int64_t slot_off);
+
+/* 空闲页链：取一页复用（内容清零），无空闲返回 1 */
+int db_free_page_pop(pager_t *pg, db_header_t *hdr, uint32_t *page_out);
+
+/* 把页挂进空闲页链 */
+int db_free_page_push(pager_t *pg, db_header_t *hdr, uint32_t page_no);
 
 /* 按 CSV 列序打印一行（文本列做转义），供 query 输出 */
 void db_print_row(const student_t *r);

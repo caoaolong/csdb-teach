@@ -8,9 +8,6 @@
 #include "engine.h"
 #include "pager.h"
 
-_Static_assert(sizeof(page_header_t) == PAGE_HEADER_SIZE,
-               "page_header_t must be 32 bytes");
-
 typedef struct
 {
     int64_t page_no; /* -1 = 空槽 */
@@ -18,26 +15,12 @@ typedef struct
     unsigned char data[PAGE_SIZE];
 } pager_frame_t;
 
-static void fill_page_header(unsigned char *page, uint32_t page_no, uint16_t type,
-                             uint32_t table_id, uint32_t index_id, uint16_t level)
-{
-    page_header_t hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    memcpy(hdr.magic, PAGE_MAGIC, sizeof(hdr.magic));
-    hdr.type = type;
-    hdr.level = level;
-    hdr.page_no = page_no;
-    hdr.table_id = table_id;
-    hdr.index_id = index_id;
-    hdr.slot_count = 0;
-    memcpy(page, &hdr, sizeof(hdr));
-}
-
 struct pager
 {
     FILE *fp;
     int writable;
     uint32_t npage;
+    int cursor; /* 轮转淘汰游标（CLOCK 简化） */
     pager_frame_t frames[PAGER_CACHE_CAP];
 };
 
@@ -106,20 +89,25 @@ static pager_frame_t *find_frame(pager_t *pg, uint32_t page_no)
 
 static pager_frame_t *evict_slot(pager_t *pg)
 {
-    /* 教学用：优先空槽，否则踢 0 号（先刷脏） */
-    for (int i = 0; i < PAGER_CACHE_CAP; i++)
+    /* 轮转淘汰：优先空槽；全满时淘汰游标所指帧（先刷脏）。
+     * 早先版本恒踢 0 号帧，而 0 号页正是元数据页，等于每次都把最热的页踢掉。 */
+    for (int n = 0; n < PAGER_CACHE_CAP; n++)
     {
+        int i = (pg->cursor + n) % PAGER_CACHE_CAP;
         if (pg->frames[i].page_no < 0)
         {
+            pg->cursor = (i + 1) % PAGER_CACHE_CAP;
             return &pg->frames[i];
         }
     }
-    if (flush_frame(pg, &pg->frames[0]) != 0)
+    int i = pg->cursor;
+    if (flush_frame(pg, &pg->frames[i]) != 0)
     {
         return NULL;
     }
-    pg->frames[0].page_no = -1;
-    return &pg->frames[0];
+    pg->frames[i].page_no = -1;
+    pg->cursor = (i + 1) % PAGER_CACHE_CAP;
+    return &pg->frames[i];
 }
 
 pager_t *pager_open(const char *path, int writable)
@@ -163,7 +151,6 @@ pager_t *pager_create(const char *path)
     frames_init(pg);
     unsigned char zero[PAGE_SIZE];
     memset(zero, 0, sizeof(zero));
-    fill_page_header(zero, 0, PAGE_TYPE_META, 0, 0, 0);
     if (fwrite(zero, PAGE_SIZE, 1, pg->fp) != 1)
     {
         fclose(pg->fp);
@@ -203,7 +190,6 @@ int pager_ensure(pager_t *pg, uint32_t page_count)
     {
         unsigned char zero[PAGE_SIZE];
         memset(zero, 0, sizeof(zero));
-        fill_page_header(zero, pg->npage, PAGE_TYPE_FREE, 0, 0, 0);
         if (fseeko(pg->fp, 0, SEEK_END) != 0 ||
             fwrite(zero, PAGE_SIZE, 1, pg->fp) != 1)
         {
@@ -212,6 +198,59 @@ int pager_ensure(pager_t *pg, uint32_t page_count)
         pg->npage++;
     }
     return 0;
+}
+
+int pager_grow(pager_t *pg, uint32_t *page_out)
+{
+    if (pg == NULL || !pg->writable || page_out == NULL)
+    {
+        return -1;
+    }
+    uint32_t no = pg->npage;
+    if (pager_ensure(pg, no + 1) != 0)
+    {
+        return -1;
+    }
+    *page_out = no;
+    return 0;
+}
+
+int pager_init_page(pager_t *pg, uint32_t page_no, uint16_t type, uint16_t level)
+{
+    unsigned char *p = NULL;
+    if (pager_get(pg, page_no, &p) != 0)
+    {
+        return -1;
+    }
+    memset(p, 0, PAGE_SIZE);
+    page_hdr_t *h = page_hdr(p);
+    h->page_no = page_no;
+    h->page_type = type;
+    h->level = level;
+    h->n_slots = 0;
+    h->free_off = (uint16_t)PAGE_BODY_OFF;
+    h->prev_page = 0;
+    h->next_page = 0;
+    return pager_mark_dirty(pg, page_no);
+}
+
+const char *page_type_name(uint16_t type)
+{
+    switch (type)
+    {
+    case PT_FREE:
+        return "free";
+    case PT_META:
+        return "meta";
+    case PT_DATA:
+        return "data";
+    case PT_IDX_LEAF:
+        return "index-leaf";
+    case PT_IDX_INNER:
+        return "index-inner";
+    default:
+        return "unknown";
+    }
 }
 
 int pager_get(pager_t *pg, uint32_t page_no, unsigned char **page_out)
@@ -244,76 +283,6 @@ int pager_get(pager_t *pg, uint32_t page_no, unsigned char **page_out)
     }
     *page_out = fr->data;
     return 0;
-}
-
-int pager_format_page(pager_t *pg, uint32_t page_no, uint16_t type,
-                      uint32_t table_id, uint32_t index_id, uint16_t level)
-{
-    if (pg == NULL || !pg->writable)
-    {
-        return -1;
-    }
-    if (pager_ensure(pg, page_no + 1) != 0)
-    {
-        return -1;
-    }
-    unsigned char *page = NULL;
-    if (pager_get(pg, page_no, &page) != 0)
-    {
-        return -1;
-    }
-    fill_page_header(page, page_no, type, table_id, index_id, level);
-    return pager_mark_dirty(pg, page_no);
-}
-
-int pager_read_page_header(pager_t *pg, uint32_t page_no, page_header_t *out)
-{
-    if (pg == NULL || out == NULL)
-    {
-        return -1;
-    }
-    unsigned char *page = NULL;
-    if (pager_get(pg, page_no, &page) != 0)
-    {
-        return -1;
-    }
-    memcpy(out, page, sizeof(*out));
-    if (memcmp(out->magic, PAGE_MAGIC, sizeof(out->magic)) != 0 ||
-        out->page_no != page_no)
-    {
-        return -1;
-    }
-    return 0;
-}
-
-int pager_write_page_header(pager_t *pg, const page_header_t *hdr)
-{
-    if (pg == NULL || hdr == NULL || !pg->writable)
-    {
-        return -1;
-    }
-    if (memcmp(hdr->magic, PAGE_MAGIC, sizeof(hdr->magic)) != 0)
-    {
-        return -1;
-    }
-    unsigned char *page = NULL;
-    if (pager_get(pg, hdr->page_no, &page) != 0)
-    {
-        return -1;
-    }
-    memcpy(page, hdr, sizeof(*hdr));
-    return pager_mark_dirty(pg, hdr->page_no);
-}
-
-int pager_set_slot_count(pager_t *pg, uint32_t page_no, uint16_t slot_count)
-{
-    page_header_t hdr;
-    if (pager_read_page_header(pg, page_no, &hdr) != 0)
-    {
-        return -1;
-    }
-    hdr.slot_count = slot_count;
-    return pager_write_page_header(pg, &hdr);
 }
 
 int pager_mark_dirty(pager_t *pg, uint32_t page_no)

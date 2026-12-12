@@ -15,3 +15,5 @@
 *.csv
 !scripts/**/*.sql
 !tools/**/test/**/*.csv
+
+.workbuddy/

@@ -1,7 +1,7 @@
 {
   "name": "csdb-fm",
-  "version": "0.1.0",
-  "description": "csdb-fm: 可视化查看 csdb-teach 二进制格式（.csdb 主文件 / .dbi 索引文件）的 TUI 工具",
+  "version": "0.2.0",
+  "description": "csdb-fm: 可视化查看 csdb-teach v3 二进制格式（.csdb：页头 / 数据页 / 内嵌 B+ 树索引）的 TUI 工具",
   "type": "module",
   "license": "MIT",
   "author": "csdb-teach",
@@ -18,7 +18,8 @@
     "build": "tsc -p tsconfig.json",
     "dev": "tsc -p tsconfig.json && node dist/cli.js",
     "start": "node dist/cli.js",
-    "test": "tsc -p tsconfig.json && node --test \"dist/test/**/*.test.js\""
+    "test": "tsc -p tsconfig.json && node --test \"dist/test/**/*.test.js\"",
+    "smoke": "tsc -p tsconfig.json && node scripts/tui-smoke.mjs"
   },
   "engines": {
     "node": ">=18"
@@ -27,6 +28,8 @@
     "csdb",
     "tui",
     "binary-format",
+    "page",
+    "btree",
     "teaching"
   ],
   "dependencies": {

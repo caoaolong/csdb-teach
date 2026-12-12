@@ -6,59 +6,63 @@
 #include "engine.h"
 #include "record.h"
 
-_Static_assert(sizeof(db_header_t) == 64, "db_header_t must be 64 bytes");
+_Static_assert(sizeof(db_header_t) == 56, "db_header_t must be 56 bytes");
 _Static_assert(sizeof(student_t) == 280, "student_t must be 280 bytes");
 _Static_assert((size_t)FREE_NEXT_OFF + sizeof(int64_t) <= sizeof(student_t),
                "free link must fit in a row");
-_Static_assert((PAGE_SIZE - PAGE_HEADER_SIZE) / 280u >= 1u,
-               "page payload must hold at least one student row");
+_Static_assert(PAGE_BODY_SIZE / 280u >= 1u, "page must hold at least one student row");
 
 uint32_t db_rows_per_page(uint32_t row_size)
 {
-    if (row_size == 0 || row_size > PAGE_SIZE - PAGE_HEADER_SIZE)
+    if (row_size == 0 || row_size > PAGE_BODY_SIZE)
     {
         return 0;
     }
-    return (PAGE_SIZE - PAGE_HEADER_SIZE) / row_size;
+    return PAGE_BODY_SIZE / row_size;
 }
 
-long long db_row_offset(uint64_t rid, uint32_t row_size)
+long long db_slot_to_off(uint32_t page_no, uint16_t slot, uint32_t row_size)
 {
     uint32_t rpp = db_rows_per_page(row_size);
-    if (rpp == 0)
+    if (rpp == 0 || slot >= rpp)
     {
         return -1;
     }
-    uint64_t page = 1ull + rid / rpp;
-    uint64_t slot = rid % rpp;
-    return (long long)(page * (uint64_t)PAGE_SIZE + PAGE_HEADER_SIZE +
-                       slot * (uint64_t)row_size);
+    return (long long)page_no * (long long)PAGE_SIZE + (long long)PAGE_BODY_OFF +
+           (long long)slot * (long long)row_size;
 }
 
-uint32_t db_data_page_count(uint64_t row_count, uint32_t row_size)
+int db_off_to_slot(long long off, uint32_t row_size, uint32_t *page_out, uint16_t *slot_out)
 {
     uint32_t rpp = db_rows_per_page(row_size);
-    if (rpp == 0)
-    {
-        return 0;
-    }
-    return (uint32_t)((row_count + rpp - 1) / rpp);
-}
-
-long long db_file_size_for_rows(uint64_t row_count, uint32_t row_size)
-{
-    if (db_rows_per_page(row_size) == 0)
+    if (rpp == 0 || off < (long long)PAGE_SIZE)
     {
         return -1;
     }
-    uint64_t data_pages = db_data_page_count(row_count, row_size);
-    return (long long)((1ull + data_pages) * (uint64_t)PAGE_SIZE);
+    uint32_t page = (uint32_t)(off / (long long)PAGE_SIZE);
+    long long in_page = off % (long long)PAGE_SIZE;
+    if (in_page < (long long)PAGE_BODY_OFF)
+    {
+        return -1;
+    }
+    long long rem = in_page - (long long)PAGE_BODY_OFF;
+    if (rem % (long long)row_size != 0)
+    {
+        return -1;
+    }
+    long long slot = rem / (long long)row_size;
+    if (slot < 0 || slot >= (long long)rpp)
+    {
+        return -1;
+    }
+    *page_out = page;
+    *slot_out = (uint16_t)slot;
+    return 0;
 }
 
 int db_read_header(FILE *fp, db_header_t *out)
 {
-    /* Page 0 先是 32B 页头，db_header_t 紧随其后 */
-    if (fseeko(fp, (off_t)PAGE_HEADER_SIZE, SEEK_SET) != 0 ||
+    if (fseeko(fp, (off_t)PAGE_BODY_OFF, SEEK_SET) != 0 ||
         fread(out, sizeof(*out), 1, fp) != 1)
     {
         return -1;
@@ -72,7 +76,7 @@ int db_read_header(FILE *fp, db_header_t *out)
 
 int db_header_load(pager_t *pg, db_header_t *out)
 {
-    if (pager_read(pg, PAGE_HEADER_SIZE, out, sizeof(*out)) != 0)
+    if (pager_read(pg, (int64_t)PAGE_BODY_OFF, out, sizeof(*out)) != 0)
     {
         return -1;
     }
@@ -85,24 +89,73 @@ int db_header_load(pager_t *pg, db_header_t *out)
 
 int db_header_store(pager_t *pg, const db_header_t *hdr)
 {
-    return pager_write(pg, PAGE_HEADER_SIZE, hdr, sizeof(*hdr));
+    return pager_write(pg, (int64_t)PAGE_BODY_OFF, hdr, sizeof(*hdr));
 }
 
-/* 槽位入链：链指针写槽位 [8,16)，头指针指向本槽 */
-int db_free_push(pager_t *pg, int64_t slot_off)
+int db_data_page_new(pager_t *pg, db_header_t *hdr, uint32_t *page_out)
 {
-    db_header_t hdr;
-    if (db_header_load(pg, &hdr) != 0)
+    uint32_t page = 0;
+    int rc = db_free_page_pop(pg, hdr, &page);
+    if (rc < 0)
     {
         return -1;
     }
-    int64_t head = (int64_t)hdr.free_head;
+    if (rc == 1 && pager_grow(pg, &page) != 0)
+    {
+        return -1;
+    }
+    if (pager_init_page(pg, page, PT_DATA, 0) != 0)
+    {
+        return -1;
+    }
+    unsigned char *p = NULL;
+    if (pager_get(pg, page, &p) != 0)
+    {
+        return -1;
+    }
+    page_hdr_t *h = page_hdr(p);
+    h->prev_page = hdr->data_last;
+    h->next_page = 0;
+    if (pager_mark_dirty(pg, page) != 0)
+    {
+        return -1;
+    }
+    if (hdr->data_last != 0)
+    {
+        unsigned char *last = NULL;
+        if (pager_get(pg, hdr->data_last, &last) != 0)
+        {
+            return -1;
+        }
+        page_hdr(last)->next_page = page;
+        if (pager_mark_dirty(pg, hdr->data_last) != 0)
+        {
+            return -1;
+        }
+    }
+    else
+    {
+        hdr->data_first = page;
+    }
+    hdr->data_last = page;
+    if (db_header_store(pg, hdr) != 0)
+    {
+        return -1;
+    }
+    *page_out = page;
+    return 0;
+}
+
+/* 槽位入链：链指针写槽位 [8,16)，头指针指向本槽 */
+int db_free_push(pager_t *pg, db_header_t *hdr, int64_t slot_off)
+{
+    int64_t head = (int64_t)hdr->free_slot_head;
     if (pager_write(pg, slot_off + FREE_NEXT_OFF, &head, sizeof(head)) != 0)
     {
         return -1;
     }
-    hdr.free_head = (uint64_t)slot_off;
-    return db_header_store(pg, &hdr);
+    hdr->free_slot_head = (uint64_t)slot_off;
+    return db_header_store(pg, hdr);
 }
 
 /* 头指针出链：返回槽位偏移；空链返回 1 */
@@ -113,11 +166,11 @@ int db_free_pop(pager_t *pg, int64_t *slot_out)
     {
         return -1;
     }
-    if (hdr.free_head == 0)
+    if (hdr.free_slot_head == 0)
     {
         return 1;
     }
-    int64_t slot = (int64_t)hdr.free_head;
+    int64_t slot = (int64_t)hdr.free_slot_head;
     if (slot < (int64_t)PAGE_SIZE)
     {
         return -1;
@@ -127,13 +180,59 @@ int db_free_pop(pager_t *pg, int64_t *slot_out)
     {
         return -1;
     }
-    hdr.free_head = (uint64_t)next;
+    hdr.free_slot_head = (uint64_t)next;
     if (db_header_store(pg, &hdr) != 0)
     {
         return -1;
     }
     *slot_out = slot;
     return 0;
+}
+
+int db_free_page_pop(pager_t *pg, db_header_t *hdr, uint32_t *page_out)
+{
+    if (hdr->free_page_head == 0)
+    {
+        return 1;
+    }
+    uint32_t page = hdr->free_page_head;
+    unsigned char *p = NULL;
+    if (pager_get(pg, page, &p) != 0)
+    {
+        return -1;
+    }
+    page_hdr_t *h = page_hdr(p);
+    if (h->page_type != PT_FREE)
+    {
+        return -1;
+    }
+    hdr->free_page_head = h->next_page;
+    if (db_header_store(pg, hdr) != 0)
+    {
+        return -1;
+    }
+    *page_out = page;
+    return 0;
+}
+
+int db_free_page_push(pager_t *pg, db_header_t *hdr, uint32_t page_no)
+{
+    unsigned char *p = NULL;
+    if (pager_get(pg, page_no, &p) != 0)
+    {
+        return -1;
+    }
+    page_hdr_t *h = page_hdr(p);
+    memset(p, 0, PAGE_SIZE);
+    h->page_no = page_no;
+    h->page_type = PT_FREE;
+    h->next_page = hdr->free_page_head;
+    if (pager_mark_dirty(pg, page_no) != 0)
+    {
+        return -1;
+    }
+    hdr->free_page_head = page_no;
+    return db_header_store(pg, hdr);
 }
 
 void db_print_row(const student_t *r)
