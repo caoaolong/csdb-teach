@@ -227,7 +227,7 @@ int db_table_create(pager_t *pg, db_lib_t *lib, const char *name, db_table_t *ou
     memset(&t, 0, sizeof(t));
     snprintf(t.name, sizeof(t.name), "%.31s", name);
     t.hdr.meta_page = meta;
-    memcpy(t.hdr.magic, DB_MAGIC, DB_MAGIC_LEN);
+    memcpy(t.hdr.magic, TBL_MAGIC, DB_MAGIC_LEN);
     t.hdr.version = DB_TABLE_VERSION;
     t.hdr.row_size = (uint32_t)sizeof(student_t);
     if (db_table_store(pg, &t) != 0)

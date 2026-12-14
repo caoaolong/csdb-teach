@@ -8,10 +8,9 @@
 #include "pager.h"
 
 /* v4：索引内嵌 + 多表目录，库头见 catalog.h 的 db_lib_t */
-#define DB_MAGIC "CSDBD004"
 #define DB_MAGIC_LEN 8
-#define DB_VERSION 4u
-/* 表元数据块自身的版本号 */
+/* 表元数据块魔数与版本 */
+#define TBL_MAGIC "CSDBTBL1"
 #define DB_TABLE_VERSION 1u
 
 /* 删除行标志哨兵：id <= 0 的行视为已删除（真实 id 从 1 开始） */
@@ -41,11 +40,11 @@ typedef struct
     char phone[PHONE_LEN];   /* 248 */
 } student_t;                 /* 共 280 字节 */
 
-/* v4：本结构只描述单表，落盘位置是该表的元数据页（meta_page 指向它）。
- * 前 8 字节不再是魔数，保留给 v3 兼容语义；库级头见 catalog.h 的 db_lib_t。 */
+/* 本结构只描述单表，落盘位置是该表的元数据页（meta_page 指向它）。
+ * 库级头见 catalog.h 的 db_lib_t。 */
 typedef struct
 {
-    char magic[DB_MAGIC_LEN]; /* 0  表块版本标记，保留 */
+    char magic[DB_MAGIC_LEN]; /* 0  "CSDBTBL1" */
     uint32_t version;         /* 8  */
     uint32_t row_size;        /* 12 行宽 280 */
     uint64_t row_count;       /* 16 已分配槽数（含墓碑） */
@@ -60,7 +59,7 @@ typedef struct
 
 _Static_assert(sizeof(db_header_t) == 56, "table header must be 56 bytes");
 
-/* 每页可放整行数（行不跨页），v3 下为 14 */
+/* 每页可放整行数（行不跨页），当前行宽下为 14 */
 uint32_t db_rows_per_page(uint32_t row_size);
 
 /* 空闲槽链指针：借用行内 student_no 的前 8 字节存下一槽的绝对偏移 */
@@ -73,9 +72,6 @@ int db_off_to_slot(long long off, uint32_t row_size, uint32_t *page_out, uint16_
 /* 元数据页读写（经 Pager） */
 int db_header_load(pager_t *pg, db_header_t *out);
 int db_header_store(pager_t *pg, const db_header_t *hdr);
-
-/* 兼容旧路径：直接从文件读元数据（校验 magic / 版本 / 行宽） */
-int db_read_header(FILE *fp, db_header_t *out);
 
 /* 数据页链：新建一页挂到链尾，返回页号 */
 int db_data_page_new(pager_t *pg, db_header_t *hdr, uint32_t *page_out);

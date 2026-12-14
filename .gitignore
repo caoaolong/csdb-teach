@@ -8,6 +8,7 @@
 !tools/**/*.exe
 
 # 数据与运行时文件（保留 scripts/ 下的 SQL 模板）
+*.dbd
 *.csdb
 *.csdb-wal
 *.dbi

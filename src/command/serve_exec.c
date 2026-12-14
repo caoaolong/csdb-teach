@@ -387,11 +387,17 @@ char *sql_exec_json(const char *db_path, const char *sql)
             db_lib_t lib;
             char names[DB_TABLE_MAX][DB_TABLE_NAME_LEN];
             int n = 0;
-            if (db_lib_load(pg, &lib) == 0)
+            int lrc = db_lib_load(pg, &lib);
+            if (lrc == 0)
             {
                 n = db_table_list(pg, &lib, names, DB_TABLE_MAX);
             }
             pager_close(pg);
+            if (lrc != 0)
+            {
+                free(r.buf);
+                return json_err("库头损坏或不是 v4 数据文件（v3 旧库请重新 import）");
+            }
             if (n < 0)
             {
                 free(r.buf);

@@ -60,16 +60,6 @@ int db_off_to_slot(long long off, uint32_t row_size, uint32_t *page_out, uint16_
     return 0;
 }
 
-int db_read_header(FILE *fp, db_header_t *out)
-{
-    if (fseeko(fp, (off_t)PAGE_BODY_OFF, SEEK_SET) != 0 ||
-        fread(out, sizeof(*out), 1, fp) != 1)
-    {
-        return -1;
-    }
-    return 0;
-}
-
 int db_header_load(pager_t *pg, db_header_t *out)
 {
     if (out->meta_page == 0)

@@ -21,8 +21,7 @@ export const PAGE_HEADER_SIZE = 32;
 export const PAGE_BODY_OFF = 32;
 export const PAGE_BODY_SIZE = PAGE_SIZE - PAGE_HEADER_SIZE; // 4064
 
-export const DB_MAGIC = 'CSDBD003';
-export const DB_MAGIC_V4 = 'CSDBD004';
+export const DB_MAGIC = 'CSDBD004';
 export const DB_VERSION = 3;
 export const META_OFF = PAGE_BODY_OFF; // 元数据紧接页头
 export const META_SIZE = 56;
@@ -111,17 +110,13 @@ export function parsePageHeader(buf: Buffer, pageNo: number): PageHeader {
 
 /* ----------------------------- 文件类型 ----------------------------- */
 
-export type FileKind = 'v3' | 'legacy' | 'unknown';
+export type FileKind = 'csdb' | 'unknown';
 
-/** v3 的魔数在 page 0 的页体里（偏移 32），不在文件开头——开头是页头 */
+/** 魔数在 page 0 的页体里（偏移 32），不在文件开头——开头是页头 */
 export function detectKind(buf: Buffer): FileKind {
   if (buf.length >= META_OFF + 8) {
     const magic = buf.subarray(META_OFF, META_OFF + 8).toString('ascii');
-    if (magic === DB_MAGIC || magic === DB_MAGIC_V4) return 'v3';
-  }
-  if (buf.length >= 8) {
-    const head = buf.subarray(0, 8).toString('ascii');
-    if (head === 'CSDBD001' || head === 'CSDBD002' || head === 'CSDBIDX1') return 'legacy';
+    if (magic === DB_MAGIC) return 'csdb';
   }
   return 'unknown';
 }
@@ -241,40 +236,10 @@ function parseMetaV4(buf: Buffer): DbdMeta {
 export function parseMeta(buf: Buffer): DbdMeta {
   if (buf.length < PAGE_SIZE) throw new Error(`文件过短（${buf.length} 字节），不是 csdb 数据文件`);
   const magic = buf.subarray(META_OFF, META_OFF + 8).toString('ascii');
-  if (magic === DB_MAGIC_V4) {
-    return parseMetaV4(buf);
-  }
   if (magic !== DB_MAGIC) {
-    const head = buf.subarray(0, 8).toString('ascii');
-    if (head === 'CSDBD001' || head === 'CSDBD002') {
-      throw new Error(`这是旧格式 ${head}（v1/v2），v3 页式格式不兼容；请用 csdbm <csv> import 重新导入`);
-    }
-    if (head === 'CSDBIDX1') throw new Error('这是 v2 的 .dbi 索引文件，v3 已把索引内嵌进 .csdb');
-    throw new Error(`魔数不匹配（page 0 页体读到 "${magic}"），不是 csdb v3 数据文件`);
+    throw new Error(`魔数不匹配（page 0 页体读到 "${magic}"），不是 csdb 数据文件（请用 csdbm <csv> import 重新导入）`);
   }
-  const hdr = parsePageHeader(buf, 0);
-  if (hdr.pageType !== PT_META) {
-    throw new Error(`第 0 页类型是 ${pageTypeName(hdr.pageType)}，期望 meta`);
-  }
-  const dv = dvAt(buf, META_OFF, META_SIZE);
-  const meta: DbdMeta = {
-    magic,
-    version: dv.getUint32(8, true),
-    rowSize: dv.getUint32(12, true),
-    rowCount: dv.getBigUint64(16, true),
-    dataFirst: dv.getUint32(24, true),
-    dataLast: dv.getUint32(28, true),
-    indexRoot: dv.getUint32(32, true),
-    indexHeight: dv.getUint32(36, true),
-    freeSlotHead: dv.getBigUint64(40, true),
-    freePageHead: dv.getUint32(48, true),
-    reserved: dv.getUint32(52, true),
-  };
-  if (meta.version !== DB_VERSION) throw new Error(`版本字段是 ${meta.version}，期望 ${DB_VERSION}`);
-  if (meta.rowSize === 0 || meta.rowSize > PAGE_BODY_SIZE) {
-    throw new Error(`行宽字段非法: ${meta.rowSize}`);
-  }
-  return meta;
+  return parseMetaV4(buf);
 }
 
 /* ------------------------------ 数据页 ------------------------------ */

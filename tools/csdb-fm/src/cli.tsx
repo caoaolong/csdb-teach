@@ -42,9 +42,9 @@ const program = new Command();
 
 program
   .name('csdb-fm')
-  .description('可视化查看 csdb-teach v3 数据文件（.csdb：页头 + 数据页 + 内嵌 B+ 树索引）')
+  .description('可视化查看 csdb-teach 数据文件（.csdb：库头 + 表目录 + 数据页 + 内嵌 B+ 树索引）')
   .version('0.2.0')
-  .argument('<file>', 'v3 .csdb 文件路径')
+  .argument('<file>', '.csdb 文件路径')
   .option('--meta', '打印 page 0 元数据与页统计后退出')
   .option('--head', '--meta 的别名')
   .option('--page <n>', '打印第 n 页（页头 + 页体解读）后退出')
@@ -85,7 +85,7 @@ function parseNum(s: string, what: string): number {
   return n;
 }
 
-if (!file) fail('请给出 v3 .csdb 文件路径');
+if (!file) fail('请给出 .csdb 文件路径');
 
 let loaded;
 try {
@@ -95,12 +95,9 @@ try {
 }
 const buf = loaded.buf;
 const kind = detectKind(buf);
-if (kind === 'legacy') {
-  fail('这是 v1/v2 旧格式（CSDBD001 / CSDBD002 / CSDBIDX1），v3 工具不兼容；请用 csdbm <csv> import 重新导入');
-}
 if (kind === 'unknown') {
   const magic = buf.subarray(META_OFF, META_OFF + 8).toString('ascii');
-  fail(`魔数不匹配（page 0 页体读到 "${magic}"），不是 csdb v3 数据文件`);
+  fail(`魔数不匹配（page 0 页体读到 "${magic}"），不是 csdb 数据文件`);
 }
 
 let meta;
@@ -113,7 +110,7 @@ try {
 if (opts.meta || opts.head) {
   const st = pageStats(buf);
   console.log(
-    `kind=v3 magic=${meta.magic} version=${meta.version} row_size=${meta.rowSize} row_count=${String(meta.rowCount)} ` +
+    `kind=csdb magic=${meta.magic} version=${meta.version} row_size=${meta.rowSize} row_count=${String(meta.rowCount)} ` +
       `data_first=${meta.dataFirst} data_last=${meta.dataLast} index_root=${meta.indexRoot} index_height=${meta.indexHeight} ` +
       `free_slot_head=${String(meta.freeSlotHead)} free_page_head=${meta.freePageHead} pages=${st.total} bytes=${buf.length}`,
   );

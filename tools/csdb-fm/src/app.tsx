@@ -110,7 +110,8 @@ export function MetaView({ file }: { file: FmInput }) {
       <Box marginTop={1} flexDirection="column">
         <Text dimColor>-- 元数据（偏移 {META_OFF} 起，{META_SIZE}B）--</Text>
         <KV k={`@${META_OFF} magic`} v={meta.magic} />
-        <KV k={`@${META_OFF + 8} version`} v={`${meta.version}（v3 页式格式）`} />
+        <KV k={`@${META_OFF + 8} version`} v={`${meta.version}（表块格式）`} />
+        <KV k="table" v={`${meta.tableName ?? '?'}（共 ${meta.tableCount ?? 1} 张表）`} />
         <KV k={`@${META_OFF + 12} row_size`} v={`${meta.rowSize}（每页 ${rowsPerPage(meta.rowSize)} 个槽位）`} />
         <KV k={`@${META_OFF + 16} row_count`} v={`${String(meta.rowCount)} 个已分配槽（含墓碑）`} />
         <KV k={`@${META_OFF + 24} data_first`} v={`#${meta.dataFirst}（数据页链头）`} />
@@ -211,7 +212,7 @@ export function PagesView({ file, pageNo }: { file: FmInput; pageNo: number }) {
         <KV k="free_off" v={`${h.freeOff}${h.pageType === PT_DATA && h.freeOff === PAGE_BODY_OFF ? '（数据页未维护该字段）' : ''}`} />
         <KV k="frag / flags" v={`${h.fragBytes} / ${h.flags}`} />
         <KV k="prev / next" v={`#${h.prevPage} / #${h.nextPage}（0=无）`} />
-        <KV k="checksum" v={`${h.checksum}（v3 预留守恒 0）`} />
+        <KV k="checksum" v={`${h.checksum}（整页 FNV-1a，0=未校验）`} />
         <KV k="offset" v={fmtOff(pageNo * PAGE_SIZE)} />
       </Box>
       <Box marginTop={1} flexDirection="column">
@@ -430,7 +431,7 @@ export function LayoutView({ file, meta, survey, idx, pageNo }: { file: FmInput;
         {path.split(/[\\/]/).pop()} · {total} 页 · {fmtBytes(buf.length)}
       </Text>
       <Box marginTop={1} flexDirection="column">
-        {line('[0]', `元数据页：${PAGE_HEADER_SIZE}B 页头 + ${META_SIZE}B 元数据（v3）`, pageNo === 0)}
+        {line('[0]', `库头：${PAGE_HEADER_SIZE}B 页头 + 库级元数据`, pageNo === 0)}
         {line(
           `[${dataStart} .. ${dataEnd}]`,
           `数据页 × ${idx.chain.length}：每页 32B 页头 + ${rowsPerPage(meta.rowSize)} × ${meta.rowSize}B，prev/next 串成扫描链`,
@@ -445,7 +446,7 @@ export function LayoutView({ file, meta, survey, idx, pageNo }: { file: FmInput;
       </Box>
       <Box marginTop={1} flexDirection="column">
         <Text dimColor>
-          v3 单一文件：行数据与索引同库，索引约占索引页 16B × {String(meta.rowCount)} ≈{' '}
+          单一文件多表：行数据与索引同库，索引约占索引页 16B × {String(meta.rowCount)} ≈{' '}
           {fmtBytes(Number(meta.rowCount) * 16)}
         </Text>
         <Text dimColor>
@@ -594,7 +595,7 @@ export default function App({ file }: { file: FmInput }) {
     <Box flexDirection="column">
       <Box marginBottom={1}>
         <Text bold color="cyan">
-          ◉ csdb v3 数据文件
+          ◉ csdb 数据文件
         </Text>
         <Text dimColor>
           {' '}

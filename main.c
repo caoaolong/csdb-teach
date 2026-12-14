@@ -10,7 +10,7 @@
 
 static void usage(const char *prog)
 {
-    fprintf(stderr, "csdbm v3（页式存储，索引内嵌为 B+ 树）\n");
+    fprintf(stderr, "csdbm v4（页式存储，多表，索引内嵌为 B+ 树）\n");
     fprintf(stderr, "导入 CSV:   %s <csv文件> import <输出.csdb> [表名]\n", prog);
     fprintf(stderr, "重建索引:   %s <数据.csdb> index\n", prog);
     fprintf(stderr, "HTTP 服务:  %s <数据.csdb> --serve <port>\n", prog);

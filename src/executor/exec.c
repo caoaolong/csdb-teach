@@ -663,7 +663,7 @@ int exec_delete(const char *db_path, const stmt_t *st)
     }
     db_header_t post = hdr;
     post.free_slot_head = (uint64_t)off;
-    if (wal_head(db_path, &post, sizeof(post)) != 0)
+    if (wal_head(db_path, hdr.meta_page, &post, sizeof(post)) != 0)
     {
         pager_close(pg);
         return -2;
@@ -797,7 +797,7 @@ int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
     /* 先写 WAL：行 + 数据页页头 + 元数据页（索引不入 WAL，可重建） */
     if (wal_row(db_path, off, st->row) != 0 ||
         wal_cell(db_path, (int64_t)page * (int64_t)PAGE_SIZE, &post_page, sizeof(post_page)) != 0 ||
-        wal_head(db_path, &post, sizeof(post)) != 0)
+        wal_head(db_path, hdr.meta_page, &post, sizeof(post)) != 0)
     {
         pager_close(pg);
         return -2;

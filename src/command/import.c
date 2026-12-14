@@ -158,7 +158,7 @@ int import_csv_table(const char *csv_path, const char *db_path, const char *tabl
     }
     db_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
-    memcpy(hdr.magic, DB_MAGIC, DB_MAGIC_LEN);
+    memcpy(hdr.magic, TBL_MAGIC, DB_MAGIC_LEN);
     hdr.version = DB_TABLE_VERSION;
     hdr.row_size = (uint32_t)sizeof(student_t);
     hdr.row_count = 0;

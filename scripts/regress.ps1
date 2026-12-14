@@ -180,7 +180,7 @@ try {
 
     # fm 只读复核（元数据 + 下探命中）
     $meta = node (Join-Path $root 'tools\csdb-fm\dist\cli.js') --meta $db | Out-String
-    Assert-Case 'fm-meta' $meta 'CSDBD004'
+    Assert-Case 'fm-meta' $meta 'CSDBTBL1'
     $lookup = node (Join-Path $root 'tools\csdb-fm\dist\cli.js') --lookup 2 $db | Out-String
     Assert-Case 'fm-lookup' $lookup 'id=2'
 
