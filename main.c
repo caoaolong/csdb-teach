@@ -11,7 +11,7 @@
 static void usage(const char *prog)
 {
     fprintf(stderr, "csdbm v3（页式存储，索引内嵌为 B+ 树）\n");
-    fprintf(stderr, "导入 CSV:   %s <csv文件> import <输出.csdb>\n", prog);
+    fprintf(stderr, "导入 CSV:   %s <csv文件> import <输出.csdb> [表名]\n", prog);
     fprintf(stderr, "重建索引:   %s <数据.csdb> index\n", prog);
     fprintf(stderr, "HTTP 服务:  %s <数据.csdb> --serve <port>\n", prog);
     fprintf(stderr, "示例:       %s students.csv import students.csdb\n", prog);
@@ -51,12 +51,13 @@ int main(int argc, char *argv[])
 
     if (strcmp(argv[2], "import") == 0)
     {
-        if (argc != 4)
+        if (argc != 4 && argc != 5)
         {
-            fprintf(stderr, "用法: %s <csv文件> import <输出.csdb>\n", argv[0]);
+            fprintf(stderr, "用法: %s <csv文件> import <输出.csdb> [表名]\n", argv[0]);
             return 2;
         }
-        return import_csv(argv[1], argv[3]);
+        return (argc == 5) ? import_csv_table(argv[1], argv[3], argv[4])
+                           : import_csv(argv[1], argv[3]);
     }
 
     /* 读/写 .csdb 前先重放 WAL */

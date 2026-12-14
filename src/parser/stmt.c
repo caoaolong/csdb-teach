@@ -75,6 +75,15 @@ const char *stmt_col_name(int idx)
     return COLS[idx].name;
 }
 
+int stmt_col_is_int(int idx)
+{
+    if (idx < 0 || (size_t)idx >= NCOL)
+    {
+        return 0;
+    }
+    return COLS[idx].type == COL_INT32;
+}
+
 /* id 字符串校验（delete/insert 要求 id > 0） */
 static int check_qid(const char *id_str, int positive, int64_t *out)
 {

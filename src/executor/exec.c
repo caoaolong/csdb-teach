@@ -7,6 +7,7 @@
 #include <time.h>
 
 #include "btree.h"
+#include "catalog.h"
 #include "engine.h"
 #include "exec.h"
 #include "page.h"
@@ -15,8 +16,9 @@
 #include "stmt.h"
 #include "wal.h"
 
-/* 打开库并读元数据页 */
-static pager_t *open_db(const char *db_path, int writable, db_header_t *hdr)
+/* 打开库并按表名载入该表元数据（表块 → db_header_t 视图） */
+static pager_t *open_table(const char *db_path, const char *table, int writable,
+                           db_header_t *hdr)
 {
     pager_t *pg = pager_open(db_path, writable);
     if (pg == NULL)
@@ -24,13 +26,33 @@ static pager_t *open_db(const char *db_path, int writable, db_header_t *hdr)
         perror("打开数据文件失败");
         return NULL;
     }
-    if (db_header_load(pg, hdr) != 0 || hdr->row_size != sizeof(student_t))
+    db_lib_t lib;
+    if (db_lib_load(pg, &lib) != 0)
     {
-        fprintf(stderr, "不是 CSDB v3 数据文件或版本不支持: %s\n", db_path);
         pager_close(pg);
         return NULL;
     }
+    db_table_t tbl;
+    int rc = db_table_lookup(pg, &lib, table, &tbl);
+    if (rc != 0)
+    {
+        fprintf(stderr, rc == 1 ? "表不存在: %s\n" : "表目录损坏\n", table);
+        pager_close(pg);
+        return NULL;
+    }
+    memset(hdr, 0, sizeof(*hdr));
+    *hdr = tbl.hdr;
     return pg;
+}
+
+/* 默认表名（语句未给 FROM 表名时使用） */
+#define DEFAULT_TABLE "students"
+
+static pager_t *open_db(const char *db_path, const stmt_t *st, int writable,
+                        db_header_t *hdr)
+{
+    const char *table = (st != NULL && st->table[0] != '\0') ? st->table : DEFAULT_TABLE;
+    return open_table(db_path, table, writable, hdr);
 }
 
 /* 点查定位：0 命中；1 未找到；-1 索引缺失/损坏 */
@@ -109,6 +131,102 @@ static int cmp_student_order(const void *pa, const void *pb)
     return g_order_desc ? -c : c;
 }
 
+/* 文本列取值（idx 与 COLS 同序） */
+static const char *text_field(const student_t *r, int idx)
+{
+    switch (idx)
+    {
+    case 1: return r->student_no;
+    case 2: return r->name;
+    case 3: return r->gender;
+    case 5: return r->major;
+    case 6: return r->grade;
+    case 7: return r->course;
+    case 9: return r->email;
+    case 10: return r->phone;
+    default: return "";
+    }
+}
+
+static int apply_filter_op(int cmp, filter_op_t op)
+{
+    switch (op)
+    {
+    case FILT_EQ: return cmp == 0;
+    case FILT_GT: return cmp > 0;
+    case FILT_GE: return cmp >= 0;
+    case FILT_LT: return cmp < 0;
+    case FILT_LE: return cmp <= 0;
+    }
+    return 0;
+}
+
+/* 非 id 过滤谓词：整型比数值，文本比 strcmp */
+/* 通用谓词求值：整型比数值，文本比 strcmp */
+static int pred_match_value(const student_t *r, int idx, filter_op_t op,
+                            int64_t ival, const char *sval)
+{
+    if (idx == 0 || idx == 4 || idx == 8)
+    {
+        int64_t v = idx == 0 ? r->id : (idx == 4 ? r->age : r->score);
+        int cmp = (v > ival) - (v < ival);
+        return apply_filter_op(cmp, op);
+    }
+    int cmp = strcmp(text_field(r, idx), sval);
+    return apply_filter_op(cmp, op);
+}
+
+static int filter_match(const student_t *r, const stmt_t *st)
+{
+    return pred_match_value(r, st->filter_col, st->filter_op, st->filter_int, st->filter_str);
+}
+
+/* 首条件求值（OR 全扫用）：过滤走谓词，区间走界，点查走等值 */
+static int first_cond_match(const student_t *r, const stmt_t *st)
+{
+    if (st->is_filter)
+    {
+        return filter_match(r, st);
+    }
+    if (st->is_range)
+    {
+        if (r->id < st->qid)
+        {
+            return 0;
+        }
+        if (st->has_hi && r->id > st->qid_hi)
+        {
+            return 0;
+        }
+        return 1;
+    }
+    return r->id == st->qid;
+}
+
+/* AND 第二谓词过滤转发 */
+typedef struct
+{
+    exec_row_cb cb;
+    void *ctx;
+    const stmt_pred_t *pred;
+} pred_ctx_t;
+
+static int pred_collect(const void *row, void *ctx)
+{
+    pred_ctx_t *c = (pred_ctx_t *)ctx;
+    const student_t *r = (const student_t *)row;
+    if (!pred_match_value(r, c->pred->col, c->pred->op, c->pred->ival, c->pred->sval))
+    {
+        return 0;
+    }
+    if (c->cb != NULL)
+    {
+        return c->cb(row, c->ctx);
+    }
+    db_print_row(r);
+    return 0;
+}
+
 static double elapsed_ms(const struct timespec *t0)
 {
     struct timespec t1;
@@ -130,16 +248,14 @@ int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
                   exec_row_cb cb, void *ctx)
 {
     /* ORDER BY（非点查）：先全收集再排序限量 */
-    if (st->has_order && !(st->has_where && !st->is_range))
+    if (st->has_order && !(st->has_where && !st->is_range && !st->is_filter && !st->has_pred2))
     {
         student_vec_t vec;
         memset(&vec, 0, sizeof(vec));
         stmt_t inner = *st;
         inner.has_order = 0;
         inner.limit = 0;
-        int rc = !inner.has_where
-            ? exec_scan_all_cb(db_path, &inner, t0, vec_collect, &vec)
-            : exec_range_cb(db_path, &inner, t0, vec_collect, &vec);
+        int rc = exec_query_cb(db_path, &inner, t0, vec_collect, &vec);
         if (rc == 0)
         {
             g_order_idx = st->order_col;
@@ -161,6 +277,23 @@ int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
         free(vec.v);
         return rc;
     }
+    /* OR 复合：无索引候选路径，全表双谓词求值 */
+    if (st->has_pred2 && st->or_flag)
+    {
+        return exec_scan_all_cb(db_path, st, t0, cb, ctx);
+    }
+    /* AND 复合：基础路径出候选行，再过第二谓词 */
+    if (st->has_pred2)
+    {
+        stmt_t base = *st;
+        base.has_pred2 = 0;
+        pred_ctx_t pc;
+        pc.cb = cb;
+        pc.ctx = ctx;
+        pc.pred = &st->pred2;
+        int rc = exec_query_cb(db_path, &base, t0, pred_collect, &pc);
+        return (rc == 1) ? 0 : rc;
+    }
     if (!st->has_where)
     {
         return exec_scan_all_cb(db_path, st, t0, cb, ctx);
@@ -169,9 +302,13 @@ int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
     {
         return exec_range_cb(db_path, st, t0, cb, ctx);
     }
+    if (st->is_filter)
+    {
+        return exec_scan_all_cb(db_path, st, t0, cb, ctx);
+    }
 
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, 0, &hdr);
+    pager_t *pg = open_db(db_path, st, 0, &hdr);
     if (pg == NULL)
     {
         return -2;
@@ -216,7 +353,7 @@ int exec_scan_cb(const char *db_path, const stmt_t *st, struct timespec t0,
                  exec_row_cb cb, void *ctx)
 {
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, 0, &hdr);
+    pager_t *pg = open_db(db_path, st, 0, &hdr);
     if (pg == NULL)
     {
         return -2;
@@ -263,7 +400,7 @@ int exec_scan_all_cb(const char *db_path, const stmt_t *st, struct timespec t0,
                      exec_row_cb cb, void *ctx)
 {
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, 0, &hdr);
+    pager_t *pg = open_db(db_path, st, 0, &hdr);
     if (pg == NULL)
     {
         return -2;
@@ -291,6 +428,19 @@ int exec_scan_all_cb(const char *db_path, const stmt_t *st, struct timespec t0,
             {
                 continue;
             }
+            if (st->has_pred2 && st->or_flag)
+            {
+                if (!first_cond_match(r, st) &&
+                    !pred_match_value(r, st->pred2.col, st->pred2.op,
+                                      st->pred2.ival, st->pred2.sval))
+                {
+                    continue;
+                }
+            }
+            else if (st->is_filter && !filter_match(r, st))
+            {
+                continue;
+            }
             emit_row(r, cb, ctx);
             emitted++;
         }
@@ -301,8 +451,16 @@ int exec_scan_all_cb(const char *db_path, const stmt_t *st, struct timespec t0,
         page = next;
     }
     pager_close(pg);
-    fprintf(stderr, "查询用时: %.3f ms (全表扫描 %llu 行)\n", elapsed_ms(&t0),
-            (unsigned long long)emitted);
+    if (st->is_filter)
+    {
+        fprintf(stderr, "查询用时: %.3f ms (过滤扫描 %llu 行)\n", elapsed_ms(&t0),
+                (unsigned long long)emitted);
+    }
+    else
+    {
+        fprintf(stderr, "查询用时: %.3f ms (全表扫描 %llu 行)\n", elapsed_ms(&t0),
+                (unsigned long long)emitted);
+    }
     return 0;
 }
 
@@ -310,7 +468,7 @@ int exec_range_cb(const char *db_path, const stmt_t *st, struct timespec t0,
                   exec_row_cb cb, void *ctx)
 {
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, 0, &hdr);
+    pager_t *pg = open_db(db_path, st, 0, &hdr);
     if (pg == NULL)
     {
         return -2;
@@ -405,7 +563,7 @@ int exec_range_cb(const char *db_path, const stmt_t *st, struct timespec t0,
 int exec_update(const char *db_path, const stmt_t *st)
 {
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, 1, &hdr);
+    pager_t *pg = open_db(db_path, st, 1, &hdr);
     if (pg == NULL)
     {
         return -2;
@@ -462,7 +620,7 @@ int exec_update(const char *db_path, const stmt_t *st)
 int exec_delete(const char *db_path, const stmt_t *st)
 {
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, 1, &hdr);
+    pager_t *pg = open_db(db_path, st, 1, &hdr);
     if (pg == NULL)
     {
         return -2;
@@ -531,7 +689,7 @@ int exec_delete(const char *db_path, const stmt_t *st)
 int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
 {
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, 1, &hdr);
+    pager_t *pg = open_db(db_path, st, 1, &hdr);
     if (pg == NULL)
     {
         return -2;
@@ -560,7 +718,7 @@ int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
     uint64_t old_count = hdr.row_count;
 
     /* 优先复用空闲槽，否则追加到最后一个数据页（满了就新开一页） */
-    int frc = db_free_pop(pg, &slot_off);
+    int frc = db_free_pop(pg, &hdr, &slot_off);
     if (frc < 0)
     {
         pager_close(pg);

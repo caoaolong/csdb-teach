@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include "btree.h"
+#include "catalog.h"
 #include "engine.h"
 #include "import.h"
 #include "page.h"
@@ -78,6 +79,11 @@ static int vec_push(rec_vec_t *a, idx_rec_t r)
 
 int import_csv(const char *csv_path, const char *db_path)
 {
+    return import_csv_table(csv_path, db_path, "students");
+}
+
+int import_csv_table(const char *csv_path, const char *db_path, const char *table_name)
+{
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
 
@@ -96,19 +102,64 @@ int import_csv(const char *csv_path, const char *db_path)
         return 1;
     }
 
-    pager_t *pg = pager_create(tmp_path);
-    if (pg == NULL)
+    /* 库已存在（v4）：直接打开并追加表；否则新建临时库 */
+    int append = 0;
+    pager_t *pg = pager_open(db_path, 1);
+    if (pg != NULL)
     {
-        perror("创建临时库失败");
-        fclose(fp);
-        return 1;
+        db_lib_t probe;
+        if (db_lib_load(pg, &probe) == 0)
+        {
+            append = 1;
+        }
+        else
+        {
+            pager_close(pg);
+            pg = NULL;
+        }
+    }
+    if (!append)
+    {
+        pg = pager_create(tmp_path);
+        if (pg == NULL)
+        {
+            perror("创建临时库失败");
+            fclose(fp);
+            return 1;
+        }
     }
 
-    /* page 0：元数据页，先写页头再写 v3 元数据 */
+    /* page 0：库头；表元数据单独一页（v4 多表目录） */
+    db_lib_t lib;
+    if ((append ? db_lib_load(pg, &lib) : db_lib_init(pg)) != 0 ||
+        (append == 0 && db_lib_load(pg, &lib) != 0))
+    {
+        fprintf(stderr, "写入库头失败\n");
+        pager_close(pg);
+        fclose(fp);
+        if (!append)
+        {
+            remove(tmp_path);
+        }
+        return 1;
+    }
+    db_table_t tbl;
+    int crc = db_table_create(pg, &lib, table_name, &tbl);
+    if (crc != 0)
+    {
+        fprintf(stderr, "%s\n", crc == 1 ? "表已存在" : "建表失败");
+        pager_close(pg);
+        fclose(fp);
+        if (!append)
+        {
+            remove(tmp_path);
+        }
+        return 1;
+    }
     db_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
     memcpy(hdr.magic, DB_MAGIC, DB_MAGIC_LEN);
-    hdr.version = DB_VERSION;
+    hdr.version = DB_TABLE_VERSION;
     hdr.row_size = (uint32_t)sizeof(student_t);
     hdr.row_count = 0;
     hdr.data_first = 0;
@@ -117,10 +168,11 @@ int import_csv(const char *csv_path, const char *db_path)
     hdr.index_height = 0;
     hdr.free_slot_head = 0;
     hdr.free_page_head = 0;
+    hdr.meta_page = tbl.hdr.meta_page;
 
-    if (pager_init_page(pg, 0, PT_META, 0) != 0 || db_header_store(pg, &hdr) != 0)
+    if (db_header_store(pg, &hdr) != 0)
     {
-        fprintf(stderr, "写入元数据页失败\n");
+        fprintf(stderr, "写入表元数据失败\n");
         pager_close(pg);
         fclose(fp);
         remove(tmp_path);
@@ -329,10 +381,13 @@ done:
     pager_close(pg);
     if (rc != 0)
     {
-        remove(tmp_path);
+        if (!append)
+        {
+            remove(tmp_path);
+        }
         return 1;
     }
-    if (file_replace(tmp_path, db_path) != 0)
+    if (!append && file_replace(tmp_path, db_path) != 0)
     {
         perror("原子替换失败");
         remove(tmp_path);
@@ -342,8 +397,8 @@ done:
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
                         (t1.tv_nsec - t0.tv_nsec) / 1e6;
-    fprintf(stderr, "已导入: %s (共 %llu 行, 每行 %u 字节, 每页 %u 行, 页大小 %u)\n",
-            db_path, (unsigned long long)count, (unsigned)sizeof(student_t),
+    fprintf(stderr, "已导入: %s 表 %s (共 %llu 行, 每行 %u 字节, 每页 %u 行, 页大小 %u)\n",
+            db_path, table_name, (unsigned long long)count, (unsigned)sizeof(student_t),
             (unsigned)rpp, (unsigned)PAGE_SIZE);
     if (dup > 0)
     {

@@ -5,6 +5,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "catalog.h"
 #include "engine.h"
 #include "exec.h"
 #include "graphql.h"
@@ -245,7 +246,7 @@ char *sql_exec_json(const char *db_path, const char *sql)
     memset(&st, 0, sizeof(st));
     if (sql_parse(sql, &st) != 0)
     {
-        return json_err("SQL 解析失败（只支持 SELECT [列|*] [WHERE id =/BETWEEN/比较] [ORDER BY 列] [LIMIT] / INSERT / UPDATE / DELETE / SHOW）");
+        return json_err("SQL 解析失败（只支持 SELECT [列|*] [WHERE …] [ORDER BY 列] [LIMIT] / INSERT / UPDATE / DELETE / SHOW / CREATE TABLE / DROP TABLE / DESCRIBE）");
     }
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -268,7 +269,7 @@ char *sql_exec_json(const char *db_path, const char *sql)
         if (rc != 0)
         {
             free(sc.rows.buf);
-            return json_err("查询失败（索引损坏或 IO 错误）");
+            return json_err("查询失败（表不存在 / 索引损坏 / IO 错误）");
         }
         char extra[64];
         snprintf(extra, sizeof(extra), "查询用时 %.3f ms", ms);
@@ -376,15 +377,138 @@ char *sql_exec_json(const char *db_path, const char *sql)
         }
         else
         {
-            /* 教学库固定一张 students 表 */
-            if (rows_push(&r, "students") != 0)
+            /* 表目录：读库头 + 目录页 */
+            pager_t *pg = pager_open(db_path, 0);
+            if (pg == NULL)
             {
                 free(r.buf);
-                return json_err("内存不足");
+                return json_err("打开数据文件失败");
+            }
+            db_lib_t lib;
+            char names[DB_TABLE_MAX][DB_TABLE_NAME_LEN];
+            int n = 0;
+            if (db_lib_load(pg, &lib) == 0)
+            {
+                n = db_table_list(pg, &lib, names, DB_TABLE_MAX);
+            }
+            pager_close(pg);
+            if (n < 0)
+            {
+                free(r.buf);
+                return json_err("表目录损坏");
+            }
+            for (int i = 0; i < n; i++)
+            {
+                if (rows_push(&r, names[i]) != 0)
+                {
+                    free(r.buf);
+                    return json_err("内存不足");
+                }
             }
             snprintf(cols, sizeof(cols), "[\"Tables_in_%s\"]", dbname);
         }
         char *out = json_ok_cols(&r, NULL, cols);
+        free(r.buf);
+        return (out != NULL) ? out : json_err("内存不足");
+    }
+    if (st.type == STMT_CREATE_TABLE)
+    {
+        pager_t *pg = pager_open(db_path, 1);
+        if (pg == NULL)
+        {
+            return json_err("打开数据文件失败");
+        }
+        db_lib_t lib;
+        db_table_t tbl;
+        int rc = db_lib_load(pg, &lib);
+        if (rc == 0)
+        {
+            rc = db_table_create(pg, &lib, st.table, &tbl);
+        }
+        pager_close(pg);
+        if (rc == 1)
+        {
+            return json_err("表已存在");
+        }
+        if (rc != 0)
+        {
+            return json_err("建表失败");
+        }
+        char extra[128];
+        snprintf(extra, sizeof(extra), "已创建表 %s（11 列学生结构，空表）", st.table);
+        rows_t r;
+        memset(&r, 0, sizeof(r));
+        return json_ok(&r, extra);
+    }
+    if (st.type == STMT_DROP_TABLE)
+    {
+        pager_t *pg = pager_open(db_path, 1);
+        if (pg == NULL)
+        {
+            return json_err("打开数据文件失败");
+        }
+        db_lib_t lib;
+        int rc = db_lib_load(pg, &lib);
+        if (rc == 0)
+        {
+            rc = db_table_drop(pg, &lib, st.table);
+        }
+        pager_close(pg);
+        if (rc == 1)
+        {
+            return json_err("表不存在");
+        }
+        if (rc != 0)
+        {
+            return json_err("删表失败");
+        }
+        char extra[128];
+        snprintf(extra, sizeof(extra), "已删除表 %s（页已回收进空闲链）", st.table);
+        rows_t r;
+        memset(&r, 0, sizeof(r));
+        return json_ok(&r, extra);
+    }
+    if (st.type == STMT_DESCRIBE)
+    {
+        pager_t *pg = pager_open(db_path, 0);
+        if (pg == NULL)
+        {
+            return json_err("打开数据文件失败");
+        }
+        db_lib_t lib;
+        db_table_t tbl;
+        int found = 0;
+        if (db_lib_load(pg, &lib) == 0)
+        {
+            found = (db_table_lookup(pg, &lib, st.table, &tbl) == 0);
+        }
+        pager_close(pg);
+        if (!found)
+        {
+            return json_err("表不存在");
+        }
+        static const char *const COLS_DDL[11] = {
+            "id", "student_no", "name", "gender", "age", "major",
+            "grade", "course", "score", "email", "phone"};
+        static const char *const TYPES_DDL[11] = {
+            "BIGINT", "VARCHAR(16)", "VARCHAR(64)", "CHAR(8)", "INT", "VARCHAR(32)",
+            "CHAR(16)", "VARCHAR(32)", "INT", "VARCHAR(64)", "VARCHAR(32)"};
+        rows_t r;
+        memset(&r, 0, sizeof(r));
+        for (int i = 0; i < 11; i++)
+        {
+            char line[128];
+            snprintf(line, sizeof(line), "%s,%s", COLS_DDL[i], TYPES_DDL[i]);
+            if (rows_push(&r, line) != 0)
+            {
+                free(r.buf);
+                return json_err("内存不足");
+            }
+        }
+        char extra[160];
+        snprintf(extra, sizeof(extra), "表 %s：%llu 行（含墓碑）", st.table,
+                 (unsigned long long)tbl.hdr.row_count);
+        char *out = json_ok_cols(&r, extra, "[\"Column\",\"Type\"]");
         free(r.buf);
         return (out != NULL) ? out : json_err("内存不足");
     }

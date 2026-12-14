@@ -11,5 +11,7 @@ void derive_dbi_path(const char *db_path, char *out, size_t cap);
 
 /* 扫描所有数据页重建索引；成功 0，失败 -1 */
 int build_index(const char *db_path);
+/* 指定表重建索引 */
+int build_index_table(const char *db_path, const char *table);
 
 #endif

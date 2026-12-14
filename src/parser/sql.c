@@ -6,6 +6,7 @@
 
 #include "sql.h"
 #include "stmt.h"
+#include "catalog.h"
 
 /* 小词法：关键字不分大小写，标识/数字/字符串/符号 */
 typedef enum
@@ -230,6 +231,63 @@ static int parse_limit_tail(lexer_t *lx, int *limit)
     return 0;
 }
 
+/* AND/OR 第二谓词（当前须为连接词关键字） */
+static int parse_pred2(lexer_t *lx, stmt_t *out)
+{
+    int is_or = kw_is(lx->text, "or");
+    lex_next(lx);
+    if (lx->kind != T_IDENT)
+    {
+        fprintf(stderr, "SQL 错误：AND/OR 后需要列名\n");
+        return 1;
+    }
+    int idx = stmt_col_index(lx->text);
+    if (idx < 0)
+    {
+        fprintf(stderr, "SQL 错误：AND/OR 未知列 %s\n", lx->text);
+        return 1;
+    }
+    lex_next(lx);
+    filter_op_t op;
+    if (lx->kind == T_EQ) op = FILT_EQ;
+    else if (lx->kind == T_GE) op = FILT_GE;
+    else if (lx->kind == T_GT) op = FILT_GT;
+    else if (lx->kind == T_LE) op = FILT_LE;
+    else if (lx->kind == T_LT) op = FILT_LT;
+    else
+    {
+        fprintf(stderr, "SQL 错误：第二个条件只支持 = / >= / > / <= / <\n");
+        return 1;
+    }
+    lex_next(lx);
+    out->has_pred2 = 1;
+    out->or_flag = is_or;
+    out->pred2.col = idx;
+    out->pred2.op = op;
+    out->pred2.ival = 0;
+    out->pred2.sval[0] = '\0';
+    if (stmt_col_is_int(idx))
+    {
+        int64_t v = 0;
+        if (parse_num_val(lx, &v) != 0)
+        {
+            return 1;
+        }
+        out->pred2.ival = v;
+    }
+    else
+    {
+        if (lx->kind != T_NUM && lx->kind != T_STR && lx->kind != T_IDENT)
+        {
+            fprintf(stderr, "SQL 错误：AND/OR 后需要值\n");
+            return 1;
+        }
+        snprintf(out->pred2.sval, sizeof(out->pred2.sval), "%.255s", lx->text);
+        lex_next(lx);
+    }
+    return 0;
+}
+
 /* 可选 ORDER BY 尾（无则不动 out） */
 static int parse_order_tail(lexer_t *lx, stmt_t *out)
 {
@@ -333,6 +391,8 @@ static int parse_select(lexer_t *lx, stmt_t *out)
         fprintf(stderr, "SQL 错误：FROM 后需要表名\n");
         return 1;
     }
+    char tbl_name[32];
+    snprintf(tbl_name, sizeof(tbl_name), "%.31s", lx->text);
     lex_next(lx);
     int limit = 0;
     int rc = 0;
@@ -354,8 +414,55 @@ static int parse_select(lexer_t *lx, stmt_t *out)
     lex_next(lx);
     if (lx->kind != T_IDENT || !kw_is(lx->text, "id"))
     {
-        fprintf(stderr, "SQL 错误：只支持 WHERE id 条件\n");
-        return 1;
+        /* 非 id 列：走扫描过滤（BETWEEN 不支持） */
+        int fidx = (lx->kind == T_IDENT) ? stmt_col_index(lx->text) : -1;
+        if (fidx < 0)
+        {
+            fprintf(stderr, "SQL 错误：WHERE 未知列 %s\n", lx->text);
+            return 1;
+        }
+        lex_next(lx);
+        filter_op_t fop;
+        if (lx->kind == T_EQ) fop = FILT_EQ;
+        else if (lx->kind == T_GE) fop = FILT_GE;
+        else if (lx->kind == T_GT) fop = FILT_GT;
+        else if (lx->kind == T_LE) fop = FILT_LE;
+        else if (lx->kind == T_LT) fop = FILT_LT;
+        else
+        {
+            fprintf(stderr, "SQL 错误：非 id 列只支持 = / >= / > / <= / <\n");
+            return 1;
+        }
+        lex_next(lx);
+        rc = stmt_parse_query_all(out);
+        if (rc != 0)
+        {
+            return rc;
+        }
+        out->has_where = 1;
+        out->is_filter = 1;
+        out->filter_col = fidx;
+        out->filter_op = fop;
+        if (stmt_col_is_int(fidx))
+        {
+            int64_t v = 0;
+            if (parse_num_val(lx, &v) != 0)
+            {
+                return 1;
+            }
+            out->filter_int = v;
+        }
+        else
+        {
+            if (lx->kind != T_NUM && lx->kind != T_STR && lx->kind != T_IDENT)
+            {
+                fprintf(stderr, "SQL 错误：WHERE 需要值\n");
+                return 1;
+            }
+            snprintf(out->filter_str, sizeof(out->filter_str), "%.255s", lx->text);
+            lex_next(lx);
+        }
+        goto tail;
     }
     lex_next(lx);
     if (lx->kind == T_EQ)
@@ -443,6 +550,12 @@ tail:
     {
         return rc;
     }
+    snprintf(out->table, sizeof(out->table), "%s", tbl_name);
+    if (lx->kind == T_IDENT && (kw_is(lx->text, "and") || kw_is(lx->text, "or")) &&
+        parse_pred2(lx, out) != 0)
+    {
+        return 1;
+    }
     if (parse_order_tail(lx, out) != 0)
     {
         return 1;
@@ -462,7 +575,7 @@ tail:
 
 static int parse_delete(lexer_t *lx, stmt_t *out)
 {
-    /* DELETE FROM students WHERE id = N */
+    /* DELETE FROM <表> WHERE id = N */
     lex_next(lx);
     if (lx->kind != T_IDENT || !kw_is(lx->text, "from"))
     {
@@ -475,24 +588,33 @@ static int parse_delete(lexer_t *lx, stmt_t *out)
         fprintf(stderr, "SQL 错误：FROM 后需要表名\n");
         return 1;
     }
+    char tbl_name[32];
+    snprintf(tbl_name, sizeof(tbl_name), "%.31s", lx->text);
     lex_next(lx);
     char idbuf[64];
     if (parse_where_id(lx, idbuf, sizeof(idbuf)) != 0)
     {
         return 1;
     }
-    return stmt_parse_delete(idbuf, out);
+    if (stmt_parse_delete(idbuf, out) != 0)
+    {
+        return 1;
+    }
+    snprintf(out->table, sizeof(out->table), "%s", tbl_name);
+    return 0;
 }
 
 static int parse_update(lexer_t *lx, stmt_t *out)
 {
-    /* UPDATE students SET col = val WHERE id = N */
+    /* UPDATE <表> SET col = val WHERE id = N */
     lex_next(lx);
     if (lx->kind != T_IDENT)
     {
         fprintf(stderr, "SQL 错误：UPDATE 后需要表名\n");
         return 1;
     }
+    char tbl_name[32];
+    snprintf(tbl_name, sizeof(tbl_name), "%.31s", lx->text);
     lex_next(lx);
     if (lx->kind != T_IDENT || !kw_is(lx->text, "set"))
     {
@@ -527,7 +649,12 @@ static int parse_update(lexer_t *lx, stmt_t *out)
     {
         return 1;
     }
-    return stmt_parse_update(idbuf, col, val, out);
+    if (stmt_parse_update(idbuf, col, val, out) != 0)
+    {
+        return 1;
+    }
+    snprintf(out->table, sizeof(out->table), "%s", tbl_name);
+    return 0;
 }
 
 static int parse_show(lexer_t *lx, stmt_t *out)
@@ -570,6 +697,8 @@ static int parse_insert(lexer_t *lx, stmt_t *out)
         fprintf(stderr, "SQL 错误：INTO 后需要表名\n");
         return 1;
     }
+    char tbl_name[32];
+    snprintf(tbl_name, sizeof(tbl_name), "%.31s", lx->text);
     lex_next(lx);
     if (lx->kind != T_IDENT || !kw_is(lx->text, "values"))
     {
@@ -618,7 +747,74 @@ static int parse_insert(lexer_t *lx, stmt_t *out)
         return 1;
     }
     lex_next(lx);
-    return stmt_parse_insert(csv, out);
+    if (stmt_parse_insert(csv, out) != 0)
+    {
+        return 1;
+    }
+    snprintf(out->table, sizeof(out->table), "%s", tbl_name);
+    return 0;
+}
+
+/* CREATE TABLE <表> */
+static int parse_create(lexer_t *lx, stmt_t *out)
+{
+    lex_next(lx);
+    if (lx->kind != T_IDENT || !kw_is(lx->text, "table"))
+    {
+        fprintf(stderr, "SQL 错误：CREATE 后需要 TABLE\n");
+        return 1;
+    }
+    lex_next(lx);
+    if (lx->kind != T_IDENT)
+    {
+        fprintf(stderr, "SQL 错误：TABLE 后需要表名\n");
+        return 1;
+    }
+    if (!db_table_name_ok(lx->text))
+    {
+        fprintf(stderr, "SQL 错误：表名非法 %s（字母数字下划线，1..31 字符）\n", lx->text);
+        return 1;
+    }
+    out->type = STMT_CREATE_TABLE;
+    snprintf(out->table, sizeof(out->table), "%.31s", lx->text);
+    lex_next(lx);
+    return 0;
+}
+
+/* DROP TABLE <表> */
+static int parse_drop(lexer_t *lx, stmt_t *out)
+{
+    lex_next(lx);
+    if (lx->kind != T_IDENT || !kw_is(lx->text, "table"))
+    {
+        fprintf(stderr, "SQL 错误：DROP 后需要 TABLE\n");
+        return 1;
+    }
+    lex_next(lx);
+    if (lx->kind != T_IDENT)
+    {
+        fprintf(stderr, "SQL 错误：TABLE 后需要表名\n");
+        return 1;
+    }
+    out->type = STMT_DROP_TABLE;
+    snprintf(out->table, sizeof(out->table), "%.31s", lx->text);
+    lex_next(lx);
+    return 0;
+}
+
+/* DESCRIBE <表>（同 DESC） */
+static int parse_describe(lexer_t *lx, stmt_t *out)
+{
+    lex_next(lx);
+    if (lx->kind != T_IDENT)
+    {
+        fprintf(stderr, "SQL 错误：DESCRIBE 后需要表名\n");
+        return 1;
+    }
+    out->type = STMT_DESCRIBE;
+    snprintf(out->table, sizeof(out->table), "%.31s", lx->text);
+    lex_next(lx);
+    return 0;
 }
 
 int sql_parse(const char *sql, stmt_t *out)
@@ -652,9 +848,21 @@ int sql_parse(const char *sql, stmt_t *out)
     {
         rc = parse_show(&lx, out);
     }
+    else if (kw_is(lx.text, "create"))
+    {
+        rc = parse_create(&lx, out);
+    }
+    else if (kw_is(lx.text, "drop"))
+    {
+        rc = parse_drop(&lx, out);
+    }
+    else if (kw_is(lx.text, "describe") || kw_is(lx.text, "desc"))
+    {
+        rc = parse_describe(&lx, out);
+    }
     else
     {
-        fprintf(stderr, "SQL 错误：只支持 SELECT/INSERT/UPDATE/DELETE/SHOW\n");
+        fprintf(stderr, "SQL 错误：只支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/DESCRIBE\n");
         return 1;
     }
     if (rc != 0)

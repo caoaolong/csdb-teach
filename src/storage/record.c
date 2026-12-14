@@ -67,21 +67,24 @@ int db_read_header(FILE *fp, db_header_t *out)
     {
         return -1;
     }
-    if (memcmp(out->magic, DB_MAGIC, DB_MAGIC_LEN) != 0 || out->version != DB_VERSION)
-    {
-        return -1;
-    }
     return 0;
 }
 
 int db_header_load(pager_t *pg, db_header_t *out)
 {
-    if (pager_read(pg, (int64_t)PAGE_BODY_OFF, out, sizeof(*out)) != 0)
+    if (out->meta_page == 0)
+    {
+        fprintf(stderr, "表元数据页号未设置\n");
+        return -1;
+    }
+    if (pager_read(pg, (int64_t)out->meta_page * (int64_t)PAGE_SIZE + PAGE_BODY_OFF,
+                   out, sizeof(*out)) != 0)
     {
         return -1;
     }
-    if (memcmp(out->magic, DB_MAGIC, DB_MAGIC_LEN) != 0 || out->version != DB_VERSION)
+    if (out->row_size != sizeof(student_t) || out->version != DB_TABLE_VERSION)
     {
+        fprintf(stderr, "表元数据损坏或版本不支持: 页 %u\n", out->meta_page);
         return -1;
     }
     return 0;
@@ -89,7 +92,13 @@ int db_header_load(pager_t *pg, db_header_t *out)
 
 int db_header_store(pager_t *pg, const db_header_t *hdr)
 {
-    return pager_write(pg, (int64_t)PAGE_BODY_OFF, hdr, sizeof(*hdr));
+    if (hdr->meta_page == 0)
+    {
+        fprintf(stderr, "表元数据页号未设置\n");
+        return -1;
+    }
+    return pager_write(pg, (int64_t)hdr->meta_page * (int64_t)PAGE_SIZE + PAGE_BODY_OFF,
+                       hdr, sizeof(*hdr));
 }
 
 int db_data_page_new(pager_t *pg, db_header_t *hdr, uint32_t *page_out)
@@ -159,18 +168,13 @@ int db_free_push(pager_t *pg, db_header_t *hdr, int64_t slot_off)
 }
 
 /* 头指针出链：返回槽位偏移；空链返回 1 */
-int db_free_pop(pager_t *pg, int64_t *slot_out)
+int db_free_pop(pager_t *pg, db_header_t *hdr, int64_t *slot_out)
 {
-    db_header_t hdr;
-    if (db_header_load(pg, &hdr) != 0)
-    {
-        return -1;
-    }
-    if (hdr.free_slot_head == 0)
+    if (hdr->free_slot_head == 0)
     {
         return 1;
     }
-    int64_t slot = (int64_t)hdr.free_slot_head;
+    int64_t slot = (int64_t)hdr->free_slot_head;
     if (slot < (int64_t)PAGE_SIZE)
     {
         return -1;
@@ -180,8 +184,8 @@ int db_free_pop(pager_t *pg, int64_t *slot_out)
     {
         return -1;
     }
-    hdr.free_slot_head = (uint64_t)next;
-    if (db_header_store(pg, &hdr) != 0)
+    hdr->free_slot_head = (uint64_t)next;
+    if (db_header_store(pg, hdr) != 0)
     {
         return -1;
     }

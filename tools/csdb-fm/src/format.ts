@@ -22,6 +22,7 @@ export const PAGE_BODY_OFF = 32;
 export const PAGE_BODY_SIZE = PAGE_SIZE - PAGE_HEADER_SIZE; // 4064
 
 export const DB_MAGIC = 'CSDBD003';
+export const DB_MAGIC_V4 = 'CSDBD004';
 export const DB_VERSION = 3;
 export const META_OFF = PAGE_BODY_OFF; // 元数据紧接页头
 export const META_SIZE = 56;
@@ -114,8 +115,9 @@ export type FileKind = 'v3' | 'legacy' | 'unknown';
 
 /** v3 的魔数在 page 0 的页体里（偏移 32），不在文件开头——开头是页头 */
 export function detectKind(buf: Buffer): FileKind {
-  if (buf.length >= META_OFF + 8 && buf.subarray(META_OFF, META_OFF + 8).toString('ascii') === DB_MAGIC) {
-    return 'v3';
+  if (buf.length >= META_OFF + 8) {
+    const magic = buf.subarray(META_OFF, META_OFF + 8).toString('ascii');
+    if (magic === DB_MAGIC || magic === DB_MAGIC_V4) return 'v3';
   }
   if (buf.length >= 8) {
     const head = buf.subarray(0, 8).toString('ascii');
@@ -151,11 +153,97 @@ export interface DbdMeta {
   freeSlotHead: bigint;
   freePageHead: number;
   reserved: number;
+  /** v4：表名（v3 无此字段） */
+  tableName?: string;
+  /** v4：表数量与目录页 */
+  tableCount?: number;
+  catalogPage?: number;
+  /** v4：库头原始偏移信息（展示用） */
+  libMagic?: string;
+}
+
+/** v4 库头（page 0 页体，40 字节） */
+export interface LibHeader {
+  magic: string;
+  version: number;
+  rowSize: number;
+  tableCount: number;
+  catalogPage: number;
+  freePageHead: bigint;
+}
+
+export function parseLibHeader(buf: Buffer): LibHeader {
+  const dv = dvAt(buf, META_OFF, 40);
+  return {
+    magic: buf.subarray(META_OFF, META_OFF + 8).toString('ascii'),
+    version: dv.getUint32(8, true),
+    rowSize: dv.getUint32(12, true),
+    tableCount: dv.getUint32(16, true),
+    catalogPage: dv.getUint32(20, true),
+    freePageHead: dv.getBigUint64(24, true),
+  };
+}
+
+/** v4 表目录槽位（36 → 实际 40 字节含填充） */
+export interface CatalogSlot {
+  name: string;
+  metaPage: number;
+}
+
+export function parseCatalog(buf: Buffer, lib: LibHeader): CatalogSlot[] {
+  if (lib.catalogPage === 0) return [];
+  const hdr = parsePageHeader(buf, lib.catalogPage);
+  const out: CatalogSlot[] = [];
+  for (let i = 0; i < hdr.nSlots; i++) {
+    const base = lib.catalogPage * PAGE_SIZE + PAGE_BODY_OFF + i * 40;
+    if (base + 40 > buf.length) break;
+    const name = cstr(buf, base, 32);
+    const dv = dvAt(buf, base, 40);
+    const metaPage = dv.getUint32(32, true);
+    if (metaPage !== 0) out.push({ name, metaPage });
+  }
+  return out;
+}
+
+/** v4：读某表表块（页体 = db_header_t 56B + 表名 32B） */
+export function parseTableMeta(buf: Buffer, metaPage: number): DbdMeta {
+  const base = metaPage * PAGE_SIZE + PAGE_BODY_OFF;
+  if (base + 88 > buf.length) throw new Error(`表元数据页 ${metaPage} 越界`);
+  const dv = dvAt(buf, base, 56);
+  return {
+    magic: buf.subarray(base, base + 8).toString('ascii'),
+    version: dv.getUint32(8, true),
+    rowSize: dv.getUint32(12, true),
+    rowCount: dv.getBigUint64(16, true),
+    dataFirst: dv.getUint32(24, true),
+    dataLast: dv.getUint32(28, true),
+    indexRoot: dv.getUint32(32, true),
+    indexHeight: dv.getUint32(36, true),
+    freeSlotHead: dv.getBigUint64(40, true),
+    freePageHead: dv.getUint32(48, true),
+    reserved: dv.getUint32(52, true),
+    tableName: cstr(buf, base + 56, 32),
+  };
+}
+
+function parseMetaV4(buf: Buffer): DbdMeta {
+  const lib = parseLibHeader(buf);
+  if (lib.version !== 4) throw new Error(`v4 版本字段是 ${lib.version}，期望 4`);
+  const slots = parseCatalog(buf, lib);
+  if (slots.length === 0) throw new Error('v4 库没有任何表（目录为空）');
+  const meta = parseTableMeta(buf, slots[0].metaPage);
+  meta.tableCount = slots.length;
+  meta.catalogPage = lib.catalogPage;
+  meta.libMagic = lib.magic;
+  return meta;
 }
 
 export function parseMeta(buf: Buffer): DbdMeta {
-  if (buf.length < PAGE_SIZE) throw new Error(`文件过短（${buf.length} 字节），不是 csdb v3 数据文件`);
+  if (buf.length < PAGE_SIZE) throw new Error(`文件过短（${buf.length} 字节），不是 csdb 数据文件`);
   const magic = buf.subarray(META_OFF, META_OFF + 8).toString('ascii');
+  if (magic === DB_MAGIC_V4) {
+    return parseMetaV4(buf);
+  }
   if (magic !== DB_MAGIC) {
     const head = buf.subarray(0, 8).toString('ascii');
     if (head === 'CSDBD001' || head === 'CSDBD002') {

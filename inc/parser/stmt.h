@@ -12,8 +12,30 @@ typedef enum
     STMT_DELETE,
     STMT_INSERT,
     STMT_SHOW_DATABASES,
-    STMT_SHOW_TABLES
+    STMT_SHOW_TABLES,
+    STMT_CREATE_TABLE,
+    STMT_DROP_TABLE,
+    STMT_DESCRIBE
 } stmt_type_t;
+
+/* 过滤比较符（非 id 列 WHERE 用） */
+typedef enum
+{
+    FILT_EQ,
+    FILT_GT,
+    FILT_GE,
+    FILT_LT,
+    FILT_LE
+} filter_op_t;
+
+/* 第二谓词（AND 复合条件用） */
+typedef struct
+{
+    int col;
+    filter_op_t op;
+    int64_t ival;
+    char sval[256];
+} stmt_pred_t;
 
 /* 列赋值（update 用）：列在行内的字节偏移 + 值 */
 typedef struct
@@ -37,6 +59,15 @@ typedef struct
     int has_order;            /* ORDER BY 是否存在 */
     int order_col;            /* ORDER BY 列下标 */
     int order_desc;           /* 1=DESC，0=ASC */
+    char table[32];           /* 目标表名；空串表示默认表 students */
+    int is_filter;            /* STMT_QUERY：1=非 id 列过滤（扫描谓词） */
+    int filter_col;           /* 过滤列下标 */
+    filter_op_t filter_op;    /* 过滤比较符 */
+    int64_t filter_int;       /* 整型列过滤值 */
+    char filter_str[256];     /* 文本列过滤值（未加引号内容） */
+    int has_pred2;            /* AND/OR 第二谓词是否存在 */
+    int or_flag;              /* 第二谓词连接词：1=OR，0=AND */
+    stmt_pred_t pred2;
     stmt_assign_t assign;     /* update 用 */
     unsigned char row[280];   /* insert 用：整行 */
     int has_row;
@@ -58,5 +89,7 @@ void stmt_usage_cols(void);
 /* 列名->COLS 下标（-1 未知）；下标->列名（越界 NULL） */
 int stmt_col_index(const char *name);
 const char *stmt_col_name(int idx);
+/* 下标->是否整型列（越界 0） */
+int stmt_col_is_int(int idx);
 
 #endif

@@ -7,6 +7,7 @@
 #include <time.h>
 
 #include "btree.h"
+#include "catalog.h"
 #include "engine.h"
 #include "index.h"
 #include "page.h"
@@ -60,6 +61,11 @@ static int cmp_rec(const void *a, const void *b)
 
 int build_index(const char *db_path)
 {
+    return build_index_table(db_path, "students");
+}
+
+int build_index_table(const char *db_path, const char *table)
+{
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
 
@@ -69,10 +75,18 @@ int build_index(const char *db_path)
         perror("打开数据文件失败");
         return -1;
     }
-    db_header_t hdr;
-    if (db_header_load(pg, &hdr) != 0 || hdr.row_size != sizeof(student_t))
+    db_lib_t lib;
+    db_table_t tbl;
+    if (db_lib_load(pg, &lib) != 0 || db_table_lookup(pg, &lib, table, &tbl) != 0)
     {
-        fprintf(stderr, "不是 CSDB v3 数据文件或版本不支持: %s\n", db_path);
+        fprintf(stderr, "打开表失败: %s\n", table);
+        pager_close(pg);
+        return -1;
+    }
+    db_header_t hdr = tbl.hdr;
+    if (hdr.row_size != sizeof(student_t))
+    {
+        fprintf(stderr, "不是 CSDB v4 数据文件或版本不支持: %s\n", db_path);
         pager_close(pg);
         return -1;
     }
