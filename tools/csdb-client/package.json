@@ -10,12 +10,18 @@
   },
   "main": "dist/cli.js",
   "files": [
-    "dist/*.js",
+    "dist/cli.js",
+    "dist/client.js",
+    "dist/cols.js",
+    "dist/csv.js",
+    "dist/repl.js",
+    "dist/table.js",
+    "dist/web/**/*",
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "dev": "tsc -p tsconfig.json && node dist/cli.js",
+    "build": "tsc -p tsconfig.json && esbuild src/web/app.tsx --bundle --format=iife --minify --loader:.ttf=file --loader:.woff=file --loader:.woff2=file --outfile=dist/web/app.js && node scripts/copy-web.js",
+    "dev": "npm run build && node dist/cli.js",
     "start": "node dist/cli.js",
     "test": "tsc -p tsconfig.json && node --test \"dist/test/**/*.test.js\""
   },
@@ -30,10 +36,15 @@
     "teaching"
   ],
   "dependencies": {
-    "commander": "^14.0.0"
+    "commander": "^14.0.0",
+    "graphiql": "^6.1.0",
+    "graphql": "^16.15.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.0"
   }
 }

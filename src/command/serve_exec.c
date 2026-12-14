@@ -1,3 +1,4 @@
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5,6 +6,7 @@
 #include <time.h>
 
 #include "exec.h"
+#include "graphql.h"
 #include "record.h"
 #include "serve.h"
 #include "sql.h"
@@ -317,4 +319,481 @@ char *sql_exec_json(const char *db_path, const char *sql)
         return (out != NULL) ? out : json_err("内存不足");
     }
     return json_err("未知语句类型");
+}
+
+/* GraphQL 动态字符串缓冲 */
+typedef struct
+{
+    char *buf;
+    size_t len;
+    size_t cap;
+} sb_t;
+
+static int sb_ensure(sb_t *sb, size_t extra)
+{
+    if (sb->len + extra + 1 <= sb->cap)
+    {
+        return 0;
+    }
+    size_t ncap = sb->cap == 0 ? 1024 : sb->cap * 2;
+    while (ncap < sb->len + extra + 1)
+    {
+        ncap *= 2;
+    }
+    char *g = (char *)realloc(sb->buf, ncap);
+    if (g == NULL)
+    {
+        return -1;
+    }
+    sb->buf = g;
+    sb->cap = ncap;
+    return 0;
+}
+
+static int sb_putn(sb_t *sb, const char *s, size_t n)
+{
+    if (sb_ensure(sb, n) != 0)
+    {
+        return -1;
+    }
+    memcpy(sb->buf + sb->len, s, n);
+    sb->len += n;
+    sb->buf[sb->len] = '\0';
+    return 0;
+}
+
+static int sb_puts(sb_t *sb, const char *s)
+{
+    return sb_putn(sb, s, strlen(s));
+}
+
+static int sb_printf(sb_t *sb, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (need < 0 || sb_ensure(sb, (size_t)need) != 0)
+    {
+        return -1;
+    }
+    va_start(ap, fmt);
+    vsnprintf(sb->buf + sb->len, sb->cap - sb->len, fmt, ap);
+    va_end(ap);
+    sb->len += (size_t)need;
+    return 0;
+}
+
+/* JSON 字符串（限长扫描） */
+static int sb_json_str(sb_t *sb, const char *s, size_t maxlen)
+{
+    if (sb_putn(sb, "\"", 1) != 0)
+    {
+        return -1;
+    }
+    for (size_t i = 0; i < maxlen && s[i] != '\0'; i++)
+    {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\')
+        {
+            char two[2] = {'\\', (char)c};
+            if (sb_putn(sb, two, 2) != 0) return -1;
+        }
+        else if (c == '\n')
+        {
+            if (sb_puts(sb, "\\n") != 0) return -1;
+        }
+        else if (c == '\r')
+        {
+            if (sb_puts(sb, "\\r") != 0) return -1;
+        }
+        else if (c == '\t')
+        {
+            if (sb_puts(sb, "\\t") != 0) return -1;
+        }
+        else if (c < 0x20)
+        {
+            if (sb_printf(sb, "\\u%04x", c) != 0) return -1;
+        }
+        else if (sb_putn(sb, (const char *)&c, 1) != 0)
+        {
+            return -1;
+        }
+    }
+    return sb_putn(sb, "\"", 1);
+}
+
+static const char *const GQL_ALL_COLS[] = {
+    "id", "student_no", "name", "gender", "age", "major",
+    "grade", "course", "score", "email", "phone"
+};
+
+/* 一行投影成 JSON 对象（按请求字段序） */
+static int gql_row_obj(sb_t *sb, const student_t *r, const gql_req_t *req)
+{
+    const char *const *cols = GQL_ALL_COLS;
+    int ncols = (int)(sizeof(GQL_ALL_COLS) / sizeof(GQL_ALL_COLS[0]));
+    int nfields = ncols;
+    if (req != NULL && req->nfields > 0)
+    {
+        nfields = req->nfields;
+    }
+    if (sb_putn(sb, "{", 1) != 0)
+    {
+        return -1;
+    }
+    for (int i = 0; i < nfields; i++)
+    {
+        const char *f = (req != NULL && req->nfields > 0) ? req->fields[i] : cols[i];
+        if (i > 0 && sb_putn(sb, ",", 1) != 0)
+        {
+            return -1;
+        }
+        if (sb_json_str(sb, f, strlen(f)) != 0 || sb_putn(sb, ":", 1) != 0)
+        {
+            return -1;
+        }
+        int rc = 0;
+        if (strcmp(f, "__typename") == 0) rc = sb_json_str(sb, "Student", 7);
+        else if (strcmp(f, "id") == 0) rc = sb_printf(sb, "%lld", (long long)r->id);
+        else if (strcmp(f, "age") == 0) rc = sb_printf(sb, "%d", (int)r->age);
+        else if (strcmp(f, "score") == 0) rc = sb_printf(sb, "%d", (int)r->score);
+        else if (strcmp(f, "student_no") == 0) rc = sb_json_str(sb, r->student_no, SN_LEN);
+        else if (strcmp(f, "name") == 0) rc = sb_json_str(sb, r->name, NAME_LEN);
+        else if (strcmp(f, "gender") == 0) rc = sb_json_str(sb, r->gender, GENDER_LEN);
+        else if (strcmp(f, "major") == 0) rc = sb_json_str(sb, r->major, MAJOR_LEN);
+        else if (strcmp(f, "grade") == 0) rc = sb_json_str(sb, r->grade, GRADE_LEN);
+        else if (strcmp(f, "course") == 0) rc = sb_json_str(sb, r->course, COURSE_LEN);
+        else if (strcmp(f, "email") == 0) rc = sb_json_str(sb, r->email, EMAIL_LEN);
+        else if (strcmp(f, "phone") == 0) rc = sb_json_str(sb, r->phone, PHONE_LEN);
+        else rc = sb_puts(sb, "null");
+        if (rc != 0)
+        {
+            return -1;
+        }
+    }
+    return sb_putn(sb, "}", 1);
+}
+
+static char *gql_error(const char *msg)
+{
+    sb_t sb;
+    memset(&sb, 0, sizeof(sb));
+    if (sb_puts(&sb, "{\"errors\":[{\"message\":") != 0 ||
+        sb_json_str(&sb, msg, strlen(msg)) != 0 ||
+        sb_puts(&sb, "}]}") != 0)
+    {
+        free(sb.buf);
+        return NULL;
+    }
+    return sb.buf;
+}
+
+/* GraphQL 行收集：投影 + 首行快照 + 条数上限 */
+typedef struct
+{
+    sb_t *sb;
+    const gql_req_t *req;
+    int count;
+    int limit;
+    student_t snap;
+    int has_snap;
+} gql_collect_t;
+
+static int gql_collect(const void *row, void *ctx)
+{
+    gql_collect_t *g = (gql_collect_t *)ctx;
+    const student_t *r = (const student_t *)row;
+    if (!g->has_snap)
+    {
+        g->snap = *r;
+        g->has_snap = 1;
+    }
+    if (g->limit > 0 && g->count >= g->limit)
+    {
+        return 0;
+    }
+    if (g->count > 0 && sb_putn(g->sb, ",", 1) != 0)
+    {
+        return -1;
+    }
+    if (gql_row_obj(g->sb, r, g->req) != 0)
+    {
+        return -1;
+    }
+    g->count++;
+    return 0;
+}
+
+/* data 包装：{"data":{"<root>":<inner>}}，inner 已拼好 */
+static char *gql_wrap(const char *root, sb_t *inner)
+{
+    sb_t out;
+    memset(&out, 0, sizeof(out));
+    if (sb_printf(&out, "{\"data\":{\"%s\":", root) != 0 ||
+        (inner != NULL && inner->buf != NULL && sb_puts(&out, inner->buf) != 0) ||
+        sb_puts(&out, "}}") != 0)
+    {
+        free(out.buf);
+        return NULL;
+    }
+    return out.buf;
+}
+
+char *graphql_exec_json(const char *db_path, const char *query, const char *vars_json)
+{
+    if (wal_recover(db_path) != 0)
+    {
+        return gql_error("WAL 恢复失败");
+    }
+    gql_pair_t vars[16];
+    int nvars = 0;
+    if (gql_parse_vars_json(vars_json, vars, &nvars) != 0)
+    {
+        return gql_error("variables 解析失败（只支持标量值）");
+    }
+    gql_req_t req;
+    if (gql_parse_with_vars(query, vars, nvars, &req) != 0)
+    {
+        return gql_error("GraphQL 解析失败（只支持 students/student 查询与 insertStudent/updateStudent/deleteStudent 变更）");
+    }
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    char idbuf[32];
+    snprintf(idbuf, sizeof(idbuf), "%lld", (long long)req.id);
+
+    if (req.root == GQL_STUDENTS)
+    {
+        sb_t sb;
+        memset(&sb, 0, sizeof(sb));
+        gql_collect_t g;
+        memset(&g, 0, sizeof(g));
+        g.sb = &sb;
+        g.req = &req;
+        g.limit = req.has_id ? 1 : (req.has_first ? req.first : 100);
+        if (g.limit > 1000)
+        {
+            g.limit = 1000;
+        }
+        stmt_t st;
+        int rc;
+        if (req.has_first && req.first == 0 && !req.has_id)
+        {
+            rc = -2;
+            memset(&sb, 0, sizeof(sb));
+            sb_puts(&sb, "");
+            char *inner = sb.buf;
+            sb_t wrap;
+            memset(&wrap, 0, sizeof(wrap));
+            sb_puts(&wrap, "{\"data\":{\"students\":[]}}");
+            free(inner);
+            return wrap.buf;
+        }
+        if (req.has_id)
+        {
+            if (stmt_parse_query(idbuf, &st) != 0)
+            {
+                free(sb.buf);
+                return gql_error("非法 id");
+            }
+            rc = exec_query_cb(db_path, &st, t0, gql_collect, &g);
+            if (rc == 1)
+            {
+                free(sb.buf);
+                sb_t wrap;
+                memset(&wrap, 0, sizeof(wrap));
+                sb_puts(&wrap, "{\"data\":{\"students\":[]}}");
+                return wrap.buf;
+            }
+        }
+        else
+        {
+            if (stmt_parse_query_all(&st) != 0)
+            {
+                free(sb.buf);
+                return gql_error("查询参数非法");
+            }
+            rc = exec_scan_all_cb(db_path, &st, t0, gql_collect, &g);
+        }
+        if (rc != 0)
+        {
+            free(sb.buf);
+            return gql_error("查询失败（索引损坏或 IO 错误）");
+        }
+        if (sb.buf == NULL && sb_ensure(&sb, 1) == 0)
+        {
+            sb.buf[0] = '\0';
+        }
+        sb_t wrap;
+        memset(&wrap, 0, sizeof(wrap));
+        if (sb_puts(&wrap, "{\"data\":{\"students\":[") != 0 ||
+            (sb.buf != NULL && sb_puts(&wrap, sb.buf) != 0) ||
+            sb_puts(&wrap, "]}}") != 0)
+        {
+            free(sb.buf);
+            free(wrap.buf);
+            return gql_error("内存不足");
+        }
+        free(sb.buf);
+        return wrap.buf;
+    }
+    if (req.root == GQL_STUDENT)
+    {
+        stmt_t st;
+        if (stmt_parse_query(idbuf, &st) != 0)
+        {
+            return gql_error("非法 id");
+        }
+        sb_t sb;
+        memset(&sb, 0, sizeof(sb));
+        gql_collect_t g;
+        memset(&g, 0, sizeof(g));
+        g.sb = &sb;
+        g.req = &req;
+        g.limit = 1;
+        int rc = exec_query_cb(db_path, &st, t0, gql_collect, &g);
+        free(sb.buf);
+        if (rc == 1)
+        {
+            sb_t wrap;
+            memset(&wrap, 0, sizeof(wrap));
+            sb_puts(&wrap, "{\"data\":{\"student\":null}}");
+            return wrap.buf;
+        }
+        if (rc != 0 || !g.has_snap)
+        {
+            return gql_error("查询失败（索引损坏或 IO 错误）");
+        }
+        sb_t inner;
+        memset(&inner, 0, sizeof(inner));
+        if (gql_row_obj(&inner, &g.snap, &req) != 0)
+        {
+            free(inner.buf);
+            return gql_error("内存不足");
+        }
+        char *out = gql_wrap("student", &inner);
+        free(inner.buf);
+        return (out != NULL) ? out : gql_error("内存不足");
+    }
+    if (req.root == GQL_INSERT)
+    {
+        exec_insert_out_t o;
+        memset(&o, 0, sizeof(o));
+        int rc = exec_insert(db_path, &req.stmt, &o);
+        if (rc == 1)
+        {
+            return gql_error("ID 已存在");
+        }
+        if (rc != 0)
+        {
+            return gql_error("插入失败");
+        }
+        sb_t inner;
+        memset(&inner, 0, sizeof(inner));
+        if (gql_row_obj(&inner, (const student_t *)req.stmt.row, &req) != 0)
+        {
+            free(inner.buf);
+            return gql_error("内存不足");
+        }
+        char *out = gql_wrap("insertStudent", &inner);
+        free(inner.buf);
+        return (out != NULL) ? out : gql_error("内存不足");
+    }
+    if (req.root == GQL_UPDATE)
+    {
+        /* 逐字段更新：任一失败即停，已更新字段不回滚 */
+        for (int i = 0; i < req.npairs; i++)
+        {
+            if (strcmp(req.pairs[i].name, "id") == 0)
+            {
+                continue;
+            }
+            stmt_t st;
+            if (stmt_parse_update(idbuf, req.pairs[i].name, req.pairs[i].val, &st) != 0)
+            {
+                return gql_error("更新失败：列或值非法");
+            }
+            int rc = exec_update(db_path, &st);
+            if (rc == 1)
+            {
+                return gql_error("未找到该 ID 的行");
+            }
+            if (rc != 0)
+            {
+                return gql_error("更新失败");
+            }
+        }
+        stmt_t st;
+        if (stmt_parse_query(idbuf, &st) != 0)
+        {
+            return gql_error("更新后查询失败");
+        }
+        sb_t sb;
+        memset(&sb, 0, sizeof(sb));
+        gql_collect_t g;
+        memset(&g, 0, sizeof(g));
+        g.sb = &sb;
+        g.req = &req;
+        g.limit = 1;
+        int rc = exec_query_cb(db_path, &st, t0, gql_collect, &g);
+        free(sb.buf);
+        if (rc != 0 || !g.has_snap)
+        {
+            return gql_error("更新后查询失败");
+        }
+        sb_t inner;
+        memset(&inner, 0, sizeof(inner));
+        if (gql_row_obj(&inner, &g.snap, &req) != 0)
+        {
+            free(inner.buf);
+            return gql_error("内存不足");
+        }
+        char *out = gql_wrap("updateStudent", &inner);
+        free(inner.buf);
+        return (out != NULL) ? out : gql_error("内存不足");
+    }
+    /* DELETE */
+    {
+        stmt_t st;
+        if (stmt_parse_query(idbuf, &st) != 0)
+        {
+            return gql_error("非法 id");
+        }
+        sb_t sb;
+        memset(&sb, 0, sizeof(sb));
+        gql_collect_t g;
+        memset(&g, 0, sizeof(g));
+        g.sb = &sb;
+        g.req = &req;
+        g.limit = 1;
+        int rc = exec_query_cb(db_path, &st, t0, gql_collect, &g);
+        free(sb.buf);
+        if (rc == 1)
+        {
+            return gql_error("未找到该 ID 的行（或已被删除）");
+        }
+        if (rc != 0 || !g.has_snap)
+        {
+            return gql_error("删除失败");
+        }
+        rc = exec_delete(db_path, &req.stmt);
+        if (rc == 1)
+        {
+            return gql_error("未找到该 ID 的行（或已被删除）");
+        }
+        if (rc != 0)
+        {
+            return gql_error("删除失败");
+        }
+        sb_t inner;
+        memset(&inner, 0, sizeof(inner));
+        if (gql_row_obj(&inner, &g.snap, &req) != 0)
+        {
+            free(inner.buf);
+            return gql_error("内存不足");
+        }
+        char *out = gql_wrap("deleteStudent", &inner);
+        free(inner.buf);
+        return (out != NULL) ? out : gql_error("内存不足");
+    }
 }

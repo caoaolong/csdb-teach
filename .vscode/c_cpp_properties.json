@@ -2,8 +2,17 @@
   "configurations": [
     {
       "name": "Win32",
-      "includePath": ["${workspaceFolder}/**", "${workspaceFolder}/inc"],
-      "defines": [],
+      "includePath": [
+        "${workspaceFolder}/**",
+        "${workspaceFolder}/inc",
+        "${workspaceFolder}/inc/parser",
+        "${workspaceFolder}/inc/executor",
+        "${workspaceFolder}/inc/storage",
+        "${workspaceFolder}/inc/command",
+        "${workspaceFolder}/third_party/mongoose",
+        "${workspaceFolder}/third_party/compat"
+      ],
+      "defines": ["MG_ENABLE_POLL=0", "MG_ENABLE_EPOLL=0"],
       "compilerPath": "gcc.exe",
       "cStandard": "c11",
       "cppStandard": "c++17",
