@@ -21,6 +21,9 @@ int exec_scan_cb(const char *db_path, const stmt_t *st, struct timespec t0,
 /* 全表：emit 所有有效行（跳过墓碑），0 行也算成功 */
 int exec_scan_all_cb(const char *db_path, const stmt_t *st, struct timespec t0,
                      exec_row_cb cb, void *ctx);
+/* 范围：B+ 树下界定位后顺叶链扫描，limit>0 时截断 */
+int exec_range_cb(const char *db_path, const stmt_t *st, struct timespec t0,
+                  exec_row_cb cb, void *ctx);
 int exec_update(const char *db_path, const stmt_t *st);
 int exec_delete(const char *db_path, const stmt_t *st);
 

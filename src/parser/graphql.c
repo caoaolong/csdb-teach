@@ -668,11 +668,34 @@ int gql_parse_with_vars(const char *text, const gql_pair_t *vars, int nvars,
                 out->has_first = 1;
                 out->first = (v > 1000000) ? 1000000 : (int)v;
             }
+            else if (strcmp(out->pairs[i].name, "minId") == 0)
+            {
+                if (parse_i64(out->pairs[i].val, &out->min_id) != 0)
+                {
+                    fprintf(stderr, "GraphQL 错误：minId 须为整数\n");
+                    return 1;
+                }
+                out->has_min = 1;
+            }
+            else if (strcmp(out->pairs[i].name, "maxId") == 0)
+            {
+                if (parse_i64(out->pairs[i].val, &out->max_id) != 0)
+                {
+                    fprintf(stderr, "GraphQL 错误：maxId 须为整数\n");
+                    return 1;
+                }
+                out->has_max = 1;
+            }
             else
             {
-                fprintf(stderr, "GraphQL 错误：students 只支持 id/first 参数\n");
+                fprintf(stderr, "GraphQL 错误：students 只支持 id/first/minId/maxId 参数\n");
                 return 1;
             }
+        }
+        if (out->has_id && (out->has_min || out->has_max))
+        {
+            fprintf(stderr, "GraphQL 错误：id 与 minId/maxId 不能同时使用\n");
+            return 1;
         }
         return 0;
     }

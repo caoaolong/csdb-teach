@@ -124,6 +124,60 @@ int btree_lookup(pager_t *pg, const db_header_t *hdr, int64_t key, row_loc_t *lo
     return 0;
 }
 
+int btree_seek(pager_t *pg, const db_header_t *hdr, int64_t key,
+               uint32_t *leaf_page_out, uint32_t *idx_out)
+{
+    if (hdr->index_root == 0 || hdr->index_height == 0)
+    {
+        return 1;
+    }
+    uint32_t page = hdr->index_root;
+    for (int lvl = (int)hdr->index_height - 1; lvl > 0; lvl--)
+    {
+        unsigned char *p = NULL;
+        page_hdr_t *h = NULL;
+        if (page_fetch(pg, page, PT_IDX_INNER, &p, &h) != 0)
+        {
+            return -1;
+        }
+        uint32_t n = h->n_slots;
+        if (n == 0)
+        {
+            return -1;
+        }
+        uint32_t u = keys_le(p, n, key);
+        uint32_t c = (u == 0) ? 0 : u - 1;
+        page = page_rec(p, c)->page;
+    }
+    unsigned char *p = NULL;
+    page_hdr_t *h = NULL;
+    if (page_fetch(pg, page, PT_IDX_LEAF, &p, &h) != 0)
+    {
+        return -1;
+    }
+    uint32_t n = h->n_slots;
+    if (n == 0)
+    {
+        /* 空叶：位置为下一叶首条（调用方顺链推进） */
+        *leaf_page_out = page;
+        *idx_out = 0;
+        return 0;
+    }
+    uint32_t u = keys_le(p, n, key);
+    uint32_t idx = u;
+    if (u > 0)
+    {
+        const idx_rec_t *r = page_rec(p, u - 1);
+        if (r->key == key)
+        {
+            idx = u - 1;
+        }
+    }
+    *leaf_page_out = page;
+    *idx_out = idx;
+    return 0;
+}
+
 /* 叶子页写入 left/right 两段；调用方保证 newpage 已初始化 */
 static int leaf_split(pager_t *pg, uint32_t page, uint32_t newpage,
                       const idx_rec_t *tmp, uint32_t left, uint32_t right)

@@ -15,6 +15,10 @@ typedef enum
     T_NUM,
     T_STR,
     T_EQ,
+    T_GE,
+    T_GT,
+    T_LE,
+    T_LT,
     T_COMMA,
     T_LPAREN,
     T_RPAREN,
@@ -47,6 +51,13 @@ static void lex_next(lexer_t *lx)
     {
         lx->kind = T_EQ;
         lx->p++;
+        return;
+    }
+    if (*p == '>' || *p == '<')
+    {
+        int eq = (p[1] == '=');
+        lx->kind = (*p == '>') ? (eq ? T_GE : T_GT) : (eq ? T_LE : T_LT);
+        lx->p += eq ? 2 : 1;
         return;
     }
     if (*p == ',')
@@ -179,9 +190,49 @@ static int parse_where_id(lexer_t *lx, char *idbuf, size_t cap)
     return 0;
 }
 
+/* 数字 token 转 i64 并推进 */
+static int parse_num_val(lexer_t *lx, int64_t *out)
+{
+    if (lx->kind != T_NUM)
+    {
+        fprintf(stderr, "SQL 错误：需要数字\n");
+        return 1;
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%.31s", lx->text);
+    lex_next(lx);
+    char *end = NULL;
+    long long v = strtoll(buf, &end, 10);
+    if (end == buf || *end != '\0')
+    {
+        fprintf(stderr, "SQL 错误：数字非法 %s\n", buf);
+        return 1;
+    }
+    *out = (int64_t)v;
+    return 0;
+}
+
+/* 可选 LIMIT 尾（无则 limit 不变） */
+static int parse_limit_tail(lexer_t *lx, int *limit)
+{
+    if (lx->kind != T_IDENT || !kw_is(lx->text, "limit"))
+    {
+        return 0;
+    }
+    lex_next(lx);
+    int64_t v = 0;
+    if (parse_num_val(lx, &v) != 0 || v < 0 || v > INT32_MAX)
+    {
+        fprintf(stderr, "SQL 错误：LIMIT 须为非负整数\n");
+        return 1;
+    }
+    *limit = (int)v;
+    return 0;
+}
+
 static int parse_select(lexer_t *lx, stmt_t *out)
 {
-    /* SELECT * FROM students [WHERE id = N] */
+    /* SELECT * FROM students [WHERE id (=|BETWEEN|>=|>|<=|<) N] [LIMIT n] */
     lex_next(lx);
     if (lx->kind != T_STAR)
     {
@@ -201,17 +252,129 @@ static int parse_select(lexer_t *lx, stmt_t *out)
         return 1;
     }
     lex_next(lx);
-    /* 无 WHERE：全表；有 WHERE：仅 id = N */
+    int limit = 0;
     if (lx->kind == T_EOF || lx->kind == T_SEMI)
     {
         return stmt_parse_query_all(out);
     }
-    char idbuf[64];
-    if (parse_where_id(lx, idbuf, sizeof(idbuf)) != 0)
+    if (lx->kind == T_IDENT && kw_is(lx->text, "limit"))
     {
+        if (parse_limit_tail(lx, &limit) != 0)
+        {
+            return 1;
+        }
+        int rc = stmt_parse_query_all(out);
+        if (rc == 0)
+        {
+            out->limit = limit;
+        }
+        return rc;
+    }
+    if (lx->kind != T_IDENT || !kw_is(lx->text, "where"))
+    {
+        fprintf(stderr, "SQL 错误：需要 WHERE id ... [LIMIT n]\n");
         return 1;
     }
-    return stmt_parse_query(idbuf, out);
+    lex_next(lx);
+    if (lx->kind != T_IDENT || !kw_is(lx->text, "id"))
+    {
+        fprintf(stderr, "SQL 错误：只支持 WHERE id 条件\n");
+        return 1;
+    }
+    lex_next(lx);
+    if (lx->kind == T_EQ)
+    {
+        lex_next(lx);
+        int64_t v = 0;
+        if (parse_num_val(lx, &v) != 0)
+        {
+            return 1;
+        }
+        if (parse_limit_tail(lx, &limit) != 0)
+        {
+            return 1;
+        }
+        char idbuf[32];
+        snprintf(idbuf, sizeof(idbuf), "%lld", (long long)v);
+        int rc = stmt_parse_query(idbuf, out);
+        if (rc == 0)
+        {
+            out->limit = limit;
+        }
+        return rc;
+    }
+    if (lx->kind == T_IDENT && kw_is(lx->text, "between"))
+    {
+        lex_next(lx);
+        int64_t lo = 0, hi = 0;
+        if (parse_num_val(lx, &lo) != 0)
+        {
+            return 1;
+        }
+        if (lx->kind != T_IDENT || !kw_is(lx->text, "and"))
+        {
+            fprintf(stderr, "SQL 错误：BETWEEN 需要 AND\n");
+            return 1;
+        }
+        lex_next(lx);
+        if (parse_num_val(lx, &hi) != 0)
+        {
+            return 1;
+        }
+        if (parse_limit_tail(lx, &limit) != 0)
+        {
+            return 1;
+        }
+        return stmt_parse_range(lo, 1, hi, limit, out);
+    }
+    if (lx->kind == T_GE || lx->kind == T_GT || lx->kind == T_LE || lx->kind == T_LT)
+    {
+        tok_t op = lx->kind;
+        lex_next(lx);
+        int64_t v = 0;
+        if (parse_num_val(lx, &v) != 0)
+        {
+            return 1;
+        }
+        if (parse_limit_tail(lx, &limit) != 0)
+        {
+            return 1;
+        }
+        int64_t lo = 0, hi = 0;
+        int has_hi = 0;
+        if (op == T_GE)
+        {
+            lo = v;
+        }
+        else if (op == T_GT)
+        {
+            if (v == INT64_MAX)
+            {
+                lo = v;
+                has_hi = 1;
+                hi = v - 1;
+            }
+            else
+            {
+                lo = v + 1;
+            }
+        }
+        else if (op == T_LE)
+        {
+            lo = 0;
+            has_hi = 1;
+            hi = v;
+        }
+        else
+        {
+            lo = 0;
+            has_hi = 1;
+            hi = (v == INT64_MIN) ? v : v - 1;
+        }
+        return stmt_parse_range(lo, has_hi, hi, limit, out);
+    }
+    fprintf(stderr, "SQL 错误：WHERE 只支持 id = N / BETWEEN / >= / > / <= / <\n");
+    return 1;
 }
 
 static int parse_delete(lexer_t *lx, stmt_t *out)

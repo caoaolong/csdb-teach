@@ -41,6 +41,10 @@ typedef struct
     gql_root_t root;
     int has_id;
     int64_t id;
+    int has_min;
+    int64_t min_id;
+    int has_max;
+    int64_t max_id;
     int has_first;
     int first;
     char fields[12][24];

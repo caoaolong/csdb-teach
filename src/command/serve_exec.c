@@ -197,7 +197,7 @@ char *sql_exec_json(const char *db_path, const char *sql)
     memset(&st, 0, sizeof(st));
     if (sql_parse(sql, &st) != 0)
     {
-        return json_err("SQL 解析失败（只支持 SELECT * [WHERE id = N] / INSERT / UPDATE / DELETE / SHOW）");
+        return json_err("SQL 解析失败（只支持 SELECT * [WHERE id =/BETWEEN/比较] [LIMIT] / INSERT / UPDATE / DELETE / SHOW）");
     }
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -606,6 +606,16 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
                 return wrap.buf;
             }
         }
+        else if (req.has_min || req.has_max)
+        {
+            int64_t lo = req.has_min ? req.min_id : 0;
+            if (stmt_parse_range(lo, req.has_max, req.max_id, g.limit, &st) != 0)
+            {
+                free(sb.buf);
+                return gql_error("查询参数非法");
+            }
+            rc = exec_query_cb(db_path, &st, t0, gql_collect, &g);
+        }
         else
         {
             if (stmt_parse_query_all(&st) != 0)
@@ -613,6 +623,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
                 free(sb.buf);
                 return gql_error("查询参数非法");
             }
+            st.limit = g.limit;
             rc = exec_scan_all_cb(db_path, &st, t0, gql_collect, &g);
         }
         if (rc != 0)

@@ -17,6 +17,11 @@ typedef struct
 /* 查找：0 命中并填 loc；1 未找到；-1 树损坏 / IO 错误 */
 int btree_lookup(pager_t *pg, const db_header_t *hdr, int64_t key, row_loc_t *loc);
 
+/* 下界定位：0 定位到首个 >=key 的叶条目（idx 可==n_slots 表示下一叶首条）；
+ * 1 无条目 >=key；-1 错误 */
+int btree_seek(pager_t *pg, const db_header_t *hdr, int64_t key,
+               uint32_t *leaf_page_out, uint32_t *idx_out);
+
 /* 插入或改指向（key 已存在时更新 page/slot）。
  * hdr 的 index_root / index_height / free_page_head 会被就地更新并落盘。 */
 int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc);

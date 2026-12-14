@@ -84,6 +84,24 @@ int stmt_parse_query_all(stmt_t *out)
     return 0;
 }
 
+int stmt_parse_range(int64_t lo, int has_hi, int64_t hi, int limit, stmt_t *out)
+{
+    if (limit < 0)
+    {
+        fprintf(stderr, "LIMIT 非法: %d\n", limit);
+        return 1;
+    }
+    memset(out, 0, sizeof(*out));
+    out->type = STMT_QUERY;
+    out->has_where = 1;
+    out->is_range = 1;
+    out->qid = lo;
+    out->has_hi = has_hi;
+    out->qid_hi = hi;
+    out->limit = limit;
+    return 0;
+}
+
 int stmt_parse_delete(const char *id_str, stmt_t *out)
 {
     memset(out, 0, sizeof(*out));
