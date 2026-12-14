@@ -29,7 +29,7 @@ typedef struct
     uint16_t flags;      /* 14 保留 */
     uint32_t prev_page;  /* 16 同类型页前驱，0 表示无 */
     uint32_t next_page;  /* 20 同类型页后继，0 表示无 */
-    uint32_t checksum;   /* 24 预留，暂为 0 */
+    uint32_t checksum;   /* 24 整页 FNV-1a，字段本身按 0 计 */
     uint32_t reserved;   /* 28 对齐填充 */
 } page_hdr_t;
 

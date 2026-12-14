@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L /* fseeko / ftello */
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +54,20 @@ static int refresh_npage(pager_t *pg)
     return 0;
 }
 
+/* 整页 FNV-1a 32，checksum 字段本身按 0 计 */
+static uint32_t page_checksum(const unsigned char *p)
+{
+    uint32_t h = 2166136261u;
+    size_t off = offsetof(page_hdr_t, checksum);
+    for (size_t i = 0; i < PAGE_SIZE; i++)
+    {
+        unsigned char c = (i >= off && i < off + sizeof(uint32_t)) ? 0 : p[i];
+        h ^= c;
+        h *= 16777619u;
+    }
+    return h;
+}
+
 static int flush_frame(pager_t *pg, pager_frame_t *fr)
 {
     if (!fr->dirty || fr->page_no < 0)
@@ -63,6 +78,7 @@ static int flush_frame(pager_t *pg, pager_frame_t *fr)
     {
         return -1;
     }
+    page_hdr(fr->data)->checksum = page_checksum(fr->data);
     if (fseeko(pg->fp, fr->page_no * (off_t)PAGE_SIZE, SEEK_SET) != 0)
     {
         return -1;
@@ -278,6 +294,16 @@ int pager_get(pager_t *pg, uint32_t page_no, unsigned char **page_out)
             perror("读页失败");
             return -1;
         }
+        /* 页校验：存量 0 跳过（旧文件/扩零页） */
+        {
+            page_hdr_t *h = page_hdr(fr->data);
+            if (h->checksum != 0 && h->checksum != page_checksum(fr->data))
+            {
+                fprintf(stderr, "页校验失败: 页 %u checksum %u != %u\n", page_no,
+                        h->checksum, page_checksum(fr->data));
+                return -1;
+            }
+        }
         fr->page_no = (int64_t)page_no;
         fr->dirty = 0;
     }
@@ -295,6 +321,12 @@ int pager_mark_dirty(pager_t *pg, uint32_t page_no)
     if (fr == NULL)
     {
         return -1;
+    }
+    page_hdr_t *h = page_hdr(fr->data);
+    if ((h->page_type == PT_IDX_LEAF || h->page_type == PT_IDX_INNER) &&
+        h->n_slots <= IDX_REC_CAP)
+    {
+        h->frag_bytes = (uint16_t)((IDX_REC_CAP - h->n_slots) * IDX_REC_SIZE);
     }
     fr->dirty = 1;
     return 0;

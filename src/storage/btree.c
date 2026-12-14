@@ -11,6 +11,9 @@
 /* 树高上限（1M 行约 3 层，留足余量） */
 #define MAX_HEIGHT 8
 
+/* 非根页最小填充：满页一半，删除下溢低于此值触发再平衡 */
+#define BTREE_MIN_FILL (IDX_REC_CAP / 2)
+
 /* 取页并校验页号/类型。
  * 注意：pager_get 返回的是缓存帧指针，下一次 pager_get 可能驱逐并使其失效，
  * 因此本文件每次取页后立即用完，绝不跨取页持有指针。 */
@@ -499,6 +502,10 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
     {
         return 1;
     }
+    /* 下探并记路径（父页 + 子下标），供向上再平衡 */
+    uint32_t path[MAX_HEIGHT];
+    uint16_t path_pos[MAX_HEIGHT];
+    int depth = 0;
     uint32_t page = hdr->index_root;
     for (int lvl = (int)hdr->index_height - 1; lvl > 0; lvl--)
     {
@@ -509,12 +516,15 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
             return -1;
         }
         uint32_t n = h->n_slots;
-        if (n == 0)
+        if (n == 0 || depth >= MAX_HEIGHT)
         {
             return -1;
         }
         uint32_t u = keys_le(p, n, key);
         uint32_t c = (u == 0) ? 0 : u - 1;
+        path[depth] = page;
+        path_pos[depth] = (uint16_t)c;
+        depth++;
         page = page_rec(p, c)->page;
     }
 
@@ -536,10 +546,287 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
     {
         return 1;
     }
-    /* 只删条目，不合并半空页（教学取舍：删除不做再平衡） */
     memmove(page_rec(lp, u - 1), page_rec(lp, u), (size_t)(n - u) * IDX_REC_SIZE);
     lh->n_slots = (uint16_t)(n - 1);
-    return (pager_mark_dirty(pg, page) == 0) ? 0 : -1;
+    if (pager_mark_dirty(pg, page) != 0)
+    {
+        return -1;
+    }
+
+    /* 向上再平衡：下溢时能合则合，合不了借一条 */
+    uint32_t cur = page;
+    while (depth > 0)
+    {
+        unsigned char *cp = NULL;
+        page_hdr_t *ch = NULL;
+        if (page_fetch(pg, cur, 0xFFFF, &cp, &ch) != 0)
+        {
+            return -1;
+        }
+        uint16_t ctype = ch->page_type;
+        uint32_t cn = ch->n_slots;
+        if (cur == hdr->index_root || cn >= BTREE_MIN_FILL)
+        {
+            break;
+        }
+        uint32_t par = path[depth - 1];
+        uint32_t cidx = path_pos[depth - 1];
+        unsigned char *pp = NULL;
+        page_hdr_t *ph = NULL;
+        if (page_fetch(pg, par, PT_IDX_INNER, &pp, &ph) != 0)
+        {
+            return -1;
+        }
+        uint32_t pn = ph->n_slots;
+        if (pn == 0 || cidx >= pn)
+        {
+            return -1;
+        }
+        idx_rec_t precs[IDX_REC_CAP];
+        if (pn > IDX_REC_CAP)
+        {
+            return -1;
+        }
+        memcpy(precs, pp + PAGE_BODY_OFF, (size_t)pn * IDX_REC_SIZE);
+        int sib_left = 0;
+        uint32_t sib_idx = 0;
+        if (cidx > 0)
+        {
+            sib_idx = cidx - 1;
+            sib_left = 1;
+        }
+        else if (pn > 1)
+        {
+            sib_idx = cidx + 1;
+        }
+        else
+        {
+            break; /* 父页仅一子：根塌缩在循环外处理 */
+        }
+        uint32_t sib_page = precs[sib_idx].page;
+        idx_rec_t crecs[IDX_REC_CAP];
+        idx_rec_t srecs[IDX_REC_CAP];
+        uint32_t cprev = 0, cnext = 0, sprev = 0, snext = 0;
+        {
+            unsigned char *xp = NULL;
+            page_hdr_t *xh = NULL;
+            if (page_fetch(pg, cur, ctype, &xp, &xh) != 0 || xh->n_slots > IDX_REC_CAP)
+            {
+                return -1;
+            }
+            cn = xh->n_slots;
+            cprev = xh->prev_page;
+            cnext = xh->next_page;
+            if (cn > 0)
+            {
+                memcpy(crecs, xp + PAGE_BODY_OFF, (size_t)cn * IDX_REC_SIZE);
+            }
+        }
+        uint32_t sn = 0;
+        {
+            unsigned char *xp = NULL;
+            page_hdr_t *xh = NULL;
+            if (page_fetch(pg, sib_page, ctype, &xp, &xh) != 0 || xh->n_slots > IDX_REC_CAP)
+            {
+                return -1;
+            }
+            sn = xh->n_slots;
+            sprev = xh->prev_page;
+            snext = xh->next_page;
+            if (sn > 0)
+            {
+                memcpy(srecs, xp + PAGE_BODY_OFF, (size_t)sn * IDX_REC_SIZE);
+            }
+        }
+        (void)cprev;
+        (void)sprev;
+        if (cn + sn <= IDX_REC_CAP)
+        {
+            /* 合并：左页存活，右页摘链进空闲页链 */
+            uint32_t left_page = sib_left ? sib_page : cur;
+            uint32_t right_page = sib_left ? cur : sib_page;
+            idx_rec_t *lrecs = sib_left ? srecs : crecs;
+            idx_rec_t *rrecs = sib_left ? crecs : srecs;
+            uint32_t ln = sib_left ? sn : cn;
+            uint32_t rn = sib_left ? cn : sn;
+            uint32_t rnext = sib_left ? cnext : snext;
+            unsigned char *lp2 = NULL;
+            page_hdr_t *lh2 = NULL;
+            if (page_fetch(pg, left_page, ctype, &lp2, &lh2) != 0)
+            {
+                return -1;
+            }
+            if (ln > 0)
+            {
+                memcpy(lp2 + PAGE_BODY_OFF, lrecs, (size_t)ln * IDX_REC_SIZE);
+            }
+            if (rn > 0)
+            {
+                memcpy(lp2 + PAGE_BODY_OFF + (size_t)ln * IDX_REC_SIZE, rrecs,
+                       (size_t)rn * IDX_REC_SIZE);
+            }
+            lh2->n_slots = (uint16_t)(ln + rn);
+            lh2->next_page = rnext;
+            if (pager_mark_dirty(pg, left_page) != 0)
+            {
+                return -1;
+            }
+            if (rnext != 0)
+            {
+                unsigned char *xp = NULL;
+                page_hdr_t *xh = NULL;
+                if (page_fetch(pg, rnext, ctype, &xp, &xh) != 0)
+                {
+                    return -1;
+                }
+                xh->prev_page = left_page;
+                if (pager_mark_dirty(pg, rnext) != 0)
+                {
+                    return -1;
+                }
+            }
+            uint32_t freed_idx = sib_left ? cidx : sib_idx;
+            memmove(precs + freed_idx, precs + freed_idx + 1,
+                    (size_t)(pn - freed_idx - 1) * IDX_REC_SIZE);
+            pn--;
+            unsigned char *pp2 = NULL;
+            page_hdr_t *ph2 = NULL;
+            if (page_fetch(pg, par, PT_IDX_INNER, &pp2, &ph2) != 0)
+            {
+                return -1;
+            }
+            if (pn > 0)
+            {
+                memcpy(pp2 + PAGE_BODY_OFF, precs, (size_t)pn * IDX_REC_SIZE);
+            }
+            ph2->n_slots = (uint16_t)pn;
+            if (pager_mark_dirty(pg, par) != 0)
+            {
+                return -1;
+            }
+            if (db_free_page_push(pg, hdr, right_page) != 0)
+            {
+                return -1;
+            }
+            cur = par;
+            depth--;
+            continue;
+        }
+        /* 借一条：下溢页回到半满即停 */
+        if (sib_left)
+        {
+            idx_rec_t moved = srecs[sn - 1];
+            unsigned char *xp = NULL;
+            page_hdr_t *xh = NULL;
+            if (page_fetch(pg, sib_page, ctype, &xp, &xh) != 0)
+            {
+                return -1;
+            }
+            xh->n_slots = (uint16_t)(sn - 1);
+            if (pager_mark_dirty(pg, sib_page) != 0)
+            {
+                return -1;
+            }
+            if (page_fetch(pg, cur, ctype, &xp, &xh) != 0)
+            {
+                return -1;
+            }
+            if (cn > 0)
+            {
+                memmove(page_rec(xp, 1), page_rec(xp, 0), (size_t)cn * IDX_REC_SIZE);
+            }
+            *page_rec(xp, 0) = moved;
+            xh->n_slots = (uint16_t)(cn + 1);
+            if (pager_mark_dirty(pg, cur) != 0)
+            {
+                return -1;
+            }
+            precs[cidx].key = moved.key;
+        }
+        else
+        {
+            idx_rec_t moved = srecs[0];
+            unsigned char *xp = NULL;
+            page_hdr_t *xh = NULL;
+            if (page_fetch(pg, sib_page, ctype, &xp, &xh) != 0)
+            {
+                return -1;
+            }
+            if (sn > 1)
+            {
+                memmove(page_rec(xp, 0), page_rec(xp, 1), (size_t)(sn - 1) * IDX_REC_SIZE);
+            }
+            xh->n_slots = (uint16_t)(sn - 1);
+            if (pager_mark_dirty(pg, sib_page) != 0)
+            {
+                return -1;
+            }
+            if (page_fetch(pg, cur, ctype, &xp, &xh) != 0)
+            {
+                return -1;
+            }
+            *page_rec(xp, cn) = moved;
+            xh->n_slots = (uint16_t)(cn + 1);
+            if (pager_mark_dirty(pg, cur) != 0)
+            {
+                return -1;
+            }
+            precs[sib_idx].key = srecs[1].key;
+        }
+        {
+            unsigned char *pp2 = NULL;
+            page_hdr_t *ph2 = NULL;
+            if (page_fetch(pg, par, PT_IDX_INNER, &pp2, &ph2) != 0)
+            {
+                return -1;
+            }
+            memcpy(pp2 + PAGE_BODY_OFF, precs, (size_t)pn * IDX_REC_SIZE);
+            ph2->n_slots = (uint16_t)pn;
+            if (pager_mark_dirty(pg, par) != 0)
+            {
+                return -1;
+            }
+        }
+        break;
+    }
+
+    /* 根收尾：空叶清空树，单子内页根塌缩一层 */
+    {
+        unsigned char *rp = NULL;
+        page_hdr_t *rh = NULL;
+        if (page_fetch(pg, hdr->index_root, 0xFFFF, &rp, &rh) != 0)
+        {
+            return -1;
+        }
+        if (rh->page_type == PT_IDX_LEAF && rh->n_slots == 0)
+        {
+            uint32_t oldroot = hdr->index_root;
+            if (db_free_page_push(pg, hdr, oldroot) != 0)
+            {
+                return -1;
+            }
+            hdr->index_root = 0;
+            hdr->index_height = 0;
+            return db_header_store(pg, hdr);
+        }
+        if (rh->page_type == PT_IDX_INNER && rh->n_slots == 1)
+        {
+            uint32_t child = page_rec(rp, 0)->page;
+            uint32_t oldroot = hdr->index_root;
+            if (db_free_page_push(pg, hdr, oldroot) != 0)
+            {
+                return -1;
+            }
+            hdr->index_root = child;
+            hdr->index_height--;
+            return db_header_store(pg, hdr);
+        }
+        if (rh->page_type == PT_IDX_INNER && rh->n_slots == 0)
+        {
+            return -1;
+        }
+    }
+    return 0;
 }
 
 static int build_level(pager_t *pg, db_header_t *hdr, const idx_rec_t *src, size_t n,

@@ -32,6 +32,11 @@ typedef struct
     int has_hi;               /* 区间：1=有上界 qid_hi */
     int64_t qid_hi;           /* 区间上界（含） */
     int limit;                /* 0=不限；>0=最多输出行数 */
+    int proj[11];             /* 列投影下标（COLS 序）；nproj=0 表示 * */
+    int nproj;
+    int has_order;            /* ORDER BY 是否存在 */
+    int order_col;            /* ORDER BY 列下标 */
+    int order_desc;           /* 1=DESC，0=ASC */
     stmt_assign_t assign;     /* update 用 */
     unsigned char row[280];   /* insert 用：整行 */
     int has_row;
@@ -49,5 +54,9 @@ int stmt_parse_insert(const char *csv_line, stmt_t *out);
 
 /* 可用列提示（update 解析失败时用） */
 void stmt_usage_cols(void);
+
+/* 列名->COLS 下标（-1 未知）；下标->列名（越界 NULL） */
+int stmt_col_index(const char *name);
+const char *stmt_col_name(int idx);
 
 #endif

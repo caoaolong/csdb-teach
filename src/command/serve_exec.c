@@ -5,6 +5,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "engine.h"
 #include "exec.h"
 #include "graphql.h"
 #include "record.h"
@@ -86,6 +87,53 @@ static int collect_row(const void *row, void *ctx)
         return -1;
     }
     return rows_push((rows_t *)ctx, csv);
+}
+
+/* SQL 投影收集：nproj=0 整行，否则只拼所选列 */
+typedef struct
+{
+    rows_t rows;
+    const stmt_t *st;
+} sql_collect_t;
+
+static int sql_collect_row(const void *row, void *ctx)
+{
+    sql_collect_t *c = (sql_collect_t *)ctx;
+    const student_t *r = (const student_t *)row;
+    if (c->st == NULL || c->st->nproj == 0)
+    {
+        return collect_row(row, &c->rows);
+    }
+    char csv[1024];
+    size_t pos = 0;
+    csv[0] = '\0';
+    for (int i = 0; i < c->st->nproj; i++)
+    {
+        char cell[256];
+        char e[256];
+        switch (c->st->proj[i])
+        {
+        case 0: snprintf(cell, sizeof(cell), "%lld", (long long)r->id); break;
+        case 4: snprintf(cell, sizeof(cell), "%d", (int)r->age); break;
+        case 8: snprintf(cell, sizeof(cell), "%d", (int)r->score); break;
+        case 1: csv_escape(r->student_no, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+        case 2: csv_escape(r->name, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+        case 3: csv_escape(r->gender, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+        case 5: csv_escape(r->major, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+        case 6: csv_escape(r->grade, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+        case 7: csv_escape(r->course, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+        case 9: csv_escape(r->email, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+        case 10: csv_escape(r->phone, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+        default: cell[0] = '\0'; break;
+        }
+        int n = snprintf(csv + pos, sizeof(csv) - pos, "%s%s", i > 0 ? "," : "", cell);
+        if (n < 0 || (size_t)n >= sizeof(csv) - pos)
+        {
+            return -1;
+        }
+        pos += (size_t)n;
+    }
+    return rows_push(&c->rows, csv);
 }
 
 /* columns_json 形如 ["Database"]；为 NULL 时不输出 columns 字段 */
@@ -197,7 +245,7 @@ char *sql_exec_json(const char *db_path, const char *sql)
     memset(&st, 0, sizeof(st));
     if (sql_parse(sql, &st) != 0)
     {
-        return json_err("SQL 解析失败（只支持 SELECT * [WHERE id =/BETWEEN/比较] [LIMIT] / INSERT / UPDATE / DELETE / SHOW）");
+        return json_err("SQL 解析失败（只支持 SELECT [列|*] [WHERE id =/BETWEEN/比较] [ORDER BY 列] [LIMIT] / INSERT / UPDATE / DELETE / SHOW）");
     }
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -206,25 +254,47 @@ char *sql_exec_json(const char *db_path, const char *sql)
 
     if (st.type == STMT_QUERY)
     {
-        rows_t r;
-        memset(&r, 0, sizeof(r));
-        int rc = exec_query_cb(db_path, &st, t0, collect_row, &r);
+        sql_collect_t sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.st = &st;
+        int rc = exec_query_cb(db_path, &st, t0, sql_collect_row, &sc);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
         if (rc == 1 && st.has_where)
         {
-            free(r.buf);
+            free(sc.rows.buf);
             return json_err("未找到该 ID 的行");
         }
         if (rc != 0)
         {
-            free(r.buf);
+            free(sc.rows.buf);
             return json_err("查询失败（索引损坏或 IO 错误）");
         }
         char extra[64];
         snprintf(extra, sizeof(extra), "查询用时 %.3f ms", ms);
-        char *out = json_ok(&r, extra);
-        free(r.buf);
+        char cols[256];
+        const char *cols_json = NULL;
+        if (st.nproj > 0)
+        {
+            size_t pos = 0;
+            int n = snprintf(cols, sizeof(cols), "[");
+            pos += (size_t)n;
+            for (int i = 0; i < st.nproj; i++)
+            {
+                n = snprintf(cols + pos, sizeof(cols) - pos, "%s\"%s\"",
+                             i > 0 ? "," : "", stmt_col_name(st.proj[i]));
+                if (n < 0 || (size_t)n >= sizeof(cols) - pos)
+                {
+                    free(sc.rows.buf);
+                    return json_err("内存不足");
+                }
+                pos += (size_t)n;
+            }
+            snprintf(cols + pos, sizeof(cols) - pos, "]");
+            cols_json = cols;
+        }
+        char *out = json_ok_cols(&sc.rows, extra, cols_json);
+        free(sc.rows.buf);
         return (out != NULL) ? out : json_err("内存不足");
     }
     if (st.type == STMT_UPDATE)

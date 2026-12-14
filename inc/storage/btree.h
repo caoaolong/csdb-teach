@@ -26,7 +26,7 @@ int btree_seek(pager_t *pg, const db_header_t *hdr, int64_t key,
  * hdr 的 index_root / index_height / free_page_head 会被就地更新并落盘。 */
 int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc);
 
-/* 删除键（不合并半空页）。0 删除成功；1 未找到；-1 错误 */
+/* 删除键（下溢合并/借条，根可塌缩）。0 删除成功；1 未找到；-1 错误 */
 int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key);
 
 /* 批量构建：entries 必须按 key 严格升序；n=0 时清空树。

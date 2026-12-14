@@ -230,16 +230,98 @@ static int parse_limit_tail(lexer_t *lx, int *limit)
     return 0;
 }
 
-static int parse_select(lexer_t *lx, stmt_t *out)
+/* 可选 ORDER BY 尾（无则不动 out） */
+static int parse_order_tail(lexer_t *lx, stmt_t *out)
 {
-    /* SELECT * FROM students [WHERE id (=|BETWEEN|>=|>|<=|<) N] [LIMIT n] */
-    lex_next(lx);
-    if (lx->kind != T_STAR)
+    if (lx->kind != T_IDENT || !kw_is(lx->text, "order"))
     {
-        fprintf(stderr, "SQL 错误：只支持 SELECT *\n");
+        return 0;
+    }
+    lex_next(lx);
+    if (lx->kind != T_IDENT || !kw_is(lx->text, "by"))
+    {
+        fprintf(stderr, "SQL 错误：ORDER 后需要 BY\n");
         return 1;
     }
     lex_next(lx);
+    if (lx->kind != T_IDENT)
+    {
+        fprintf(stderr, "SQL 错误：ORDER BY 后需要列名\n");
+        return 1;
+    }
+    int idx = stmt_col_index(lx->text);
+    if (idx < 0)
+    {
+        fprintf(stderr, "SQL 错误：ORDER BY 未知列 %s\n", lx->text);
+        return 1;
+    }
+    lex_next(lx);
+    out->has_order = 1;
+    out->order_col = idx;
+    out->order_desc = 0;
+    if (lx->kind == T_IDENT && kw_is(lx->text, "desc"))
+    {
+        out->order_desc = 1;
+        lex_next(lx);
+    }
+    else if (lx->kind == T_IDENT && kw_is(lx->text, "asc"))
+    {
+        lex_next(lx);
+    }
+    return 0;
+}
+
+static int parse_select(lexer_t *lx, stmt_t *out)
+{
+    /* SELECT (*|列清单) FROM students ... */
+    lex_next(lx);
+    int proj[11];
+    int nproj = 0;
+    if (lx->kind == T_STAR)
+    {
+        lex_next(lx);
+    }
+    else
+    {
+        for (;;)
+        {
+            if (lx->kind != T_IDENT)
+            {
+                fprintf(stderr, "SQL 错误：SELECT 后需要 * 或列名\n");
+                return 1;
+            }
+            int idx = stmt_col_index(lx->text);
+            if (idx < 0)
+            {
+                fprintf(stderr, "SQL 错误：未知列 %s\n", lx->text);
+                return 1;
+            }
+            int dup = 0;
+            for (int i = 0; i < nproj; i++)
+            {
+                if (proj[i] == idx)
+                {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup && nproj < 11)
+            {
+                proj[nproj++] = idx;
+            }
+            lex_next(lx);
+            if (lx->kind != T_COMMA)
+            {
+                break;
+            }
+            lex_next(lx);
+        }
+        if (nproj == 0)
+        {
+            fprintf(stderr, "SQL 错误：SELECT 后需要 * 或列名\n");
+            return 1;
+        }
+    }
     if (lx->kind != T_IDENT || !kw_is(lx->text, "from"))
     {
         fprintf(stderr, "SQL 错误：SELECT 后需要 FROM\n");
@@ -253,22 +335,16 @@ static int parse_select(lexer_t *lx, stmt_t *out)
     }
     lex_next(lx);
     int limit = 0;
+    int rc = 0;
     if (lx->kind == T_EOF || lx->kind == T_SEMI)
     {
-        return stmt_parse_query_all(out);
+        rc = stmt_parse_query_all(out);
+        goto tail;
     }
-    if (lx->kind == T_IDENT && kw_is(lx->text, "limit"))
+    if (lx->kind == T_IDENT && (kw_is(lx->text, "limit") || kw_is(lx->text, "order")))
     {
-        if (parse_limit_tail(lx, &limit) != 0)
-        {
-            return 1;
-        }
-        int rc = stmt_parse_query_all(out);
-        if (rc == 0)
-        {
-            out->limit = limit;
-        }
-        return rc;
+        rc = stmt_parse_query_all(out);
+        goto tail;
     }
     if (lx->kind != T_IDENT || !kw_is(lx->text, "where"))
     {
@@ -290,18 +366,10 @@ static int parse_select(lexer_t *lx, stmt_t *out)
         {
             return 1;
         }
-        if (parse_limit_tail(lx, &limit) != 0)
-        {
-            return 1;
-        }
         char idbuf[32];
         snprintf(idbuf, sizeof(idbuf), "%lld", (long long)v);
-        int rc = stmt_parse_query(idbuf, out);
-        if (rc == 0)
-        {
-            out->limit = limit;
-        }
-        return rc;
+        rc = stmt_parse_query(idbuf, out);
+        goto tail;
     }
     if (lx->kind == T_IDENT && kw_is(lx->text, "between"))
     {
@@ -321,11 +389,8 @@ static int parse_select(lexer_t *lx, stmt_t *out)
         {
             return 1;
         }
-        if (parse_limit_tail(lx, &limit) != 0)
-        {
-            return 1;
-        }
-        return stmt_parse_range(lo, 1, hi, limit, out);
+        rc = stmt_parse_range(lo, 1, hi, 0, out);
+        goto tail;
     }
     if (lx->kind == T_GE || lx->kind == T_GT || lx->kind == T_LE || lx->kind == T_LT)
     {
@@ -333,10 +398,6 @@ static int parse_select(lexer_t *lx, stmt_t *out)
         lex_next(lx);
         int64_t v = 0;
         if (parse_num_val(lx, &v) != 0)
-        {
-            return 1;
-        }
-        if (parse_limit_tail(lx, &limit) != 0)
         {
             return 1;
         }
@@ -371,10 +432,32 @@ static int parse_select(lexer_t *lx, stmt_t *out)
             has_hi = 1;
             hi = (v == INT64_MIN) ? v : v - 1;
         }
-        return stmt_parse_range(lo, has_hi, hi, limit, out);
+        rc = stmt_parse_range(lo, has_hi, hi, 0, out);
+        goto tail;
     }
     fprintf(stderr, "SQL 错误：WHERE 只支持 id = N / BETWEEN / >= / > / <= / <\n");
     return 1;
+
+tail:
+    if (rc != 0)
+    {
+        return rc;
+    }
+    if (parse_order_tail(lx, out) != 0)
+    {
+        return 1;
+    }
+    if (parse_limit_tail(lx, &limit) != 0)
+    {
+        return 1;
+    }
+    out->limit = limit;
+    if (nproj > 0)
+    {
+        memcpy(out->proj, proj, sizeof(int) * (size_t)nproj);
+        out->nproj = nproj;
+    }
+    return 0;
 }
 
 static int parse_delete(lexer_t *lx, stmt_t *out)

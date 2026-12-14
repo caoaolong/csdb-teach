@@ -13,7 +13,7 @@ $proc = $null
 $passed = 0
 
 function Assert-Case([string]$name, [string]$actual, [string]$expect) {
-    if ($actual -notlike "*$expect*") {
+    if (-not $actual.Contains($expect)) {
         throw "FAIL [$name] 期望包含 [$expect]，实际: $actual"
     }
     $script:passed++
@@ -88,6 +88,18 @@ try {
     Assert-Case 'sql-empty-range' (Post-Json '/sql' $f) '"count":0'
     $f = Write-Case 'eq.json' '{"sql":"SELECT * FROM students WHERE id = 1"}'
     Assert-Case 'sql-eq' (Post-Json '/sql' $f) '"count":1'
+    $f = Write-Case 'proj.json' '{"sql":"SELECT id,name FROM students WHERE id = 2"}'
+    Assert-Case 'sql-proj' (Post-Json '/sql' $f) '"columns":["id","name"]'
+    $f = Write-Case 'ord-desc.json' '{"sql":"SELECT id,score FROM students ORDER BY score DESC LIMIT 2"}'
+    Assert-Case 'sql-order-desc' (Post-Json '/sql' $f) '"rows":["1,90","2,80"]'
+    $f = Write-Case 'ord-asc.json' '{"sql":"SELECT id,score FROM students ORDER BY score ASC LIMIT 1"}'
+    Assert-Case 'sql-order-asc' (Post-Json '/sql' $f) '"rows":["3,70"]'
+    $f = Write-Case 'ord-range.json' '{"sql":"SELECT name,id FROM students WHERE id BETWEEN 2 AND 3 ORDER BY id DESC"}'
+    Assert-Case 'sql-range-order-proj' (Post-Json '/sql' $f) '"rows":["ccc,3","bbb,2"]'
+    $f = Write-Case 'badcol.json' '{"sql":"SELECT bogus FROM students"}'
+    Assert-Case 'sql-bad-col' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'badord.json' '{"sql":"SELECT * FROM students ORDER BY bogus"}'
+    Assert-Case 'sql-bad-order-col' (Post-Json '/sql' $f) '"ok":0'
 
     # SQL 写后读
     $f = Write-Case 'upd.json' '{"sql":"UPDATE students SET score = 89 WHERE id = 1"}'
@@ -121,6 +133,111 @@ try {
     Assert-Case 'fm-meta' $meta 'CSDBD003'
     $lookup = node (Join-Path $root 'tools\csdb-fm\dist\cli.js') --lookup 2 $db | Out-String
     Assert-Case 'fm-lookup' $lookup 'id=2'
+
+    # B+ 树借条：600 行三叶，删首叶至下溢时从满兄弟借条（叶数不变）
+    Stop-Process -Id $proc.Id -Force
+    $proc = $null
+    Start-Sleep -Seconds 1
+    $midCsv = Join-Path $tmp 'mid.csv'
+    $mlines = @('id,student_no,name,gender,age,major,grade,course,score,email,phone')
+    $mlines += 1..600 | ForEach-Object { "{0},S{0},n{0},1,20,m,g,c,80,e{0}@x.com,13800000001" -f $_ }
+    Set-Content -Path $midCsv -Encoding Ascii -Value $mlines
+    $midDb = Join-Path $tmp 'mid.csdb'
+    & $exe $midCsv import $midDb | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'mid import 失败' }
+    $proc = Start-Process -FilePath $exe -ArgumentList "`"$midDb`" --serve $Port" `
+        -RedirectStandardOutput $slog -RedirectStandardError $serr -PassThru
+    $healthy = $false
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 500
+        $h = curl.exe -s "http://127.0.0.1:$Port/health" 2>$null
+        if ($h -like '*"ok":1*') { $healthy = $true; break }
+    }
+    if (-not $healthy) { throw 'mid 服务未就绪' }
+    $delFile = Join-Path $tmp 'del.json'
+    for ($id = 1; $id -le 130; $id++) {
+        Set-Content -Path $delFile -Encoding Ascii -Value ('{"sql":"DELETE FROM students WHERE id = ' + $id + '"}')
+        $r = Post-Json '/sql' $delFile
+        if ($r -notlike '*"ok":1*') { throw "borrow-delete id=$id 失败: $r" }
+    }
+    $script:passed++
+    Write-Host 'PASS [borrow-delete-loop]'
+    $f = Write-Case 'b130.json' '{"sql":"SELECT * FROM students WHERE id = 130"}'
+    Assert-Case 'borrow-deleted-gone' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'b257.json' '{"sql":"SELECT * FROM students WHERE id = 257"}'
+    Assert-Case 'borrow-borrowed-row' (Post-Json '/sql' $f) '"count":1'
+    $midMeta = node (Join-Path $root 'tools\csdb-fm\dist\cli.js') --meta $midDb | Out-String
+    Assert-Case 'borrow-leaf-count' $midMeta 'index-leaf=3'
+
+    # B+ 树删除合并：300 行两叶，删至并为一叶（stop 旧服务后同端口重起）
+    Stop-Process -Id $proc.Id -Force
+    $proc = $null
+    Start-Sleep -Seconds 1
+    $bigCsv = Join-Path $tmp 'big.csv'
+    $lines = @('id,student_no,name,gender,age,major,grade,course,score,email,phone')
+    $lines += 1..300 | ForEach-Object { "{0},S{0},n{0},1,20,m,g,c,80,e{0}@x.com,13800000001" -f $_ }
+    Set-Content -Path $bigCsv -Encoding Ascii -Value $lines
+    $bigDb = Join-Path $tmp 'big.csdb'
+    & $exe $bigCsv import $bigDb | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'big import 失败' }
+    $proc = Start-Process -FilePath $exe -ArgumentList "`"$bigDb`" --serve $Port" `
+        -RedirectStandardOutput $slog -RedirectStandardError $serr -PassThru
+    $healthy = $false
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 500
+        $h = curl.exe -s "http://127.0.0.1:$Port/health" 2>$null
+        if ($h -like '*"ok":1*') { $healthy = $true; break }
+    }
+    if (-not $healthy) { throw 'big 服务未就绪' }
+    $delFile = Join-Path $tmp 'del.json'
+    for ($id = 128; $id -le 255; $id++) {
+        Set-Content -Path $delFile -Encoding Ascii -Value ('{"sql":"DELETE FROM students WHERE id = ' + $id + '"}')
+        $r = Post-Json '/sql' $delFile
+        if ($r -notlike '*"ok":1*') { throw "merge-delete id=$id 失败: $r" }
+    }
+    $script:passed++
+    Write-Host 'PASS [merge-delete-loop]'
+    $f = Write-Case 'm300.json' '{"sql":"SELECT * FROM students WHERE id = 300"}'
+    Assert-Case 'merge-survivor' (Post-Json '/sql' $f) '"count":1'
+    $f = Write-Case 'm255.json' '{"sql":"SELECT * FROM students WHERE id = 255"}'
+    Assert-Case 'merge-deleted-gone' (Post-Json '/sql' $f) '"ok":0'
+    $bigMeta = node (Join-Path $root 'tools\csdb-fm\dist\cli.js') --meta $bigDb | Out-String
+    Assert-Case 'merge-leaf-count' $bigMeta 'index-leaf=1'
+    $bigLookup = node (Join-Path $root 'tools\csdb-fm\dist\cli.js') --lookup 300 $bigDb | Out-String
+    Assert-Case 'merge-lookup' $bigLookup 'id=300'
+
+    # 页校验：副本翻一字节后点查应整页拒绝（停旧服务同端口重起）
+    Stop-Process -Id $proc.Id -Force
+    $proc = $null
+    Start-Sleep -Seconds 1
+    $corruptDb = Join-Path $tmp 'corrupt.csdb'
+    Copy-Item $bigDb $corruptDb
+    $proc = Start-Process -FilePath $exe -ArgumentList "`"$corruptDb`" --serve $Port" `
+        -RedirectStandardOutput $slog -RedirectStandardError $serr -PassThru
+    $healthy = $false
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 500
+        $h = curl.exe -s "http://127.0.0.1:$Port/health" 2>$null
+        if ($h -like '*"ok":1*') { $healthy = $true; break }
+    }
+    if (-not $healthy) { throw 'corrupt 服务未就绪' }
+    $f = Write-Case 'c1.json' '{"sql":"SELECT * FROM students WHERE id = 1"}'
+    Assert-Case 'checksum-good' (Post-Json '/sql' $f) '"count":1'
+    Stop-Process -Id $proc.Id -Force
+    $fs = [IO.File]::OpenWrite($corruptDb)
+    $fs.Seek(4128, 'Begin') | Out-Null
+    $fs.WriteByte(0xFF)
+    $fs.Close()
+    $proc = Start-Process -FilePath $exe -ArgumentList "`"$corruptDb`" --serve $Port" `
+        -RedirectStandardOutput $slog -RedirectStandardError $serr -PassThru
+    $healthy = $false
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 500
+        $h = curl.exe -s "http://127.0.0.1:$Port/health" 2>$null
+        if ($h -like '*"ok":1*') { $healthy = $true; break }
+    }
+    if (-not $healthy) { throw 'corrupt2 服务未就绪' }
+    Assert-Case 'checksum-corrupt' (Post-Json '/sql' $f) '"ok":0'
 
     Write-Host ""
     Write-Host "REGRESS PASS ($passed cases)"

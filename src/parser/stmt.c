@@ -54,6 +54,27 @@ void stmt_usage_cols(void)
     fprintf(stderr, "可用列: id(禁改), student_no, name, gender, age, major, grade, course, score, email, phone\n");
 }
 
+int stmt_col_index(const char *name)
+{
+    for (size_t i = 0; i < NCOL; i++)
+    {
+        if (strcmp(name, COLS[i].name) == 0)
+        {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+const char *stmt_col_name(int idx)
+{
+    if (idx < 0 || (size_t)idx >= NCOL)
+    {
+        return NULL;
+    }
+    return COLS[idx].name;
+}
+
 /* id 字符串校验（delete/insert 要求 id > 0） */
 static int check_qid(const char *id_str, int positive, int64_t *out)
 {

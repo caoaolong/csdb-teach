@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -54,6 +55,60 @@ static void emit_row(const student_t *r, exec_row_cb cb, void *ctx)
     db_print_row(r);
 }
 
+/* ORDER BY 收集缓冲与比较（列下标与 stmt COLS 同序） */
+typedef struct
+{
+    student_t *v;
+    size_t n;
+    size_t cap;
+} student_vec_t;
+
+static int g_order_idx;
+static int g_order_desc;
+
+static int vec_collect(const void *row, void *ctx)
+{
+    student_vec_t *vec = (student_vec_t *)ctx;
+    if (vec->n >= vec->cap)
+    {
+        size_t ncap = vec->cap == 0 ? 64 : vec->cap * 2;
+        student_t *g = (student_t *)realloc(vec->v, ncap * sizeof(*g));
+        if (g == NULL)
+        {
+            return -1;
+        }
+        vec->v = g;
+        vec->cap = ncap;
+    }
+    vec->v[vec->n++] = *(const student_t *)row;
+    return 0;
+}
+
+static int col_cmp_val(const student_t *a, const student_t *b, int idx)
+{
+    switch (idx)
+    {
+    case 0: return (a->id > b->id) - (a->id < b->id);
+    case 4: return (a->age > b->age) - (a->age < b->age);
+    case 8: return (a->score > b->score) - (a->score < b->score);
+    case 1: return strncmp(a->student_no, b->student_no, SN_LEN);
+    case 2: return strncmp(a->name, b->name, NAME_LEN);
+    case 3: return strncmp(a->gender, b->gender, GENDER_LEN);
+    case 5: return strncmp(a->major, b->major, MAJOR_LEN);
+    case 6: return strncmp(a->grade, b->grade, GRADE_LEN);
+    case 7: return strncmp(a->course, b->course, COURSE_LEN);
+    case 9: return strncmp(a->email, b->email, EMAIL_LEN);
+    case 10: return strncmp(a->phone, b->phone, PHONE_LEN);
+    default: return 0;
+    }
+}
+
+static int cmp_student_order(const void *pa, const void *pb)
+{
+    int c = col_cmp_val((const student_t *)pa, (const student_t *)pb, g_order_idx);
+    return g_order_desc ? -c : c;
+}
+
 static double elapsed_ms(const struct timespec *t0)
 {
     struct timespec t1;
@@ -74,6 +129,38 @@ int exec_scan(const char *db_path, const stmt_t *st, struct timespec t0)
 int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
                   exec_row_cb cb, void *ctx)
 {
+    /* ORDER BY（非点查）：先全收集再排序限量 */
+    if (st->has_order && !(st->has_where && !st->is_range))
+    {
+        student_vec_t vec;
+        memset(&vec, 0, sizeof(vec));
+        stmt_t inner = *st;
+        inner.has_order = 0;
+        inner.limit = 0;
+        int rc = !inner.has_where
+            ? exec_scan_all_cb(db_path, &inner, t0, vec_collect, &vec)
+            : exec_range_cb(db_path, &inner, t0, vec_collect, &vec);
+        if (rc == 0)
+        {
+            g_order_idx = st->order_col;
+            g_order_desc = st->order_desc;
+            if (vec.n > 1)
+            {
+                qsort(vec.v, vec.n, sizeof(vec.v[0]), cmp_student_order);
+            }
+            uint64_t n = vec.n;
+            if (st->limit > 0 && n > (uint64_t)st->limit)
+            {
+                n = (uint64_t)st->limit;
+            }
+            for (uint64_t i = 0; i < n; i++)
+            {
+                emit_row(&vec.v[i], cb, ctx);
+            }
+        }
+        free(vec.v);
+        return rc;
+    }
     if (!st->has_where)
     {
         return exec_scan_all_cb(db_path, st, t0, cb, ctx);
