@@ -9,12 +9,412 @@
 #include "engine.h"
 #include "exec.h"
 #include "graphql.h"
+#include "mongoose.h"
 #include "record.h"
 #include "serve.h"
 #include "sql.h"
 #include "stmt.h"
 #include "txn.h"
 #include "wal.h"
+
+/* HTTP 服务器对象 */
+typedef struct server_t
+{
+    struct mg_mgr mgr;
+    const char *db_path;
+    int port;
+    char addr[64];
+    int mgr_initialized;
+    int listening;
+
+    int (*init)(struct server_t *server, const char *db_path, int port);
+    int (*listen)(struct server_t *server);
+    int (*run)(struct server_t *server);
+    void (*destroy)(struct server_t *server);
+    void (*handle_http)(struct server_t *server, struct mg_connection *c,
+                        struct mg_http_message *hm);
+    void (*reply_json)(struct server_t *server, struct mg_connection *c,
+                       int status, const char *body);
+    char *(*exec_sql)(struct server_t *server, const char *sql);
+    char *(*exec_graphql)(struct server_t *server, const char *query,
+                          const char *vars_json);
+} server_t;
+
+static int server_init(server_t *server, const char *db_path, int port);
+static int server_listen(server_t *server);
+static int server_run(server_t *server);
+static void server_destroy(server_t *server);
+static void server_handle_http(server_t *server, struct mg_connection *c,
+                               struct mg_http_message *hm);
+static void server_reply_json(server_t *server, struct mg_connection *c,
+                              int status, const char *body);
+static char *server_exec_sql(server_t *server, const char *sql);
+static char *server_exec_graphql(server_t *server, const char *query,
+                                const char *vars_json);
+
+/* 从 {"<key>":"..."} 提取字符串（含转义还原，够用即可） */
+static int extract_json_str(const char *body, size_t len, const char *key,
+                            char *out, size_t cap)
+{
+    char needle[32];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    size_t klen = strlen(needle);
+    const char *p = NULL;
+    for (size_t i = 0; i + klen < len; i++)
+    {
+        if (memcmp(body + i, needle, klen) == 0)
+        {
+            p = body + i + klen;
+            break;
+        }
+    }
+    if (p == NULL)
+    {
+        return -1;
+    }
+    while ((size_t)(p - body) < len && (*p == ' ' || *p == '\t' || *p == ':' || *p == '"'))
+    {
+        if (*p == '"')
+        {
+            p++;
+            break;
+        }
+        p++;
+    }
+    size_t n = 0;
+    while ((size_t)(p - body) < len && n + 1 < cap)
+    {
+        if (*p == '"' && (n == 0 || out[n - 1] != '\\'))
+        {
+            break;
+        }
+        if (*p == '\\' && (size_t)(p - body) + 1 < len)
+        {
+            p++;
+            if (*p == 'n')
+            {
+                out[n++] = '\n';
+            }
+            else if (*p == 'r')
+            {
+                out[n++] = '\r';
+            }
+            else if (*p == 't')
+            {
+                out[n++] = '\t';
+            }
+            else
+            {
+                out[n++] = *p;
+            }
+            p++;
+            continue;
+        }
+        out[n++] = *p++;
+    }
+    out[n] = '\0';
+    return 0;
+}
+
+/* 提取 {"<key>":{...}} 的对象原文；0=命中，1=无此键，-1=畸形 */
+static int extract_json_object(const char *body, size_t len, const char *key,
+                               char *out, size_t cap)
+{
+    char needle[32];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    size_t klen = strlen(needle);
+    const char *p = NULL;
+    for (size_t i = 0; i + klen < len; i++)
+    {
+        if (memcmp(body + i, needle, klen) == 0)
+        {
+            p = body + i + klen;
+            break;
+        }
+    }
+    if (p == NULL)
+    {
+        return 1;
+    }
+    const char *end = body + len;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':'))
+    {
+        p++;
+    }
+    if (p >= end || *p != '{')
+    {
+        return -1;
+    }
+    const char *start = p;
+    int depth = 0;
+    int in_str = 0;
+    int esc = 0;
+    for (const char *q = p; q < end; q++)
+    {
+        char c = *q;
+        if (in_str)
+        {
+            if (esc)
+                esc = 0;
+            else if (c == '\\')
+                esc = 1;
+            else if (c == '"')
+                in_str = 0;
+        }
+        else if (c == '"')
+        {
+            in_str = 1;
+        }
+        else if (c == '{')
+        {
+            depth++;
+        }
+        else if (c == '}')
+        {
+            depth--;
+            if (depth == 0)
+            {
+                size_t n = (size_t)(q - start + 1);
+                if (n >= cap)
+                {
+                    return -1;
+                }
+                memcpy(out, start, n);
+                out[n] = '\0';
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+static void server_reply_json(server_t *server, struct mg_connection *c,
+                              int status, const char *body)
+{
+    (void)server;
+    if (c == NULL || body == NULL)
+    {
+        return;
+    }
+
+    mg_http_reply(c, status,
+                  "Content-Type: application/json\r\n"
+                  "Access-Control-Allow-Origin: *\r\n",
+                  "%s", body);
+}
+
+static void server_handle_http(server_t *server, struct mg_connection *c,
+                               struct mg_http_message *hm)
+{
+    if (server == NULL || c == NULL || hm == NULL)
+    {
+        return;
+    }
+
+    /* CORS 预检 */
+    if (mg_match(hm->method, mg_str("OPTIONS"), NULL))
+    {
+        mg_http_reply(c, 204,
+                      "Access-Control-Allow-Origin: *\r\n"
+                      "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n"
+                      "Access-Control-Allow-Headers: Content-Type\r\n",
+                      "");
+        return;
+    }
+    if (mg_match(hm->uri, mg_str("/health"), NULL))
+    {
+        server->reply_json(server, c, 200,
+                           "{\"ok\":1,\"service\":\"csdb\"}");
+        return;
+    }
+
+    int is_gql = mg_match(hm->uri, mg_str("/graphql"), NULL) ? 1 : 0;
+    if (!is_gql && !mg_match(hm->uri, mg_str("/sql"), NULL))
+    {
+        server->reply_json(server, c, 404,
+                           "{\"ok\":0,\"error\":\"only POST /sql or /graphql\"}");
+        return;
+    }
+    if (!mg_match(hm->method, mg_str("POST"), NULL))
+    {
+        server->reply_json(server, c, 405,
+                           is_gql ? "{\"errors\":[{\"message\":\"use POST\"}]}"
+                                  : "{\"ok\":0,\"error\":\"use POST\"}");
+        return;
+    }
+
+    char sql[4096];
+    if (extract_json_str(hm->body.buf, hm->body.len, is_gql ? "query" : "sql",
+                         sql, sizeof(sql)) != 0 ||
+        sql[0] == '\0')
+    {
+        server->reply_json(server, c, 400,
+                           is_gql ? "{\"errors\":[{\"message\":\"missing query\"}]}"
+                                  : "{\"ok\":0,\"error\":\"missing sql\"}");
+        return;
+    }
+
+    char vars[2048];
+    const char *vars_arg = NULL;
+    if (is_gql)
+    {
+        int vrc = extract_json_object(hm->body.buf, hm->body.len, "variables",
+                                      vars, sizeof(vars));
+        if (vrc < 0)
+        {
+            server->reply_json(server, c, 400,
+                               "{\"errors\":[{\"message\":\"invalid variables\"}]}");
+            return;
+        }
+        if (vrc == 0)
+        {
+            vars_arg = vars;
+        }
+    }
+
+    char *resp = is_gql
+                     ? server->exec_graphql(server, sql, vars_arg)
+                     : server->exec_sql(server, sql);
+    if (resp == NULL)
+    {
+        server->reply_json(server, c, 500,
+                           is_gql ? "{\"errors\":[{\"message\":\"out of memory\"}]}"
+                                  : "{\"ok\":0,\"error\":\"out of memory\"}");
+        return;
+    }
+
+    server->reply_json(server, c, 200, resp);
+    free(resp);
+}
+
+static void server_on_event(struct mg_connection *c, int ev, void *ev_data)
+{
+    if (ev != MG_EV_HTTP_MSG || c == NULL || c->fn_data == NULL)
+    {
+        return;
+    }
+
+    server_t *server = (server_t *)c->fn_data;
+    if (server->handle_http == NULL)
+    {
+        return;
+    }
+
+    server->handle_http(server, c, (struct mg_http_message *)ev_data);
+}
+
+static int server_init(server_t *server, const char *db_path, int port)
+{
+    if (server == NULL || db_path == NULL || port <= 0 || port > 65535)
+    {
+        return 1;
+    }
+
+    server->db_path = db_path;
+    server->port = port;
+    server->addr[0] = '\0';
+    server->mgr_initialized = 0;
+    server->listening = 0;
+
+    server->init = server_init;
+    server->listen = NULL;
+    server->run = NULL;
+    server->destroy = NULL;
+    server->handle_http = server_handle_http;
+    server->reply_json = server_reply_json;
+    server->exec_sql = server_exec_sql;
+    server->exec_graphql = server_exec_graphql;
+
+    mg_mgr_init(&server->mgr);
+    server->mgr_initialized = 1;
+
+    snprintf(server->addr, sizeof(server->addr), "http://127.0.0.1:%d", port);
+    mg_log_set(MG_LL_ERROR);
+
+    server->listen = server_listen;
+    server->run = server_run;
+    server->destroy = server_destroy;
+    return 0;
+}
+
+static int server_listen(server_t *server)
+{
+    if (server == NULL || !server->mgr_initialized)
+    {
+        return 1;
+    }
+    if (server->listening)
+    {
+        return 0;
+    }
+
+    if (mg_http_listen(&server->mgr, server->addr, server_on_event, server) == NULL)
+    {
+        fprintf(stderr, "监听端口失败: %d\n", server->port);
+        return 1;
+    }
+
+    server->listening = 1;
+    return 0;
+}
+
+static int server_run(server_t *server)
+{
+    if (server == NULL || !server->listening)
+    {
+        return 1;
+    }
+
+    fprintf(stderr, "csdb 服务已启动: %s (db=%s)\n", server->addr, server->db_path);
+    fprintf(stderr, "接口: POST /sql {\"sql\":\"SELECT * FROM students WHERE id = 1\"}\n");
+    fprintf(stderr, "      POST /graphql {\"query\":\"{ student(id: 1) { id name } }\"}\n");
+    fprintf(stderr, "      另支持 SHOW DATABASES / SHOW TABLES\n");
+
+    for (;;)
+    {
+        mg_mgr_poll(&server->mgr, 1000);
+    }
+
+    return 0;
+}
+
+static void server_destroy(server_t *server)
+{
+    if (server == NULL)
+    {
+        return;
+    }
+
+    if (server->mgr_initialized)
+    {
+        mg_mgr_free(&server->mgr);
+        server->mgr_initialized = 0;
+    }
+    server->listening = 0;
+}
+
+/* 启动HTTP服务 */
+int serve_http(const char *db_path, int port)
+{
+    server_t server;
+
+    if (server_init(&server, db_path, port) != 0)
+    {
+        return 1;
+    }
+
+    if (server.listen(&server) != 0)
+    {
+        server.destroy(&server);
+        return 1;
+    }
+
+    int rc = server.run(&server);
+    server.destroy(&server);
+    return rc;
+}
+
+/* ===== SQL / GraphQL execution ===== */
 
 typedef struct
 {
@@ -546,8 +946,10 @@ static char *json_err(const char *msg)
     return out;
 }
 
-char *sql_exec_json(const char *db_path, const char *sql)
+static char *server_exec_sql(server_t *server, const char *sql)
 {
+    const char *db_path = server->db_path;
+
     /* 恢复只在进程启动（main）做一次；请求中重放会打断活动事务 */
     stmt_t st;
     memset(&st, 0, sizeof(st));
@@ -1168,8 +1570,11 @@ static void apply_table(stmt_t *st, const gql_req_t *req)
              req->table[0] != '\0' ? req->table : "students");
 }
 
-char *graphql_exec_json(const char *db_path, const char *query, const char *vars_json)
+static char *server_exec_graphql(server_t *server, const char *query,
+                                const char *vars_json)
 {
+    const char *db_path = server->db_path;
+
     /* 恢复只在进程启动（main）做一次；请求中重放会打断活动事务 */
     gql_pair_t vars[16];
     int nvars = 0;
@@ -1448,4 +1853,22 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
         free(inner.buf);
         return (out != NULL) ? out : gql_error("内存不足");
     }
+}
+
+/* 兼容旧 C 接口：执行内核只依赖 db_path，因此用轻量栈对象适配。 */
+char *sql_exec_json(const char *db_path, const char *sql)
+{
+    server_t server;
+    memset(&server, 0, sizeof(server));
+    server.db_path = db_path;
+    return server_exec_sql(&server, sql);
+}
+
+char *graphql_exec_json(const char *db_path, const char *query,
+                        const char *vars_json)
+{
+    server_t server;
+    memset(&server, 0, sizeof(server));
+    server.db_path = db_path;
+    return server_exec_graphql(&server, query, vars_json);
 }

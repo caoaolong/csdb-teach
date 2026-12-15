@@ -8,7 +8,7 @@
 #include "stmt.h"
 #include "catalog.h"
 
-/* 小词法：关键字不分大小写，标识/数字/字符串/符号 */
+/* 小词法 */
 typedef enum
 {
     T_EOF,
@@ -33,6 +33,25 @@ typedef struct
     tok_t kind;
     char text[256];
 } lexer_t;
+
+/* SQL 解析器对象：词法状态、输出语句和解析方法都挂在同一个对象上。 */
+typedef struct sql_parser_t
+{
+    const char *sql;
+    lexer_t lexer;
+    stmt_t *stmt;
+
+    int (*init)(struct sql_parser_t *parser, const char *sql, stmt_t *stmt);
+    int (*parse)(struct sql_parser_t *parser);
+    int (*parse_select)(struct sql_parser_t *parser);
+    int (*parse_delete)(struct sql_parser_t *parser);
+    int (*parse_update)(struct sql_parser_t *parser);
+    int (*parse_insert)(struct sql_parser_t *parser);
+    int (*parse_show)(struct sql_parser_t *parser);
+    int (*parse_create)(struct sql_parser_t *parser);
+    int (*parse_drop)(struct sql_parser_t *parser);
+    int (*parse_describe)(struct sql_parser_t *parser);
+} sql_parser_t;
 
 static void lex_next(lexer_t *lx)
 {
@@ -172,11 +191,16 @@ static int kw_is(const char *a, const char *b)
 /* 聚合关键字 -> 枚举；非聚合返回 AGG_NONE */
 static agg_func_t agg_keyword(const char *s)
 {
-    if (kw_is(s, "count")) return AGG_COUNT;
-    if (kw_is(s, "sum")) return AGG_SUM;
-    if (kw_is(s, "avg")) return AGG_AVG;
-    if (kw_is(s, "min")) return AGG_MIN;
-    if (kw_is(s, "max")) return AGG_MAX;
+    if (kw_is(s, "count"))
+        return AGG_COUNT;
+    if (kw_is(s, "sum"))
+        return AGG_SUM;
+    if (kw_is(s, "avg"))
+        return AGG_AVG;
+    if (kw_is(s, "min"))
+        return AGG_MIN;
+    if (kw_is(s, "max"))
+        return AGG_MAX;
     return AGG_NONE;
 }
 
@@ -269,12 +293,18 @@ static int parse_pred2(lexer_t *lx, stmt_t *out)
     }
     lex_next(lx);
     filter_op_t op;
-    if (lx->kind == T_EQ) op = FILT_EQ;
-    else if (lx->kind == T_GE) op = FILT_GE;
-    else if (lx->kind == T_GT) op = FILT_GT;
-    else if (lx->kind == T_LE) op = FILT_LE;
-    else if (lx->kind == T_LT) op = FILT_LT;
-    else if (lx->kind == T_IDENT && kw_is(lx->text, "like")) op = FILT_LIKE;
+    if (lx->kind == T_EQ)
+        op = FILT_EQ;
+    else if (lx->kind == T_GE)
+        op = FILT_GE;
+    else if (lx->kind == T_GT)
+        op = FILT_GT;
+    else if (lx->kind == T_LE)
+        op = FILT_LE;
+    else if (lx->kind == T_LT)
+        op = FILT_LT;
+    else if (lx->kind == T_IDENT && kw_is(lx->text, "like"))
+        op = FILT_LIKE;
     else
     {
         fprintf(stderr, "SQL 错误：第二个条件只支持 = / >= / > / <= / < / LIKE\n");
@@ -458,11 +488,16 @@ static int parse_having(lexer_t *lx, stmt_t *out)
     lex_next(lx);
 
     filter_op_t op;
-    if (lx->kind == T_EQ) op = FILT_EQ;
-    else if (lx->kind == T_GE) op = FILT_GE;
-    else if (lx->kind == T_GT) op = FILT_GT;
-    else if (lx->kind == T_LE) op = FILT_LE;
-    else if (lx->kind == T_LT) op = FILT_LT;
+    if (lx->kind == T_EQ)
+        op = FILT_EQ;
+    else if (lx->kind == T_GE)
+        op = FILT_GE;
+    else if (lx->kind == T_GT)
+        op = FILT_GT;
+    else if (lx->kind == T_LE)
+        op = FILT_LE;
+    else if (lx->kind == T_LT)
+        op = FILT_LT;
     else
     {
         fprintf(stderr, "SQL 错误：HAVING 比较只支持 = / >= / > / <= / <\n");
@@ -542,8 +577,11 @@ static int parse_group_having_tail(lexer_t *lx, stmt_t *out)
     return 0;
 }
 
-static int parse_select(lexer_t *lx, stmt_t *out)
+static int parse_select(sql_parser_t *parser)
 {
+    lexer_t *lx = &parser->lexer;
+    stmt_t *out = parser->stmt;
+
     /* SELECT [DISTINCT] (*|列清单|聚合清单) FROM students ... */
     lex_next(lx);
     int distinct = 0;
@@ -721,12 +759,18 @@ static int parse_select(lexer_t *lx, stmt_t *out)
         }
         lex_next(lx);
         filter_op_t fop;
-        if (lx->kind == T_EQ) fop = FILT_EQ;
-        else if (lx->kind == T_GE) fop = FILT_GE;
-        else if (lx->kind == T_GT) fop = FILT_GT;
-        else if (lx->kind == T_LE) fop = FILT_LE;
-        else if (lx->kind == T_LT) fop = FILT_LT;
-        else if (lx->kind == T_IDENT && kw_is(lx->text, "like")) fop = FILT_LIKE;
+        if (lx->kind == T_EQ)
+            fop = FILT_EQ;
+        else if (lx->kind == T_GE)
+            fop = FILT_GE;
+        else if (lx->kind == T_GT)
+            fop = FILT_GT;
+        else if (lx->kind == T_LE)
+            fop = FILT_LE;
+        else if (lx->kind == T_LT)
+            fop = FILT_LT;
+        else if (lx->kind == T_IDENT && kw_is(lx->text, "like"))
+            fop = FILT_LIKE;
         else
         {
             fprintf(stderr, "SQL 错误：非 id 列只支持 = / >= / > / <= / < / LIKE\n");
@@ -953,8 +997,11 @@ tail:
     return 0;
 }
 
-static int parse_delete(lexer_t *lx, stmt_t *out)
+static int parse_delete(sql_parser_t *parser)
 {
+    lexer_t *lx = &parser->lexer;
+    stmt_t *out = parser->stmt;
+
     /* DELETE FROM <表> WHERE id = N */
     lex_next(lx);
     if (lx->kind != T_IDENT || !kw_is(lx->text, "from"))
@@ -984,8 +1031,11 @@ static int parse_delete(lexer_t *lx, stmt_t *out)
     return 0;
 }
 
-static int parse_update(lexer_t *lx, stmt_t *out)
+static int parse_update(sql_parser_t *parser)
 {
+    lexer_t *lx = &parser->lexer;
+    stmt_t *out = parser->stmt;
+
     /* UPDATE <表> SET col = val WHERE id = N */
     lex_next(lx);
     if (lx->kind != T_IDENT)
@@ -1037,8 +1087,11 @@ static int parse_update(lexer_t *lx, stmt_t *out)
     return 0;
 }
 
-static int parse_show(lexer_t *lx, stmt_t *out)
+static int parse_show(sql_parser_t *parser)
 {
+    lexer_t *lx = &parser->lexer;
+    stmt_t *out = parser->stmt;
+
     /* SHOW DATABASES | SHOW TABLES */
     lex_next(lx);
     if (lx->kind != T_IDENT)
@@ -1062,8 +1115,11 @@ static int parse_show(lexer_t *lx, stmt_t *out)
     return 1;
 }
 
-static int parse_insert(lexer_t *lx, stmt_t *out)
+static int parse_insert(sql_parser_t *parser)
 {
+    lexer_t *lx = &parser->lexer;
+    stmt_t *out = parser->stmt;
+
     /* INSERT INTO students VALUES (v1, v2, ... 11 列) */
     lex_next(lx);
     if (lx->kind != T_IDENT || !kw_is(lx->text, "into"))
@@ -1136,8 +1192,11 @@ static int parse_insert(lexer_t *lx, stmt_t *out)
 }
 
 /* CREATE TABLE <表> */
-static int parse_create(lexer_t *lx, stmt_t *out)
+static int parse_create(sql_parser_t *parser)
 {
+    lexer_t *lx = &parser->lexer;
+    stmt_t *out = parser->stmt;
+
     lex_next(lx);
     if (lx->kind != T_IDENT || !kw_is(lx->text, "table"))
     {
@@ -1162,8 +1221,11 @@ static int parse_create(lexer_t *lx, stmt_t *out)
 }
 
 /* DROP TABLE <表> */
-static int parse_drop(lexer_t *lx, stmt_t *out)
+static int parse_drop(sql_parser_t *parser)
 {
+    lexer_t *lx = &parser->lexer;
+    stmt_t *out = parser->stmt;
+
     lex_next(lx);
     if (lx->kind != T_IDENT || !kw_is(lx->text, "table"))
     {
@@ -1183,8 +1245,11 @@ static int parse_drop(lexer_t *lx, stmt_t *out)
 }
 
 /* DESCRIBE <表>（同 DESC） */
-static int parse_describe(lexer_t *lx, stmt_t *out)
+static int parse_describe(sql_parser_t *parser)
 {
+    lexer_t *lx = &parser->lexer;
+    stmt_t *out = parser->stmt;
+
     lex_next(lx);
     if (lx->kind != T_IDENT)
     {
@@ -1197,79 +1262,87 @@ static int parse_describe(lexer_t *lx, stmt_t *out)
     return 0;
 }
 
-int sql_parse(const char *sql, stmt_t *out)
+static int sql_parser_parse(sql_parser_t *parser)
 {
-    lexer_t lx;
-    lx.p = (sql != NULL) ? sql : "";
-    lex_next(&lx);
-    if (lx.kind != T_IDENT)
+    if (parser == NULL || parser->stmt == NULL)
+    {
+        return 1;
+    }
+
+    lexer_t *lx = &parser->lexer;
+    stmt_t *out = parser->stmt;
+
+    lx->p = (parser->sql != NULL) ? parser->sql : "";
+    lex_next(lx);
+    if (lx->kind != T_IDENT)
     {
         fprintf(stderr, "SQL 错误：空语句\n");
         return 1;
     }
+
     int rc;
-    if (kw_is(lx.text, "explain"))
+    if (kw_is(lx->text, "explain"))
     {
-        lex_next(&lx);
-        if (lx.kind != T_IDENT || !kw_is(lx.text, "select"))
+        lex_next(lx);
+        if (lx->kind != T_IDENT || !kw_is(lx->text, "select"))
         {
             fprintf(stderr, "SQL 错误：目前只支持 EXPLAIN SELECT ...\n");
             return 1;
         }
-        rc = parse_select(&lx, out);
+        rc = parser->parse_select(parser);
         if (rc == 0)
         {
             out->explain = 1;
         }
     }
-    else if (kw_is(lx.text, "select"))
+    else if (kw_is(lx->text, "select"))
     {
-        rc = parse_select(&lx, out);
+        rc = parser->parse_select(parser);
     }
-    else if (kw_is(lx.text, "delete"))
+    else if (kw_is(lx->text, "delete"))
     {
-        rc = parse_delete(&lx, out);
+        rc = parser->parse_delete(parser);
     }
-    else if (kw_is(lx.text, "update"))
+    else if (kw_is(lx->text, "update"))
     {
-        rc = parse_update(&lx, out);
+        rc = parser->parse_update(parser);
     }
-    else if (kw_is(lx.text, "insert"))
+    else if (kw_is(lx->text, "insert"))
     {
-        rc = parse_insert(&lx, out);
+        rc = parser->parse_insert(parser);
     }
-    else if (kw_is(lx.text, "show"))
+    else if (kw_is(lx->text, "show"))
     {
-        rc = parse_show(&lx, out);
+        rc = parser->parse_show(parser);
     }
-    else if (kw_is(lx.text, "create"))
+    else if (kw_is(lx->text, "create"))
     {
-        rc = parse_create(&lx, out);
+        rc = parser->parse_create(parser);
     }
-    else if (kw_is(lx.text, "drop"))
+    else if (kw_is(lx->text, "drop"))
     {
-        rc = parse_drop(&lx, out);
+        rc = parser->parse_drop(parser);
     }
-    else if (kw_is(lx.text, "describe") || kw_is(lx.text, "desc"))
+    else if (kw_is(lx->text, "describe") || kw_is(lx->text, "desc"))
     {
-        rc = parse_describe(&lx, out);
+        rc = parser->parse_describe(parser);
     }
-    else if (kw_is(lx.text, "begin") || kw_is(lx.text, "commit") ||
-             kw_is(lx.text, "rollback") || kw_is(lx.text, "start"))
+    else if (kw_is(lx->text, "begin") || kw_is(lx->text, "commit") ||
+             kw_is(lx->text, "rollback") || kw_is(lx->text, "start"))
     {
         /* 事务控制：BEGIN [WORK|TRANSACTION] / COMMIT [WORK] / ROLLBACK [WORK]；
          * START TRANSACTION 归一为 BEGIN */
         char first[16];
-        snprintf(first, sizeof(first), "%.15s", lx.text);
-        lex_next(&lx);
+        snprintf(first, sizeof(first), "%.15s", lx->text);
+        lex_next(lx);
         if (kw_is(first, "start"))
         {
-            if (lx.kind != T_IDENT || !kw_is(lx.text, "transaction"))
+            if (lx->kind != T_IDENT || !kw_is(lx->text, "transaction"))
             {
                 fprintf(stderr, "SQL 错误：START 后需要 TRANSACTION\n");
                 return 1;
             }
-            lex_next(&lx);
+            lex_next(lx);
             out->type = STMT_BEGIN;
         }
         else
@@ -1287,10 +1360,10 @@ int sql_parse(const char *sql, stmt_t *out)
                 out->type = STMT_ROLLBACK;
             }
             /* 可选的 WORK / TRANSACTION 后缀 */
-            if (lx.kind == T_IDENT &&
-                (kw_is(lx.text, "work") || kw_is(lx.text, "transaction")))
+            if (lx->kind == T_IDENT &&
+                (kw_is(lx->text, "work") || kw_is(lx->text, "transaction")))
             {
-                lex_next(&lx);
+                lex_next(lx);
             }
         }
         rc = 0;
@@ -1304,10 +1377,45 @@ int sql_parse(const char *sql, stmt_t *out)
     {
         return 1;
     }
-    if (lx.kind != T_EOF && lx.kind != T_SEMI)
+    if (lx->kind != T_EOF && lx->kind != T_SEMI)
     {
         fprintf(stderr, "SQL 错误：语句后有多余内容\n");
         return 1;
     }
     return 0;
+}
+
+static int sql_parser_init(sql_parser_t *parser, const char *sql, stmt_t *out)
+{
+    if (parser == NULL || out == NULL)
+    {
+        return 1;
+    }
+
+    parser->sql = (sql != NULL) ? sql : "";
+    parser->stmt = out;
+    parser->lexer.p = parser->sql;
+
+    parser->init = sql_parser_init;
+    parser->parse = sql_parser_parse;
+    parser->parse_select = parse_select;
+    parser->parse_delete = parse_delete;
+    parser->parse_update = parse_update;
+    parser->parse_insert = parse_insert;
+    parser->parse_show = parse_show;
+    parser->parse_create = parse_create;
+    parser->parse_drop = parse_drop;
+    parser->parse_describe = parse_describe;
+    return 0;
+}
+
+int sql_parse(const char *sql, stmt_t *out)
+{
+    sql_parser_t parser;
+
+    if (sql_parser_init(&parser, sql, out) != 0)
+    {
+        return 1;
+    }
+    return parser.parse(&parser);
 }
