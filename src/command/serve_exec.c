@@ -81,61 +81,124 @@ static int rows_push(rows_t *r, const char *csv)
     return 0;
 }
 
-static int collect_row(const void *row, void *ctx)
-{
-    char csv[1024];
-    if (db_row_to_csv((const student_t *)row, csv, sizeof(csv)) != 0)
-    {
-        return -1;
-    }
-    return rows_push((rows_t *)ctx, csv);
-}
-
-/* SQL 投影收集：nproj=0 整行，否则只拼所选列 */
+/* SQL 投影收集：nproj=0 整行，否则只拼所选列；DISTINCT 按最终投影 CSV 去重 */
 typedef struct
 {
     rows_t rows;
     const stmt_t *st;
+    char **seen;
+    size_t nseen;
+    size_t seen_cap;
 } sql_collect_t;
+
+static int distinct_is_dup(sql_collect_t *c, const char *csv)
+{
+    if (c->st == NULL || !c->st->distinct)
+    {
+        return 0;
+    }
+    for (size_t i = 0; i < c->nseen; i++)
+    {
+        if (strcmp(c->seen[i], csv) == 0)
+        {
+            return 1;
+        }
+    }
+    if (c->nseen == c->seen_cap)
+    {
+        size_t ncap = c->seen_cap == 0 ? 16 : c->seen_cap * 2;
+        char **g = (char **)realloc(c->seen, ncap * sizeof(char *));
+        if (g == NULL)
+        {
+            return -1;
+        }
+        c->seen = g;
+        c->seen_cap = ncap;
+    }
+    c->seen[c->nseen] = (char *)malloc(strlen(csv) + 1);
+    if (c->seen[c->nseen] == NULL)
+    {
+        return -1;
+    }
+    strcpy(c->seen[c->nseen], csv);
+    c->nseen++;
+    return 0;
+}
 
 static int sql_collect_row(const void *row, void *ctx)
 {
     sql_collect_t *c = (sql_collect_t *)ctx;
     const student_t *r = (const student_t *)row;
+    char csv[1024];
     if (c->st == NULL || c->st->nproj == 0)
     {
-        return collect_row(row, &c->rows);
-    }
-    char csv[1024];
-    size_t pos = 0;
-    csv[0] = '\0';
-    for (int i = 0; i < c->st->nproj; i++)
-    {
-        char cell[256];
-        char e[256];
-        switch (c->st->proj[i])
-        {
-        case 0: snprintf(cell, sizeof(cell), "%lld", (long long)r->id); break;
-        case 4: snprintf(cell, sizeof(cell), "%d", (int)r->age); break;
-        case 8: snprintf(cell, sizeof(cell), "%d", (int)r->score); break;
-        case 1: csv_escape(r->student_no, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-        case 2: csv_escape(r->name, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-        case 3: csv_escape(r->gender, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-        case 5: csv_escape(r->major, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-        case 6: csv_escape(r->grade, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-        case 7: csv_escape(r->course, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-        case 9: csv_escape(r->email, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-        case 10: csv_escape(r->phone, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-        default: cell[0] = '\0'; break;
-        }
-        int n = snprintf(csv + pos, sizeof(csv) - pos, "%s%s", i > 0 ? "," : "", cell);
-        if (n < 0 || (size_t)n >= sizeof(csv) - pos)
+        if (db_row_to_csv(r, csv, sizeof(csv)) != 0)
         {
             return -1;
         }
-        pos += (size_t)n;
+    }
+    else
+    {
+        size_t pos = 0;
+        csv[0] = '\0';
+        for (int i = 0; i < c->st->nproj; i++)
+        {
+            char cell[256];
+            char e[256];
+            switch (c->st->proj[i])
+            {
+            case 0: snprintf(cell, sizeof(cell), "%lld", (long long)r->id); break;
+            case 4: snprintf(cell, sizeof(cell), "%d", (int)r->age); break;
+            case 8: snprintf(cell, sizeof(cell), "%d", (int)r->score); break;
+            case 1: csv_escape(r->student_no, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+            case 2: csv_escape(r->name, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+            case 3: csv_escape(r->gender, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+            case 5: csv_escape(r->major, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+            case 6: csv_escape(r->grade, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+            case 7: csv_escape(r->course, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+            case 9: csv_escape(r->email, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+            case 10: csv_escape(r->phone, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
+            default: cell[0] = '\0'; break;
+            }
+            int n = snprintf(csv + pos, sizeof(csv) - pos, "%s%s", i > 0 ? "," : "", cell);
+            if (n < 0 || (size_t)n >= sizeof(csv) - pos)
+            {
+                return -1;
+            }
+            pos += (size_t)n;
+        }
+    }
+
+    /* DISTINCT + LIMIT：执行器不能先截断原始行；去重得到 N 个结果后跳过后续 */
+    if (c->st->distinct && c->st->limit > 0 &&
+        (size_t)c->rows.count >= (size_t)c->st->limit)
+    {
+        return 0;
+    }
+
+    int dup = distinct_is_dup(c, csv);
+    if (dup < 0)
+    {
+        return -1;
+    }
+    if (dup)
+    {
+        return 0;
     }
     return rows_push(&c->rows, csv);
+}
+
+static void sql_collect_free(sql_collect_t *c)
+{
+    if (c->seen != NULL)
+    {
+        for (size_t i = 0; i < c->nseen; i++)
+        {
+            free(c->seen[i]);
+        }
+        free(c->seen);
+    }
+    free(c->rows.buf);
 }
 
 /* 聚合/分组多行结果适配到 rows_t */
@@ -155,6 +218,7 @@ static const char *filter_op_sym(filter_op_t op)
     case FILT_GE: return ">=";
     case FILT_LT: return "<";
     case FILT_LE: return "<=";
+    case FILT_LIKE: return "LIKE";
     }
     return "?";
 }
@@ -319,10 +383,25 @@ static int explain_build(const stmt_t *st, rows_t *r)
         if (rows_push(r, "PROJECT *") != 0) return -1;
     }
 
+    if (st->distinct)
+    {
+        if (rows_push(r, "DISTINCT projected rows") != 0) return -1;
+    }
+
     if (st->has_order)
     {
-        snprintf(line, sizeof(line), "ORDER BY %s %s",
-                 stmt_col_name(st->order_col), st->order_desc ? "DESC" : "ASC");
+        if (st->order_is_agg)
+        {
+            char ol[96];
+            agg_label_parts(st->order_agg_func, st->order_agg_col, ol, sizeof(ol));
+            snprintf(line, sizeof(line), "ORDER BY %s %s", ol,
+                     st->order_desc ? "DESC" : "ASC");
+        }
+        else
+        {
+            snprintf(line, sizeof(line), "ORDER BY %s %s",
+                     stmt_col_name(st->order_col), st->order_desc ? "DESC" : "ASC");
+        }
         if (rows_push(r, line) != 0) return -1;
     }
     if (st->limit > 0)
@@ -579,17 +658,23 @@ char *sql_exec_json(const char *db_path, const char *sql)
         sql_collect_t sc;
         memset(&sc, 0, sizeof(sc));
         sc.st = &st;
-        int rc = exec_query_cb(db_path, &st, t0, sql_collect_row, &sc);
+        stmt_t distinct_scan = st;
+        if (st.distinct && st.limit > 0)
+        {
+            /* 原始行 LIMIT 会让去重后数量不足；排序/扫描全部候选，去重时再截断 */
+            distinct_scan.limit = 0;
+        }
+        int rc = exec_query_cb(db_path, &distinct_scan, t0, sql_collect_row, &sc);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
         if (rc == 1 && st.has_where)
         {
-            free(sc.rows.buf);
+            sql_collect_free(&sc);
             return json_err("未找到该 ID 的行");
         }
         if (rc != 0)
         {
-            free(sc.rows.buf);
+            sql_collect_free(&sc);
             return json_err("查询失败（表不存在 / 索引损坏 / IO 错误）");
         }
         char extra[64];
@@ -607,7 +692,7 @@ char *sql_exec_json(const char *db_path, const char *sql)
                              i > 0 ? "," : "", stmt_col_name(st.proj[i]));
                 if (n < 0 || (size_t)n >= sizeof(cols) - pos)
                 {
-                    free(sc.rows.buf);
+                    sql_collect_free(&sc);
                     return json_err("内存不足");
                 }
                 pos += (size_t)n;
@@ -616,7 +701,7 @@ char *sql_exec_json(const char *db_path, const char *sql)
             cols_json = cols;
         }
         char *out = json_ok_cols(&sc.rows, extra, cols_json);
-        free(sc.rows.buf);
+        sql_collect_free(&sc);
         return (out != NULL) ? out : json_err("内存不足");
     }
     if (st.type == STMT_UPDATE)

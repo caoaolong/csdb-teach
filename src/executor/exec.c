@@ -149,6 +149,57 @@ static const char *text_field(const student_t *r, int idx)
     }
 }
 
+/* SQL LIKE：% 匹配任意长度（含空），_ 匹配一个 UTF-8 字符；其余按字符精确匹配 */
+static size_t utf8_char_len(const char *s)
+{
+    unsigned char c = (unsigned char)*s;
+    if (c < 0x80) return 1;
+    if ((c >> 5) == 0x6) return 2;
+    if ((c >> 4) == 0xE) return 3;
+    if ((c >> 3) == 0x1E) return 4;
+    return 1;
+}
+
+static int like_match(const char *s, const char *pat)
+{
+    if (*pat == '%')
+    {
+        while (pat[1] == '%')
+        {
+            pat++;
+        }
+        pat++;
+        while (*s != '\0')
+        {
+            if (like_match(s, pat))
+            {
+                return 1;
+            }
+            s += utf8_char_len(s);
+        }
+        return like_match(s, pat); /* % 匹配空串 */
+    }
+    if (*pat == '_')
+    {
+        if (*s == '\0')
+        {
+            return 0;
+        }
+        return like_match(s + utf8_char_len(s), pat + 1);
+    }
+    if (*pat == '\0')
+    {
+        return *s == '\0';
+    }
+    size_t ls = utf8_char_len(s);
+    size_t lp = utf8_char_len(pat);
+    if (ls != lp || memcmp(s, pat, ls) != 0)
+    {
+        return 0;
+    }
+    return like_match(s + ls, pat + lp);
+}
+
 static int apply_filter_op(int cmp, filter_op_t op)
 {
     switch (op)
@@ -158,6 +209,7 @@ static int apply_filter_op(int cmp, filter_op_t op)
     case FILT_GE: return cmp >= 0;
     case FILT_LT: return cmp < 0;
     case FILT_LE: return cmp <= 0;
+    case FILT_LIKE: return 0; /* LIKE 在 pred_match_value 中单独处理 */
     }
     return 0;
 }
@@ -167,6 +219,10 @@ static int apply_filter_op(int cmp, filter_op_t op)
 static int pred_match_value(const student_t *r, int idx, filter_op_t op,
                             int64_t ival, const char *sval)
 {
+    if (op == FILT_LIKE)
+    {
+        return like_match(text_field(r, idx), sval);
+    }
     if (idx == 0 || idx == 4 || idx == 8)
     {
         int64_t v = idx == 0 ? r->id : (idx == 4 ? r->age : r->score);
@@ -815,6 +871,59 @@ static void agg_ctx_init(agg_ctx_t *c, const stmt_t *st)
     }
 }
 
+static int agg_find_metric(const agg_ctx_t *c, int func, int col)
+{
+    for (int i = 0; i < c->n; i++)
+    {
+        if (c->a[i].func == func && c->a[i].col == col)
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static double agg_metric_num(const agg_acc_t *a, int func)
+{
+    switch (func)
+    {
+    case AGG_COUNT: return (double)a->n;
+    case AGG_SUM:   return (double)a->sum;
+    case AGG_AVG:   return a->n > 0 ? (double)a->sum / (double)a->n : 0.0;
+    case AGG_MIN:
+    case AGG_MAX:   return (double)((func == AGG_MIN) ? a->imin : a->imax);
+    default:        return 0.0;
+    }
+}
+
+/* 分组输出记录：CSV 行 + 排序键 */
+typedef struct
+{
+    char csv[2048];
+    int sort_str;
+    double num;
+    char str[256];
+} group_rec_t;
+
+static int g_group_desc;
+static int g_group_sort_str;
+
+static int cmp_group_rec(const void *pa, const void *pb)
+{
+    const group_rec_t *a = (const group_rec_t *)pa;
+    const group_rec_t *b = (const group_rec_t *)pb;
+    int c;
+    if (g_group_sort_str)
+    {
+        c = strcmp(a->str, b->str);
+    }
+    else
+    {
+        c = (a->num > b->num) - (a->num < b->num);
+    }
+    return g_group_desc ? -c : c;
+}
+
 int exec_aggregate_cb(const char *db_path, const stmt_t *st, struct timespec t0,
                       exec_csv_row_cb cb, void *ctx)
 {
@@ -847,13 +956,23 @@ int exec_aggregate_cb(const char *db_path, const stmt_t *st, struct timespec t0,
 
     if (st->has_group)
     {
-        /* 按分组键排序后连续分段；ORDER BY 仅允许分组列（parser 已校验） */
+        /* 先按分组键排序连续分段，计算全部组并过滤 HAVING，再按最终排序键排序、LIMIT */
         g_order_idx = st->group_col;
-        g_order_desc = st->has_order ? st->order_desc : 0;
+        g_order_desc = 0;
         if (vec.n > 1)
         {
             qsort(vec.v, vec.n, sizeof(vec.v[0]), cmp_student_order);
         }
+
+        size_t cap_groups = vec.n > 0 ? vec.n : 1;
+        group_rec_t *groups = calloc(cap_groups, sizeof(group_rec_t));
+        if (groups == NULL)
+        {
+            free(vec.v);
+            return -1;
+        }
+        size_t ngroups = 0;
+
         for (size_t i = 0; i < vec.n; )
         {
             size_t j = i + 1;
@@ -868,23 +987,81 @@ int exec_aggregate_cb(const char *db_path, const stmt_t *st, struct timespec t0,
             {
                 agg_accum_row(&vec.v[k], &c);
             }
-            if (agg_having_ok(&c, st) &&
-                (st->limit <= 0 || emitted < st->limit))
+            if (agg_having_ok(&c, st))
             {
-                if (agg_format_row(st, &c, &vec.v[i], line, sizeof(line)) != 0 ||
-                    (cb != NULL && cb(line, ctx) != 0))
+                group_rec_t *r = &groups[ngroups];
+                memset(r, 0, sizeof(*r));
+                if (agg_format_row(st, &c, &vec.v[i], r->csv, sizeof(r->csv)) != 0)
                 {
+                    free(groups);
                     free(vec.v);
                     return -2;
                 }
-                emitted++;
+
+                if (st->has_order && st->order_is_agg)
+                {
+                    int mi = agg_find_metric(&c, st->order_agg_func, st->order_agg_col);
+                    const agg_acc_t *m = (mi >= 0) ? &c.a[mi] : NULL;
+                    int text_metric = m != NULL &&
+                                      (m->func == AGG_MIN || m->func == AGG_MAX) &&
+                                      !agg_col_is_int(m->col);
+                    r->sort_str = text_metric;
+                    if (text_metric)
+                    {
+                        snprintf(r->str, sizeof(r->str), "%s",
+                                 m->func == AGG_MIN ? m->smin : m->smax);
+                    }
+                    else if (m != NULL)
+                    {
+                        r->num = agg_metric_num(m, m->func);
+                    }
+                }
+                else if (agg_col_is_int(st->group_col))
+                {
+                    r->num = agg_int_field(&vec.v[i], st->group_col);
+                }
+                else
+                {
+                    r->sort_str = 1;
+                    snprintf(r->str, sizeof(r->str), "%s",
+                             text_field(&vec.v[i], st->group_col));
+                }
+                ngroups++;
             }
             i = j;
-            if (st->limit > 0 && emitted >= st->limit)
+        }
+
+        g_group_desc = st->has_order ? st->order_desc : 0;
+        g_group_sort_str = 0;
+        for (size_t i = 0; i < ngroups; i++)
+        {
+            if (groups[i].sort_str)
             {
+                g_group_sort_str = 1;
                 break;
             }
         }
+        if (ngroups > 1)
+        {
+            qsort(groups, ngroups, sizeof(groups[0]), cmp_group_rec);
+        }
+
+        int limit = st->limit > 0 ? st->limit : 0;
+        for (size_t i = 0; i < ngroups; i++)
+        {
+            if (limit > 0 && emitted >= limit)
+            {
+                break;
+            }
+            if (cb != NULL && cb(groups[i].csv, ctx) != 0)
+            {
+                free(groups);
+                free(vec.v);
+                return -2;
+            }
+            emitted++;
+        }
+        free(groups);
     }
     else
     {

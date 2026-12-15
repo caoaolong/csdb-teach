@@ -28,7 +28,8 @@ typedef enum
     FILT_GT,
     FILT_GE,
     FILT_LT,
-    FILT_LE
+    FILT_LE,
+    FILT_LIKE
 } filter_op_t;
 
 /* 第二谓词（AND 复合条件用） */
@@ -83,6 +84,7 @@ typedef struct
     int proj[11];             /* 列投影下标（COLS 序）；nproj=0 表示 * */
     int nproj;
     int explain;              /* 1=EXPLAIN：只生成执行计划，不真正执行 */
+    int distinct;             /* 1=SELECT DISTINCT（按投影结果去重） */
     int is_aggregate;         /* 1=SELECT 列表含聚合（可能同时有分组列） */
     int nagg;                 /* 聚合项个数 */
     agg_func_t agg_func[11];  /* 每项聚合函数 */
@@ -96,6 +98,9 @@ typedef struct
     int has_order;            /* ORDER BY 是否存在 */
     int order_col;            /* ORDER BY 列下标 */
     int order_desc;           /* 1=DESC，0=ASC */
+    int order_is_agg;         /* 1=ORDER BY 聚合表达式（分组查询） */
+    int order_agg_func;       /* order_is_agg 时的 agg_func_t */
+    int order_agg_col;        /* 聚合参数列；-1 = COUNT(*) */
     char table[32];           /* 目标表名；空串表示默认表 students */
     int is_filter;            /* STMT_QUERY：1=非 id 列过滤（扫描谓词） */
     int filter_col;           /* 过滤列下标 */

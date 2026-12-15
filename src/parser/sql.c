@@ -274,12 +274,18 @@ static int parse_pred2(lexer_t *lx, stmt_t *out)
     else if (lx->kind == T_GT) op = FILT_GT;
     else if (lx->kind == T_LE) op = FILT_LE;
     else if (lx->kind == T_LT) op = FILT_LT;
+    else if (lx->kind == T_IDENT && kw_is(lx->text, "like")) op = FILT_LIKE;
     else
     {
-        fprintf(stderr, "SQL 错误：第二个条件只支持 = / >= / > / <= / <\n");
+        fprintf(stderr, "SQL 错误：第二个条件只支持 = / >= / > / <= / < / LIKE\n");
         return 1;
     }
     lex_next(lx);
+    if (op == FILT_LIKE && stmt_col_is_int(idx))
+    {
+        fprintf(stderr, "SQL 错误：LIKE 只支持文本列\n");
+        return 1;
+    }
     out->has_pred2 = 1;
     out->or_flag = is_or;
     out->pred2.col = idx;
@@ -324,18 +330,62 @@ static int parse_order_tail(lexer_t *lx, stmt_t *out)
     lex_next(lx);
     if (lx->kind != T_IDENT)
     {
-        fprintf(stderr, "SQL 错误：ORDER BY 后需要列名\n");
+        fprintf(stderr, "SQL 错误：ORDER BY 后需要列名或聚合函数\n");
         return 1;
     }
-    int idx = stmt_col_index(lx->text);
-    if (idx < 0)
-    {
-        fprintf(stderr, "SQL 错误：ORDER BY 未知列 %s\n", lx->text);
-        return 1;
-    }
-    lex_next(lx);
+    agg_func_t oaf = agg_keyword(lx->text);
     out->has_order = 1;
-    out->order_col = idx;
+    if (oaf != AGG_NONE)
+    {
+        /* ORDER BY COUNT(*) / AVG(score) ...（分组聚合排序） */
+        lex_next(lx); /* 函数名 */
+        if (lx->kind != T_LPAREN)
+        {
+            fprintf(stderr, "SQL 错误：ORDER BY 聚合后需要 (\n");
+            return 1;
+        }
+        lex_next(lx);
+        int ocol = -1;
+        if (oaf == AGG_COUNT && lx->kind == T_STAR)
+        {
+            lex_next(lx);
+        }
+        else
+        {
+            if (lx->kind != T_IDENT)
+            {
+                fprintf(stderr, "SQL 错误：ORDER BY 聚合需要列参数\n");
+                return 1;
+            }
+            ocol = stmt_col_index(lx->text);
+            if (ocol < 0)
+            {
+                fprintf(stderr, "SQL 错误：ORDER BY 未知列 %s\n", lx->text);
+                return 1;
+            }
+            lex_next(lx);
+        }
+        if (lx->kind != T_RPAREN)
+        {
+            fprintf(stderr, "SQL 错误：ORDER BY 聚合缺少 )\n");
+            return 1;
+        }
+        lex_next(lx);
+        out->order_is_agg = 1;
+        out->order_agg_func = (int)oaf;
+        out->order_agg_col = ocol;
+    }
+    else
+    {
+        int idx = stmt_col_index(lx->text);
+        if (idx < 0)
+        {
+            fprintf(stderr, "SQL 错误：ORDER BY 未知列 %s\n", lx->text);
+            return 1;
+        }
+        lex_next(lx);
+        out->order_col = idx;
+    }
     out->order_desc = 0;
     if (lx->kind == T_IDENT && kw_is(lx->text, "desc"))
     {
@@ -494,8 +544,14 @@ static int parse_group_having_tail(lexer_t *lx, stmt_t *out)
 
 static int parse_select(lexer_t *lx, stmt_t *out)
 {
-    /* SELECT (*|列清单|聚合清单) FROM students ... */
+    /* SELECT [DISTINCT] (*|列清单|聚合清单) FROM students ... */
     lex_next(lx);
+    int distinct = 0;
+    if (lx->kind == T_IDENT && kw_is(lx->text, "distinct"))
+    {
+        distinct = 1;
+        lex_next(lx);
+    }
     int proj[11];
     int nproj = 0;
     int agg_fn[11];
@@ -670,12 +726,18 @@ static int parse_select(lexer_t *lx, stmt_t *out)
         else if (lx->kind == T_GT) fop = FILT_GT;
         else if (lx->kind == T_LE) fop = FILT_LE;
         else if (lx->kind == T_LT) fop = FILT_LT;
+        else if (lx->kind == T_IDENT && kw_is(lx->text, "like")) fop = FILT_LIKE;
         else
         {
-            fprintf(stderr, "SQL 错误：非 id 列只支持 = / >= / > / <= / <\n");
+            fprintf(stderr, "SQL 错误：非 id 列只支持 = / >= / > / <= / < / LIKE\n");
             return 1;
         }
         lex_next(lx);
+        if (fop == FILT_LIKE && stmt_col_is_int(fidx))
+        {
+            fprintf(stderr, "SQL 错误：LIKE 只支持文本列\n");
+            return 1;
+        }
         rc = stmt_parse_query_all(out);
         if (rc != 0)
         {
@@ -821,9 +883,9 @@ tail:
                 return 1;
             }
         }
-        if (out->has_order && out->order_col != out->group_col)
+        if (out->has_order && !out->order_is_agg && out->order_col != out->group_col)
         {
-            fprintf(stderr, "SQL 错误：分组查询暂只支持按 GROUP BY 列排序\n");
+            fprintf(stderr, "SQL 错误：分组查询只支持按 GROUP BY 列或 SELECT 中的聚合排序\n");
             return 1;
         }
     }
@@ -837,11 +899,39 @@ tail:
         fprintf(stderr, "SQL 错误：无 GROUP BY 的聚合只输出一行，不支持 ORDER BY\n");
         return 1;
     }
+    if (out->order_is_agg)
+    {
+        if (!out->has_group)
+        {
+            fprintf(stderr, "SQL 错误：聚合排序需要配合 GROUP BY\n");
+            return 1;
+        }
+        int found = 0;
+        for (int i = 0; i < nagg; i++)
+        {
+            if (agg_fn[i] == out->order_agg_func && agg_arg[i] == out->order_agg_col)
+            {
+                found = 1;
+                break;
+            }
+        }
+        if (!found)
+        {
+            fprintf(stderr, "SQL 错误：ORDER BY 的聚合表达式需要出现在 SELECT 列表中\n");
+            return 1;
+        }
+    }
+    if (distinct && (nagg > 0 || out->has_group))
+    {
+        fprintf(stderr, "SQL 错误：DISTINCT 不能与聚合/GROUP BY 一起使用（分组本身已去重）\n");
+        return 1;
+    }
     if (parse_limit_tail(lx, &limit) != 0)
     {
         return 1;
     }
     out->limit = limit;
+    out->distinct = distinct;
     if (nproj > 0)
     {
         memcpy(out->proj, proj, sizeof(int) * (size_t)nproj);

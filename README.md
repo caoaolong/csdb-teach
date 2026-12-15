@@ -110,9 +110,9 @@ curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -
 
 | 语句 | 支持范围 |
 | ---- | ---- |
-| `SELECT` | `SELECT 列清单\|* FROM 表 [WHERE …] [ORDER BY 列 [DESC]] [LIMIT n]`；`WHERE` 支持 `id = / BETWEEN / >= > <= <`，非 id 列支持 `= >= > <= <`（走扫描，不支持 `BETWEEN`）；最多两个谓词，用 `AND` / `OR` 连接 |
-| 聚合 | `SELECT COUNT(*\|列)、SUM/AVG(数值列)、MIN/MAX(任意列) …`，可多个并列，可带上述 `WHERE`；配合 `GROUP BY 单列` 时每组一行，选择列只能是分组列或聚合，可用 `HAVING 聚合 比较符 值` 过滤分组，分组结果可按分组列 `ORDER BY` 并 `LIMIT`；无 `GROUP BY` 时结果固定单行，空集 `COUNT=0`、其余为 `NULL`（空字段） |
-| `EXPLAIN` | `EXPLAIN SELECT …` 返回计划行：访问路径（主键点查/范围、过滤扫描、全表扫描）、`AND/OR` 谓词、`GROUP BY/HAVING`、投影/聚合、排序与 `LIMIT`；不真正执行查询 |
+| `SELECT` | `SELECT [DISTINCT] 列清单\|* FROM 表 [WHERE …] [ORDER BY 列 [DESC]] [LIMIT n]`；`WHERE` 支持 `id = / BETWEEN / >= > <= <`，非 id 列支持 `= >= > <= <` 与文本列 `LIKE`（`%` 匹配任意串、`_` 匹配单个 UTF-8 字符，均走扫描，不支持 `BETWEEN`）；最多两个谓词，用 `AND` / `OR` 连接。`DISTINCT` 按最终投影行去重，可与普通 `ORDER BY/LIMIT` 组合，不支持与聚合/GROUP BY 同用 |
+| 聚合 | `SELECT COUNT(*\|列)、SUM/AVG(数值列)、MIN/MAX(任意列) …`，可多个并列，可带上述 `WHERE`；配合 `GROUP BY 单列` 时每组一行，选择列只能是分组列或聚合，可用 `HAVING 聚合 比较符 值` 过滤分组；分组结果可按分组键或 SELECT 中出现的聚合表达式 `ORDER BY`，排序完成后再 `LIMIT`；无 `GROUP BY` 时结果固定单行，空集 `COUNT=0`、其余为 `NULL`（空字段） |
+| `EXPLAIN` | `EXPLAIN SELECT …` 返回计划行：访问路径（主键点查/范围、过滤扫描、全表扫描）、`AND/OR` 谓词、`GROUP BY/HAVING`、`DISTINCT`、投影/聚合、排序与 `LIMIT`；不真正执行查询 |
 | `INSERT` | `INSERT INTO 表 VALUES (11 个值)`，必须给全 11 列 |
 | `UPDATE` | `UPDATE 表 SET 单列 = 值 WHERE id = N`（一次只能改一列） |
 | `DELETE` | `DELETE FROM 表 WHERE id = N`（按 id 删除，槽位回收进空闲链） |
@@ -154,11 +154,11 @@ page 0        32B 页头 + 40B 库头（CSDBD004 / version=4 / 表数 / 目录�
 ## 测试
 
 ```powershell
-# 全链路回归：构建 + 小库导入 + 起服务 + SQL/GraphQL + fm 校验（70 例）
+# 全链路回归：构建 + 小库导入 + 起服务 + SQL/GraphQL + fm 校验（142 例）
 powershell -ExecutionPolicy Bypass -File scripts\regress.ps1 -Port 18093
 ```
 
-覆盖：范围查询与比较符、投影/排序/LIMIT、AND/OR 组合、DDL（建表/删表/隔离/DESCRIBE）、CRUD、GraphQL 单表与多表、fm 元数据与下探、B+ 树借条与合并、页校验和损坏拒绝。
+覆盖：范围查询与比较符、`LIKE`、`DISTINCT`、投影/排序/LIMIT、`AND/OR` 组合、聚合/GROUP BY/HAVING/聚合排序、事务回滚与崩溃恢复、DDL（建表/删表/隔离/DESCRIBE）、CRUD、GraphQL 单表与多表、fm 元数据与下探、B+ 树借条与合并、页校验和损坏拒绝。
 
 工具自带单元测试：
 
@@ -173,19 +173,20 @@ cd tools/csdb-gd && npm test
 - **事务是单版本、单事务的**：同一时刻只允许一个活动事务，没有锁和并发控制；mongoose 单线程串行处理请求，多连接同时写会收到“已有活动事务”错误。没有隔离级别、保存点和语句级回滚——事务内某条写语句发生 IO/索引硬错误时，整个事务自动回滚（“未找到 id”“id 重复”这类业务错误不会改动数据，事务保留）。
 - **DDL 不支持事务**：`CREATE/DROP TABLE` 必须在事务外执行；`CREATE TABLE` 只建表名，所有表共用 280B/11 列结构。
 - **没有并发控制**：没有页锁/行锁/MVCC，多客户端并发写没有隔离保证。
-- **只索引主键**：非 id 列过滤走全表扫描；没有二级索引、JOIN、子查询。聚合支持 `GROUP BY` 单列与 `HAVING` 聚合谓词，但不支持多列分组、`GROUP BY` 表达式、`ROLLUP`、`DISTINCT`、聚合内 `ORDER BY`；分组排序只能按分组列。`AVG` 保留两位小数，整数 `SUM` 可能溢出。
+- **只索引主键**：非 id 列过滤走全表扫描；没有二级索引、JOIN、子查询。聚合支持 `GROUP BY` 单列、`HAVING` 聚合谓词，以及按分组键或 SELECT 聚合值排序；暂不支持多列分组、`GROUP BY` 表达式、`ROLLUP`、`DISTINCT` 与聚合/GROUP BY 混用，也不能按未出现在 SELECT 中的聚合排序。`LIKE` 不支持 `ESCAPE` 和字符集排序规则；`AVG` 保留两位小数，整数 `SUM` 可能溢出。
 - **表结构固定**：行宽 280B、11 列；文本列定长，超长截断。
 - **单文件单库**：一个 `.csdb` 就是一个库，最多 32 张表，没有用户/权限/鉴权。
 - 磁盘格式按小端写死；换大端机器需要 C 端和 csdb-fm 一起改。
 
 ## 下一步
 
-- 查询层：两表 JOIN（嵌套循环起步）、多列 `GROUP BY` 与聚合排序，或非 id 列二级索引 + 优化器选索引。
+- 查询层：两表 JOIN（嵌套循环起步）、条件 UPDATE/DELETE，或非 id 列二级索引 + 优化器选索引；继续补 SQL 时可考虑 `IN`、多列 `GROUP BY` 与聚合别名排序。
 - 并发控制：在现有页前像/WAL 上加页级锁或 2PL，支持多事务与隔离级别（需先引入连接/线程模型）。
 
 ## 版本
 
-- **v4.3**（当前）：`GROUP BY` 单列分组与 `HAVING` 聚合过滤，分组列/聚合可按任意顺序出现在 SELECT，支持分组键排序与 `LIMIT`；`EXPLAIN` 展示分组与 HAVING；回归 129 例。
+- **v4.4**（当前）：查询表达力补全——文本列 `LIKE`（`%`/`_`，UTF-8 字符级通配）、`SELECT DISTINCT` 投影去重（含与 `ORDER BY/LIMIT` 组合的正确截断顺序）、分组结果按 SELECT 中的聚合表达式排序；`EXPLAIN` 展示对应节点；回归 142 例。
+- **v4.3**：`GROUP BY` 单列分组与 `HAVING` 聚合过滤，分组列/聚合可按任意顺序出现在 SELECT，支持分组键排序与 `LIMIT`；`EXPLAIN` 展示分组与 HAVING；回归 129 例。
 - **v4.2**：`EXPLAIN` 执行计划与无分组聚合 `COUNT/SUM/AVG/MIN/MAX`；聚合可复用现有 WHERE/范围/AND-OR 扫描路径，空集返回 `0/NULL`；回归 106 例。
 - **v4.1**：事务 `BEGIN/COMMIT/ROLLBACK`，页级 UNDO 前像 + 崩溃未提交事务自动撤销，事务内新页回滚截断；回归 91 例。
 - **v4.0**：多表目录 + 每表表块 + 索引内嵌，SQL DDL/CRUD/排序/投影/范围，GraphQL 单表与多表，WAL 恢复，页校验和。
