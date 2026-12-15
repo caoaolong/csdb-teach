@@ -166,6 +166,123 @@ try {
     $f = Write-Case 'gone.json' '{"sql":"SELECT * FROM students WHERE id = 4"}'
     Assert-Case 'sql-delete-gone' (Post-Json '/sql' $f) '"ok":0'
 
+    # 事务：运行时 ROLLBACK / COMMIT
+    $f = Write-Case 'txn-begin.json' '{"sql":"BEGIN"}'
+    Assert-Case 'txn-begin' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'txn-nested.json' '{"sql":"BEGIN"}'
+    Assert-Case 'txn-nested-begin-rejected' (Post-Json '/sql' $f) '"ok":0'
+
+    $txnIns = @'
+{"sql":"INSERT INTO students VALUES (10, 'S010', 'tx', '1', 20, 'm', 'g', 'c', 60, 'e10@x.com', '13800000010')"}
+'@
+    $f = Write-Case 'txn-ins10.json' $txnIns
+    Assert-Case 'txn-insert-in-open' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'txn-rb.json' '{"sql":"ROLLBACK"}'
+    Assert-Case 'txn-rollback' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'txn-ins10-gone.json' '{"sql":"SELECT * FROM students WHERE id = 10"}'
+    Assert-Case 'txn-rollback-insert' (Post-Json '/sql' $f) '"ok":0'
+
+    $f = Write-Case 'txn-upd-b.json' '{"sql":"BEGIN"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'txn-upd.json' '{"sql":"UPDATE students SET score = 55 WHERE id = 1"}'
+    Assert-Case 'txn-update-in-open' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'txn-upd-rb.json' '{"sql":"ROLLBACK"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'txn-upd-verify.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'txn-rollback-update' (Post-Json '/sql' $f) '"rows":["1,89"]'
+
+    $f = Write-Case 'txn-del-b.json' '{"sql":"BEGIN"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'txn-del.json' '{"sql":"DELETE FROM students WHERE id = 2"}'
+    Assert-Case 'txn-delete-in-open' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'txn-del-rb.json' '{"sql":"ROLLBACK"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'txn-del-verify.json' '{"sql":"SELECT id FROM students WHERE id = 2"}'
+    Assert-Case 'txn-rollback-delete' (Post-Json '/sql' $f) '"count":1'
+
+    $f = Write-Case 'txn-cins-b.json' '{"sql":"BEGIN"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'txn-cins.json' @'
+{"sql":"INSERT INTO students VALUES (11, 'S011', 'cm', '1', 20, 'm', 'g', 'c', 61, 'e11@x.com', '13800000011')"}
+'@
+    Assert-Case 'txn-commit-insert-exec' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'txn-commit.json' '{"sql":"COMMIT"}'
+    Assert-Case 'txn-commit' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'txn-cins-verify.json' '{"sql":"SELECT id FROM students WHERE id = 11"}'
+    Assert-Case 'txn-commit-insert' (Post-Json '/sql' $f) '"count":1'
+    $f = Write-Case 'txn-cins-clean.json' '{"sql":"DELETE FROM students WHERE id = 11"}'
+    Post-Json '/sql' $f | Out-Null
+
+    $f = Write-Case 'txn-cupd-b.json' '{"sql":"BEGIN"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'txn-cupd.json' '{"sql":"UPDATE students SET score = 71 WHERE id = 3"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'txn-cupd-c.json' '{"sql":"COMMIT"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'txn-cupd-verify.json' '{"sql":"SELECT id,score FROM students WHERE id = 3"}'
+    Assert-Case 'txn-commit-update' (Post-Json '/sql' $f) '"rows":["3,71"]'
+    $f = Write-Case 'txn-cupd-back.json' '{"sql":"UPDATE students SET score = 70 WHERE id = 3"}'
+    Post-Json '/sql' $f | Out-Null
+
+    # 无活动事务时 COMMIT/ROLLBACK 报错；事务内禁止 DDL
+    $f = Write-Case 'txn-noop-commit.json' '{"sql":"COMMIT"}'
+    Assert-Case 'txn-commit-without-begin' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'txn-ddl-b.json' '{"sql":"BEGIN"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'txn-ddl.json' '{"sql":"CREATE TABLE txn_ddl_forbidden"}'
+    Assert-Case 'txn-ddl-rejected' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'txn-ddl-rb.json' '{"sql":"ROLLBACK"}'
+    Post-Json '/sql' $f | Out-Null
+
+    # 事务内插入撑出新数据页/索引页后整体回滚：行数与文件页数都应回到事务前
+    # （DROP TABLE 只回收页不缩文件，起始页数取决于此前 DDL 历史，需动态取）
+    $growBefore = node (Join-Path $root 'tools\csdb-fm\dist\cli.js') --meta $db | Out-String
+    $beforePages = [regex]::Match($growBefore, 'pages=(\d+)').Groups[1].Value
+    if (-not $beforePages) { throw '无法解析事务前页数' }
+    $f = Write-Case 'txn-grow-b.json' '{"sql":"BEGIN"}'
+    Post-Json '/sql' $f | Out-Null
+    $growFile = Join-Path $tmp 'txn-grow.json'
+    for ($id = 400; $id -lt 412; $id++) {
+        $growSql = '{"sql":"INSERT INTO students VALUES (' + $id + ', ''S' + $id + ''', ''g'', ''1'', 20, ''m'', ''g'', ''c'', 60, ''g' + $id + '@x.com'', ''1'')"}'
+        Set-Content -Path $growFile -Encoding Ascii -Value $growSql
+        $r = Post-Json '/sql' $growFile
+        if ($r -notlike '*"ok":1*') { throw "txn-grow insert id=$id 失败: $r" }
+    }
+    $script:passed++
+    Write-Host 'PASS [txn-grow-insert-loop]'
+    $f = Write-Case 'txn-grow-rb.json' '{"sql":"ROLLBACK"}'
+    Assert-Case 'txn-grow-rollback' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'txn-grow-count.json' '{"sql":"SELECT * FROM students"}'
+    Assert-Case 'txn-grow-count-restored' (Post-Json '/sql' $f) '"count":3'
+    $txnMeta = node (Join-Path $root 'tools\csdb-fm\dist\cli.js') --meta $db | Out-String
+    Assert-Case 'txn-grow-pages-truncated' $txnMeta "pages=$beforePages"
+
+    # 崩溃恢复：未 COMMIT 的 update+insert 在强杀进程后，重启自动撤销
+    $f = Write-Case 'txn-crash-b.json' '{"sql":"BEGIN"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'txn-crash-upd.json' '{"sql":"UPDATE students SET score = 41 WHERE id = 3"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'txn-crash-ins.json' @'
+{"sql":"INSERT INTO students VALUES (12, 'S012', 'crash', '1', 20, 'm', 'g', 'c', 60, 'e12@x.com', '13800000012')"}
+'@
+    Post-Json '/sql' $f | Out-Null
+    Stop-Process -Id $proc.Id -Force
+    $proc = $null
+    Start-Sleep -Seconds 1
+    $proc = Start-Process -FilePath $exe -ArgumentList "`"$db`" --serve $Port" `
+        -RedirectStandardOutput $slog -RedirectStandardError $serr -PassThru
+    $healthy = $false
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 500
+        $h = curl.exe -s "http://127.0.0.1:$Port/health" 2>$null
+        if ($h -like '*"ok":1*') { $healthy = $true; break }
+    }
+    if (-not $healthy) { throw 'txn-crash 恢复后服务未就绪' }
+    $f = Write-Case 'txn-crash-upd-verify.json' '{"sql":"SELECT id,score FROM students WHERE id = 3"}'
+    Assert-Case 'txn-crash-update-undone' (Post-Json '/sql' $f) '"rows":["3,70"]'
+    $f = Write-Case 'txn-crash-ins-verify.json' '{"sql":"SELECT * FROM students WHERE id = 12"}'
+    Assert-Case 'txn-crash-insert-undone' (Post-Json '/sql' $f) '"ok":0'
+
     # GraphQL 查询/变量/变更
     $f = Write-Case 'gq-point.json' '{"query":"{ student(id: 2) { id name score } }"}'
     Assert-Case 'gql-student' (Post-Json '/graphql' $f) '"id":2'

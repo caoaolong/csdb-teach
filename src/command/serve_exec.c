@@ -13,6 +13,7 @@
 #include "serve.h"
 #include "sql.h"
 #include "stmt.h"
+#include "txn.h"
 #include "wal.h"
 
 typedef struct
@@ -238,15 +239,62 @@ static char *json_err(const char *msg)
 
 char *sql_exec_json(const char *db_path, const char *sql)
 {
-    if (wal_recover(db_path) != 0)
-    {
-        return json_err("WAL 恢复失败");
-    }
+    /* 恢复只在进程启动（main）做一次；请求中重放会打断活动事务 */
     stmt_t st;
     memset(&st, 0, sizeof(st));
     if (sql_parse(sql, &st) != 0)
     {
-        return json_err("SQL 解析失败（只支持 SELECT [列|*] [WHERE …] [ORDER BY 列] [LIMIT] / INSERT / UPDATE / DELETE / SHOW / CREATE TABLE / DROP TABLE / DESCRIBE）");
+        return json_err("SQL 解析失败（支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/DESCRIBE/BEGIN/COMMIT/ROLLBACK）");
+    }
+
+    /* 事务控制语句 */
+    if (st.type == STMT_BEGIN || st.type == STMT_COMMIT || st.type == STMT_ROLLBACK)
+    {
+        rows_t r;
+        memset(&r, 0, sizeof(r));
+        if (st.type == STMT_BEGIN)
+        {
+            int rc = txn_begin(db_path);
+            if (rc == 1)
+            {
+                return json_err("已有活动事务，请先 COMMIT 或 ROLLBACK");
+            }
+            if (rc != 0)
+            {
+                return json_err("开启事务失败（检查 WAL/磁盘权限）");
+            }
+            return json_ok(&r, "事务已开始");
+        }
+        if (st.type == STMT_COMMIT)
+        {
+            int rc = txn_commit(db_path);
+            if (rc == 1)
+            {
+                return json_err("没有活动事务");
+            }
+            if (rc != 0)
+            {
+                return json_err("提交失败（COMMIT 日志未写成功，事务仍可 ROLLBACK）");
+            }
+            return json_ok(&r, "已提交");
+        }
+        int rc = txn_rollback(db_path);
+        if (rc == 1)
+        {
+            return json_err("没有活动事务");
+        }
+        if (rc != 0)
+        {
+            return json_err("回滚过程中出现 IO 错误，重启后会按 WAL 撤销前像恢复");
+        }
+        return json_ok(&r, "已回滚");
+    }
+
+    /* DDL 涉及目录页/文件增长，教学版不允许混在 DML 事务里 */
+    if (txn_active() &&
+        (st.type == STMT_CREATE_TABLE || st.type == STMT_DROP_TABLE))
+    {
+        return json_err("事务内不支持 CREATE/DROP TABLE，请先 COMMIT 或 ROLLBACK");
     }
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -307,6 +355,11 @@ char *sql_exec_json(const char *db_path, const char *sql)
         }
         if (rc != 0)
         {
+            if (txn_active())
+            {
+                txn_rollback(db_path);
+                return json_err("更新失败，事务已回滚");
+            }
             return json_err("更新失败");
         }
         rows_t r;
@@ -322,6 +375,11 @@ char *sql_exec_json(const char *db_path, const char *sql)
         }
         if (rc != 0)
         {
+            if (txn_active())
+            {
+                txn_rollback(db_path);
+                return json_err("删除失败，事务已回滚");
+            }
             return json_err("删除失败");
         }
         rows_t r;
@@ -339,6 +397,11 @@ char *sql_exec_json(const char *db_path, const char *sql)
         }
         if (rc != 0)
         {
+            if (txn_active())
+            {
+                txn_rollback(db_path);
+                return json_err("插入失败，事务已回滚");
+            }
             return json_err("插入失败");
         }
         rows_t r;
@@ -749,10 +812,7 @@ static void apply_table(stmt_t *st, const gql_req_t *req)
 
 char *graphql_exec_json(const char *db_path, const char *query, const char *vars_json)
 {
-    if (wal_recover(db_path) != 0)
-    {
-        return gql_error("WAL 恢复失败");
-    }
+    /* 恢复只在进程启动（main）做一次；请求中重放会打断活动事务 */
     gql_pair_t vars[16];
     int nvars = 0;
     if (gql_parse_vars_json(vars_json, vars, &nvars) != 0)

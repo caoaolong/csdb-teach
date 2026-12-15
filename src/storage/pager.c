@@ -8,12 +8,15 @@
 
 #include "engine.h"
 #include "pager.h"
+#include "txn.h"
 
 typedef struct
 {
     int64_t page_no; /* -1 = 空槽 */
     int dirty;
     unsigned char data[PAGE_SIZE];
+    /* 首次载入时的干净镜像：事务第一次标脏时取它做撤销前像 */
+    unsigned char clean[PAGE_SIZE];
 } pager_frame_t;
 
 struct pager
@@ -22,6 +25,7 @@ struct pager
     int writable;
     uint32_t npage;
     int cursor; /* 轮转淘汰游标（CLOCK 简化） */
+    char path[PATH_CAP];
     pager_frame_t frames[PAGER_CACHE_CAP];
 };
 
@@ -140,6 +144,7 @@ pager_t *pager_open(const char *path, int writable)
         return NULL;
     }
     pg->writable = writable ? 1 : 0;
+    snprintf(pg->path, sizeof(pg->path), "%s", path);
     frames_init(pg);
     if (refresh_npage(pg) != 0 || pg->npage < 1)
     {
@@ -164,6 +169,7 @@ pager_t *pager_create(const char *path)
         return NULL;
     }
     pg->writable = 1;
+    snprintf(pg->path, sizeof(pg->path), "%s", path);
     frames_init(pg);
     unsigned char zero[PAGE_SIZE];
     memset(zero, 0, sizeof(zero));
@@ -306,6 +312,7 @@ int pager_get(pager_t *pg, uint32_t page_no, unsigned char **page_out)
         }
         fr->page_no = (int64_t)page_no;
         fr->dirty = 0;
+        memcpy(fr->clean, fr->data, PAGE_SIZE);
     }
     *page_out = fr->data;
     return 0;
@@ -328,8 +335,30 @@ int pager_mark_dirty(pager_t *pg, uint32_t page_no)
     {
         h->frag_bytes = (uint16_t)((IDX_REC_CAP - h->n_slots) * IDX_REC_SIZE);
     }
+    /* 事务内第一次改这页：把载入时的干净镜像交给 undo 日志（模块内去重） */
+    if (txn_capture_page(pg->path, page_no, fr->clean) != 0)
+    {
+        fprintf(stderr, "写撤销日志失败（事务将中止）\n");
+        return -1;
+    }
     fr->dirty = 1;
     return 0;
+}
+
+int pager_restore_page(pager_t *pg, uint32_t page_no, const unsigned char *image)
+{
+    if (pg == NULL || image == NULL || !pg->writable)
+    {
+        return -1;
+    }
+    unsigned char *page = NULL;
+    if (pager_get(pg, page_no, &page) != 0)
+    {
+        return -1;
+    }
+    memcpy(page, image, PAGE_SIZE);
+    /* 还原页自带旧 checksum；flush_frame 会按当前内容重算，这里仅标脏 */
+    return pager_mark_dirty(pg, page_no);
 }
 
 int pager_flush(pager_t *pg)

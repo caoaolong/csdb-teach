@@ -14,6 +14,7 @@
 #include "pager.h"
 #include "record.h"
 #include "stmt.h"
+#include "txn.h"
 #include "wal.h"
 
 /* 打开库并按表名载入该表元数据（表块 → db_header_t 视图） */
@@ -610,7 +611,8 @@ int exec_update(const char *db_path, const stmt_t *st)
         return -2;
     }
     pager_close(pg);
-    if (wal_checkpoint(db_path) != 0)
+    /* 事务内不打 checkpoint：COMMIT/ROLLBACK 时统一封口 */
+    if (!txn_active() && wal_checkpoint(db_path) != 0)
     {
         return -2;
     }
@@ -679,7 +681,8 @@ int exec_delete(const char *db_path, const stmt_t *st)
         return -2;
     }
     pager_close(pg);
-    if (wal_checkpoint(db_path) != 0)
+    /* 事务内不打 checkpoint：COMMIT/ROLLBACK 时统一封口 */
+    if (!txn_active() && wal_checkpoint(db_path) != 0)
     {
         return -2;
     }
@@ -835,7 +838,8 @@ int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
         return -2;
     }
     pager_close(pg);
-    if (wal_checkpoint(db_path) != 0)
+    /* 事务内不打 checkpoint：COMMIT/ROLLBACK 时统一封口 */
+    if (!txn_active() && wal_checkpoint(db_path) != 0)
     {
         return -2;
     }

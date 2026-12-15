@@ -98,6 +98,14 @@ curl -s -X POST http://127.0.0.1:18080/sql \
 
 `/sql` 返回 `{"ok":1,"columns":[...],"rows":["1,张三,95", ...],"count":n}`；失败返回 `{"ok":0,"error":"..."}`。
 
+事务示例（同一服务进程内跨 HTTP 请求保持）：
+
+```bash
+curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -d '{"sql":"BEGIN"}'
+curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -d '{"sql":"UPDATE students SET score = 60 WHERE id = 1"}'
+curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -d '{"sql":"ROLLBACK"}'   # 或 COMMIT
+```
+
 ## SQL 能力边界
 
 | 语句 | 支持范围 |
@@ -109,6 +117,7 @@ curl -s -X POST http://127.0.0.1:18080/sql \
 | `SHOW` | `SHOW DATABASES`（当前文件即一个库）、`SHOW TABLES` |
 | `CREATE / DROP` | `CREATE TABLE 表名`、`DROP TABLE 表名`；表名限字母数字下划线、1–31 字符，单库最多 32 张表 |
 | `DESCRIBE` | `DESCRIBE 表`，返回固定 11 列的类型 |
+| 事务 | `BEGIN`（或 `START TRANSACTION`）、`COMMIT`、`ROLLBACK`；事务内支持 INSERT/UPDATE/DELETE，DDL 需在事务外执行 |
 
 **所有表共用同一套行结构**：280B 定长、11 列学生表字段（`id` 为 bigint 主键）。`CREATE TABLE` 只建表名不建列，这是刻意的教学简化。
 
@@ -137,7 +146,8 @@ page 0        32B 页头 + 40B 库头（CSDBD004 / version=4 / 表数 / 目录�
 
 - 页头 32B：页号、类型、层、条目数、prev/next、整页 FNV-1a 校验和（读页校验，校验失败整页拒绝）。
 - 删除行打墓碑（`id <= 0`），槽位进空闲槽链；`insert` 优先复用空闲槽，再考虑新页。
-- WAL：`<库>.csdb-wal`，redo-only 物理字节日志，写完 `fsync`；进程启动时重放 checkpoint 之后的帧，因此崩溃后能恢复到已落盘的状态。
+- WAL：`<库>.csdb-wal`，物理日志，写完 `fsync`。帧类型包括重做数据（CELL/HEAD/ROW）、CHECKPOINT、事务标记（BEGIN/COMMIT/ABORT）和页级撤销前像（UNDO_PAGE）。
+- 事务模型：单活动事务。事务内每条语句仍即时刷数据页，但不打 CHECKPOINT；页第一次被改前把整页前像写入 UNDO_PAGE。`ROLLBACK` 用前像整页还原并截断事务新页；进程崩溃在 COMMIT 前时，重启恢复自动撤销未提交事务，COMMIT 后的修改重做生效。
 
 ## 测试
 
@@ -158,8 +168,9 @@ cd tools/csdb-gd && npm test
 
 ## 已知限制（教学定位）
 
-- **没有事务**：WAL 只做 redo 恢复，没有 `BEGIN/COMMIT/ROLLBACK`，也没有 undo，做不到语句级回滚和隔离级别。
-- **没有并发控制**：mongoose 单线程事件循环 + 单进程访问库文件，多客户端同时写没有加锁保护。
+- **事务是单版本、单事务的**：同一时刻只允许一个活动事务，没有锁和并发控制；mongoose 单线程串行处理请求，多连接同时写会收到“已有活动事务”错误。没有隔离级别、保存点和语句级回滚——事务内某条写语句发生 IO/索引硬错误时，整个事务自动回滚（“未找到 id”“id 重复”这类业务错误不会改动数据，事务保留）。
+- **DDL 不支持事务**：`CREATE/DROP TABLE` 必须在事务外执行；`CREATE TABLE` 只建表名，所有表共用 280B/11 列结构。
+- **没有并发控制**：没有页锁/行锁/MVCC，多客户端并发写没有隔离保证。
 - **只索引主键**：非 id 列过滤走全表扫描；没有二级索引、JOIN、聚合、GROUP BY、子查询。
 - **表结构固定**：行宽 280B、11 列；文本列定长，超长截断。
 - **单文件单库**：一个 `.csdb` 就是一个库，最多 32 张表，没有用户/权限/鉴权。
@@ -167,11 +178,12 @@ cd tools/csdb-gd && npm test
 
 ## 下一步
 
-- 事务与回滚：WAL 帧带事务号和 before-image，恢复时回退未提交事务，再补页级锁与隔离级别。
+- 并发控制：在现有页前像/WAL 上加页级锁或 2PL，支持多事务与隔离级别。
 - 查询层：`EXPLAIN`（复用 csdb-fm 的代价模型）、非 id 列二级索引、JOIN 与聚合。
 
 ## 版本
 
-- **v4.0**（当前）：多表目录 + 每表表块 + 索引内嵌，SQL DDL/CRUD/排序/投影/范围，GraphQL 单表与多表，WAL 恢复，页校验和，70 例回归全通过。
+- **v4.1**（当前）：事务 `BEGIN/COMMIT/ROLLBACK`，页级 UNDO 前像 + 崩溃未提交事务自动撤销，事务内新页回滚截断；回归 91 例。
+- **v4.0**：多表目录 + 每表表块 + 索引内嵌，SQL DDL/CRUD/排序/投影/范围，GraphQL 单表与多表，WAL 恢复，页校验和。
 - v3：单表，`.csdb` 内嵌索引，`CSDBD003`（已不兼容，需重新 import）。
 - 更早：`.dbd` 数据 + `.dbi` 独立索引文件（已移除）。

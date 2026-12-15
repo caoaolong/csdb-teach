@@ -15,7 +15,10 @@ typedef enum
     STMT_SHOW_TABLES,
     STMT_CREATE_TABLE,
     STMT_DROP_TABLE,
-    STMT_DESCRIBE
+    STMT_DESCRIBE,
+    STMT_BEGIN,
+    STMT_COMMIT,
+    STMT_ROLLBACK
 } stmt_type_t;
 
 /* 过滤比较符（非 id 列 WHERE 用） */

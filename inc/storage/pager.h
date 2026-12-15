@@ -36,6 +36,9 @@ int pager_grow(pager_t *pg, uint32_t *page_out);
 /* 初始化一页的页头（类型 / 层级），页体清零并标脏 */
 int pager_init_page(pager_t *pg, uint32_t page_no, uint16_t type, uint16_t level);
 
+/* 用整页镜像覆盖缓存页并标脏（事务回滚还原用；校验和在 flush 时重算） */
+int pager_restore_page(pager_t *pg, uint32_t page_no, const unsigned char *image);
+
 uint32_t pager_npage(const pager_t *pg);
 
 /* 按绝对偏移读写（行不跨页时 len 落在单页内） */

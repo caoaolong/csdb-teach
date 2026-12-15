@@ -860,9 +860,50 @@ int sql_parse(const char *sql, stmt_t *out)
     {
         rc = parse_describe(&lx, out);
     }
+    else if (kw_is(lx.text, "begin") || kw_is(lx.text, "commit") ||
+             kw_is(lx.text, "rollback") || kw_is(lx.text, "start"))
+    {
+        /* 事务控制：BEGIN [WORK|TRANSACTION] / COMMIT [WORK] / ROLLBACK [WORK]；
+         * START TRANSACTION 归一为 BEGIN */
+        char first[16];
+        snprintf(first, sizeof(first), "%.15s", lx.text);
+        lex_next(&lx);
+        if (kw_is(first, "start"))
+        {
+            if (lx.kind != T_IDENT || !kw_is(lx.text, "transaction"))
+            {
+                fprintf(stderr, "SQL 错误：START 后需要 TRANSACTION\n");
+                return 1;
+            }
+            lex_next(&lx);
+            out->type = STMT_BEGIN;
+        }
+        else
+        {
+            if (kw_is(first, "begin"))
+            {
+                out->type = STMT_BEGIN;
+            }
+            else if (kw_is(first, "commit"))
+            {
+                out->type = STMT_COMMIT;
+            }
+            else
+            {
+                out->type = STMT_ROLLBACK;
+            }
+            /* 可选的 WORK / TRANSACTION 后缀 */
+            if (lx.kind == T_IDENT &&
+                (kw_is(lx.text, "work") || kw_is(lx.text, "transaction")))
+            {
+                lex_next(&lx);
+            }
+        }
+        rc = 0;
+    }
     else
     {
-        fprintf(stderr, "SQL 错误：只支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/DESCRIBE\n");
+        fprintf(stderr, "SQL 错误：只支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/DESCRIBE/BEGIN/COMMIT/ROLLBACK\n");
         return 1;
     }
     if (rc != 0)
