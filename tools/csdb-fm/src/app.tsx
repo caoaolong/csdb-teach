@@ -6,7 +6,6 @@ import {
   DBD_ROW_SIZE,
   IDX_REC_CAP,
   META_OFF,
-  META_SIZE,
   PAGE_BODY_OFF,
   PAGE_HEADER_SIZE,
   PAGE_SIZE,
@@ -29,6 +28,8 @@ import {
   pageStats,
   pageTypeName,
   parseIdxRecs,
+  parseCatalog,
+  parseLibHeader,
   parseMeta,
   parsePageHeader,
   parseRowAt,
@@ -59,6 +60,10 @@ const VIEWS: Array<{ key: View; label: string }> = [
 
 const WIN = 11; // 列表窗口行数
 const PAGE_STEP = 16; // PgUp/PgDn 跨页数
+/** v4 库头长度（page 0 页体） */
+const LIB_SIZE = 40;
+/** v4 表头长度（表元数据页页体前 56B，其后 32B 是表名） */
+const TBL_HEAD_SIZE = 56;
 
 function clamp(n: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, n));
@@ -90,36 +95,64 @@ export function MetaView({ file }: { file: FmInput }) {
   const { buf } = file;
   const meta = useMemo(() => parseMeta(buf), [buf]);
   const stats = useMemo(() => pageStats(buf), [buf]);
-  const h = parsePageHeader(buf, 0);
+  const lib = useMemo(() => parseLibHeader(buf), [buf]);
+  const slots = useMemo(() => parseCatalog(buf, lib), [buf, lib]);
+  const h0 = parsePageHeader(buf, 0);
   const dataPages = stats.byType[PT_DATA] ?? 0;
   const leaves = stats.byType[PT_IDX_LEAF] ?? 0;
   const inners = stats.byType[PT_IDX_INNER] ?? 0;
+  const tablePage = slots[0]?.metaPage ?? 0;
+  const tableBase = tablePage * PAGE_SIZE + PAGE_BODY_OFF;
+  const tableName = meta.tableName ?? slots[0]?.name ?? '?';
   return (
     <Box flexDirection="column">
       <Text bold>
-        page 0 · 元数据页：{PAGE_HEADER_SIZE}B 页头 + {META_SIZE}B 元数据
+        page 0 · 库头页：{PAGE_HEADER_SIZE}B 页头 + {LIB_SIZE}B 库头
       </Text>
       <Box marginTop={1} flexDirection="column">
         <Text dimColor>-- 页头 --</Text>
-        <KV k="page_no" v={String(h.pageNo)} />
-        <KV k="page_type" v={typeLabel(h.pageType)} />
-        <KV k="level / n_slots" v={`${h.level} / ${h.nSlots}`} />
-        <KV k="free_off" v={`${h.freeOff}（页体起点，元数据紧跟页头）`} />
-        <KV k="prev / next" v={`${h.prevPage} / ${h.nextPage}`} />
+        <KV k="page_no" v={String(h0.pageNo)} />
+        <KV k="page_type" v={typeLabel(h0.pageType)} />
+        <KV k="level / n_slots" v={`${h0.level} / ${h0.nSlots}`} />
+        <KV k="free_off" v={`${h0.freeOff}（页体起点，库头紧跟页头）`} />
+        <KV k="prev / next" v={`${h0.prevPage} / ${h0.nextPage}`} />
       </Box>
       <Box marginTop={1} flexDirection="column">
-        <Text dimColor>-- 元数据（偏移 {META_OFF} 起，{META_SIZE}B）--</Text>
-        <KV k={`@${META_OFF} magic`} v={meta.magic} />
-        <KV k={`@${META_OFF + 8} version`} v={`${meta.version}（表块格式）`} />
-        <KV k="table" v={`${meta.tableName ?? '?'}（共 ${meta.tableCount ?? 1} 张表）`} />
-        <KV k={`@${META_OFF + 12} row_size`} v={`${meta.rowSize}（每页 ${rowsPerPage(meta.rowSize)} 个槽位）`} />
-        <KV k={`@${META_OFF + 16} row_count`} v={`${String(meta.rowCount)} 个已分配槽（含墓碑）`} />
-        <KV k={`@${META_OFF + 24} data_first`} v={`#${meta.dataFirst}（数据页链头）`} />
-        <KV k={`@${META_OFF + 28} data_last`} v={`#${meta.dataLast}（数据页链尾）`} />
-        <KV k={`@${META_OFF + 32} index_root`} v={`#${meta.indexRoot}${meta.indexRoot === 0 ? '（空树）' : ''}`} />
-        <KV k={`@${META_OFF + 36} index_height`} v={String(meta.indexHeight)} />
-        <KV k={`@${META_OFF + 40} free_slot`} v={`${String(meta.freeSlotHead)}（空闲槽链头，0=空）`} />
-        <KV k={`@${META_OFF + 48} free_page`} v={`#${meta.freePageHead}（空闲页链头，0=空）`} />
+        <Text dimColor>-- 库头（偏移 {META_OFF} 起，{LIB_SIZE}B）--</Text>
+        <KV k={`@${META_OFF} magic`} v={lib.magic} />
+        <KV k={`@${META_OFF + 8} version`} v={`${lib.version}（v4 多表格式）`} />
+        <KV k={`@${META_OFF + 12} row_size`} v={`${lib.rowSize}（每页 ${rowsPerPage(lib.rowSize)} 个槽位）`} />
+        <KV k={`@${META_OFF + 16} table_count`} v={`${lib.tableCount} 张表`} />
+        <KV k={`@${META_OFF + 20} catalog_page`} v={`#${lib.catalogPage}${lib.catalogPage === 0 ? '（空目录）' : ''}`} />
+        <KV k={`@${META_OFF + 24} free_page_head`} v={`${String(lib.freePageHead)}（u64，库级空闲页链头，0=空）`} />
+        <KV k={`@${META_OFF + 32} reserved`} v="对齐填充" />
+      </Box>
+      <Box marginTop={1} flexDirection="column">
+        <Text dimColor>
+          -- 表目录 page #{lib.catalogPage}：{slots.length} 个 40B 槽位 --
+        </Text>
+        {slots.length === 0 ? <Text dimColor>（空目录）</Text> : null}
+        {slots.map((s, i) => (
+          <Text key={s.name}>
+            <Text color="cyan">[{i}]</Text> {s.name.padEnd(16)} → 表元数据页 #{s.metaPage}
+          </Text>
+        ))}
+      </Box>
+      <Box marginTop={1} flexDirection="column">
+        <Text dimColor>
+          -- 表块「{tableName}」page #{tablePage}：{TBL_HEAD_SIZE}B 表头 + 32B 表名 --
+        </Text>
+        <KV k={`@${tableBase} magic`} v={meta.magic} />
+        <KV k={`@${tableBase + 8} version`} v={String(meta.version)} />
+        <KV k={`@${tableBase + 12} row_size`} v={String(meta.rowSize)} />
+        <KV k={`@${tableBase + 16} row_count`} v={`${String(meta.rowCount)} 个已分配槽（含墓碑）`} />
+        <KV k={`@${tableBase + 24} data_first`} v={`#${meta.dataFirst}（数据页链头）`} />
+        <KV k={`@${tableBase + 28} data_last`} v={`#${meta.dataLast}（数据页链尾）`} />
+        <KV k={`@${tableBase + 32} index_root`} v={`#${meta.indexRoot}${meta.indexRoot === 0 ? '（空树）' : ''}`} />
+        <KV k={`@${tableBase + 36} index_height`} v={String(meta.indexHeight)} />
+        <KV k={`@${tableBase + 40} free_slot`} v={`${String(meta.freeSlotHead)}（空闲槽链头，0=空）`} />
+        <KV k={`@${tableBase + 48} free_page`} v={`#${meta.freePageHead}（表级空闲页链头，0=空）`} />
+        <KV k={`@${tableBase + 56} name`} v={tableName} />
       </Box>
       <Box marginTop={1} flexDirection="column">
         <Text dimColor>
@@ -132,11 +165,16 @@ export function MetaView({ file }: { file: FmInput }) {
         </Text>
       </Box>
       <Box marginTop={1} flexDirection="column">
-        <Text dimColor>-- 前 {META_OFF + META_SIZE} 字节 --</Text>
-        {hexDump(buf.subarray(0, META_OFF + META_SIZE), 0).map((l, i) => (
+        <Text dimColor>-- 前 {META_OFF + LIB_SIZE} 字节（页头 + 库头）--</Text>
+        {hexDump(buf.subarray(0, META_OFF + LIB_SIZE), 0).map((l, i) => (
           <Text key={i}>{l}</Text>
         ))}
       </Box>
+      {slots.length > 1 ? (
+        <Box marginTop={1}>
+          <Text dimColor>提示：目录里还有 {slots.length - 1} 张表，当前只展开第一张「{tableName}」。</Text>
+        </Box>
+      ) : null}
     </Box>
   );
 }
@@ -148,6 +186,9 @@ export function PagesView({ file, pageNo }: { file: FmInput; pageNo: number }) {
   const meta = parseMeta(buf);
   const h = parsePageHeader(buf, pageNo);
   const total = pageCount(buf);
+  const lib = parseLibHeader(buf);
+  const slots = parseCatalog(buf, lib);
+  const tablePage = slots[0]?.metaPage ?? 0;
   let body: React.ReactNode = null;
   if (h.pageType === PT_DATA) {
     const rows = dataPageRows(buf, pageNo, meta.rowSize);
@@ -197,8 +238,57 @@ export function PagesView({ file, pageNo }: { file: FmInput; pageNo: number }) {
         <Text>下一空闲页 #{h.nextPage}（0=链尾）</Text>
       </Box>
     );
+  } else if (h.pageType === PT_META) {
+    if (pageNo === 0) {
+      body = (
+        <Box flexDirection="column">
+          <Text dimColor>-- 库头（偏移 {PAGE_BODY_OFF} 起，{LIB_SIZE}B）--</Text>
+          <Text>magic {lib.magic} · version {lib.version} · row_size {lib.rowSize}</Text>
+          <Text>
+            table_count {lib.tableCount} · catalog_page #{lib.catalogPage} · free_page_head{' '}
+            {String(lib.freePageHead)}
+          </Text>
+          <Text dimColor>表目录与表块明细见视图 1（元数据）</Text>
+        </Box>
+      );
+    } else if (pageNo === lib.catalogPage) {
+      body = (
+        <Box flexDirection="column">
+          <Text dimColor>-- 表目录：{slots.length} 个 40B 槽位（表名 32B + 元数据页号）--</Text>
+          {slots.length === 0 ? <Text dimColor>（空目录）</Text> : null}
+          {slots.map((s, i) => (
+            <Text key={s.name}>
+              [{i}] {s.name.padEnd(16)} → 表元数据页 #{s.metaPage}
+            </Text>
+          ))}
+        </Box>
+      );
+    } else if (pageNo === tablePage) {
+      const b = pageNo * PAGE_SIZE + PAGE_BODY_OFF;
+      body = (
+        <Box flexDirection="column">
+          <Text dimColor>
+            -- 表块：{TBL_HEAD_SIZE}B 表头 + 32B 表名（共 88B）--
+          </Text>
+          <Text>
+            magic {meta.magic} · version {meta.version} · row_count {String(meta.rowCount)}
+          </Text>
+          <Text>
+            data #{meta.dataFirst} .. #{meta.dataLast} · index_root #{meta.indexRoot} · height{' '}
+            {meta.indexHeight}
+          </Text>
+          <Text>
+            free_slot {String(meta.freeSlotHead)} · free_page #{meta.freePageHead} · name{' '}
+            {meta.tableName ?? '?'}
+          </Text>
+          <Text dimColor>表名在页体偏移 +{TBL_HEAD_SIZE}（绝对 {b + TBL_HEAD_SIZE}）</Text>
+        </Box>
+      );
+    } else {
+      body = <Text dimColor>-- 普通元数据页：不承载库头/目录/表块 --</Text>;
+    }
   } else {
-    body = <Text dimColor>-- 元数据页内容见视图 1 --</Text>;
+    body = <Text dimColor>-- 未知页类型，页体未解读 --</Text>;
   }
   return (
     <Box flexDirection="column">
@@ -412,6 +502,8 @@ export function IndexView({
 export function LayoutView({ file, meta, survey, idx, pageNo }: { file: FmInput; meta: DbdMeta; survey: BtreeSurvey; idx: RowIndex; pageNo: number }) {
   const { buf, path } = file;
   const total = pageCount(buf);
+  const lib = parseLibHeader(buf);
+  const slots = parseCatalog(buf, lib);
   const dataStart = meta.dataFirst;
   const dataEnd = meta.dataLast;
   const leaves = survey.leaves;
@@ -431,7 +523,17 @@ export function LayoutView({ file, meta, survey, idx, pageNo }: { file: FmInput;
         {path.split(/[\\/]/).pop()} · {total} 页 · {fmtBytes(buf.length)}
       </Text>
       <Box marginTop={1} flexDirection="column">
-        {line('[0]', `库头：${PAGE_HEADER_SIZE}B 页头 + 库级元数据`, pageNo === 0)}
+        {line('[0]', `库头页：${PAGE_HEADER_SIZE}B 页头 + ${LIB_SIZE}B 库头（${lib.magic}，${lib.tableCount} 张表）`, pageNo === 0)}
+        {line(
+          `[${slots[0]?.metaPage ?? 0}]`,
+          `表块「${meta.tableName ?? '?'}」：${TBL_HEAD_SIZE}B 表头 + 32B 表名`,
+          pageNo === (slots[0]?.metaPage ?? -1),
+        )}
+        {line(
+          `[${lib.catalogPage}]`,
+          `表目录：${slots.length} 个 40B 槽位（表名 + 表元数据页号）`,
+          pageNo === lib.catalogPage,
+        )}
         {line(
           `[${dataStart} .. ${dataEnd}]`,
           `数据页 × ${idx.chain.length}：每页 32B 页头 + ${rowsPerPage(meta.rowSize)} × ${meta.rowSize}B，prev/next 串成扫描链`,

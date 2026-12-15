@@ -4,7 +4,7 @@ import { render } from 'ink';
 import App from '../dist/app.js';
 import { loadFile } from '../dist/format.js';
 
-const FILE = process.argv[2] ?? '../../build/students3.dbd';
+const FILE = process.argv[2] ?? '../../build/students.csdb';
 const loaded = loadFile(FILE);
 
 class FakeStdin extends Readable {
@@ -83,19 +83,19 @@ await wait(250);
 console.log('\n=== 页视图回车 → 记录视图（应停在该页首行） ===');
 console.log(out.split('\n').filter((l) => l.trim()).slice(3, 8).join('\n'));
 
-// 索引视图里输 500000 回车
+// 索引视图里输 500 回车
 out = '';
 stdin.push('5');
 await wait(150);
 stdin.push('/');
 await wait(60);
-for (const ch of '500000') {
+for (const ch of '500') {
   stdin.push(ch);
   await wait(40);
 }
 stdin.push('\r');
 await wait(300);
-console.log('\n=== 索引查找 id=500000 ===');
+console.log('\n=== 索引查找 id=500 ===');
 console.log(out.split('\n').filter((l) => l.trim()).slice(-14).join('\n'));
 
 inst.unmount();

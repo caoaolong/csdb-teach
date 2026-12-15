@@ -8,6 +8,7 @@ import {
   DBD_ROW_SIZE,
   IDX_REC_CAP,
   META_OFF,
+  PAGE_BODY_OFF,
   PAGE_HEADER_SIZE,
   PAGE_SIZE,
   PT_DATA,
@@ -30,6 +31,8 @@ import {
   pageStats,
   pageTypeName,
   parseIdxRecs,
+  parseCatalog,
+  parseLibHeader,
   parseMeta,
   parsePageHeader,
   parseRowAt,
@@ -109,8 +112,12 @@ try {
 
 if (opts.meta || opts.head) {
   const st = pageStats(buf);
+  const lib = parseLibHeader(buf);
+  const slots = parseCatalog(buf, lib);
   console.log(
-    `kind=csdb magic=${meta.magic} version=${meta.version} row_size=${meta.rowSize} row_count=${String(meta.rowCount)} ` +
+    `kind=csdb lib=${lib.magic} lib_version=${lib.version} tables=${lib.tableCount} catalog_page=${lib.catalogPage} ` +
+      `table=${meta.tableName ?? '?'} meta_page=${slots[0]?.metaPage ?? 0} magic=${meta.magic} version=${meta.version} ` +
+      `row_size=${meta.rowSize} row_count=${String(meta.rowCount)} ` +
       `data_first=${meta.dataFirst} data_last=${meta.dataLast} index_root=${meta.indexRoot} index_height=${meta.indexHeight} ` +
       `free_slot_head=${String(meta.freeSlotHead)} free_page_head=${meta.freePageHead} pages=${st.total} bytes=${buf.length}`,
   );
@@ -139,7 +146,21 @@ if (opts.page !== undefined) {
       `prev=#${h.prevPage} next=#${h.nextPage} checksum=${h.checksum}`,
   );
   if (h.pageType === PT_META) {
-    console.log(`元数据：magic=${meta.magic} row_count=${String(meta.rowCount)} data_first=#${meta.dataFirst} data_last=#${meta.dataLast} index_root=#${meta.indexRoot} index_height=${meta.indexHeight}`);
+    const lib = parseLibHeader(buf);
+    const slots = parseCatalog(buf, lib);
+    const tablePage = slots[0]?.metaPage ?? 0;
+    if (n === 0) {
+      console.log(`库头：magic=${lib.magic} version=${lib.version} row_size=${lib.rowSize} table_count=${lib.tableCount} catalog_page=#${lib.catalogPage} free_page_head=${String(lib.freePageHead)}`);
+    } else if (n === lib.catalogPage) {
+      console.log(`表目录：${slots.length} 个 40B 槽位（表名 32B + 元数据页号）`);
+      slots.forEach((s, i) => console.log(`  [${i}] ${s.name} → 表元数据页 #${s.metaPage}`));
+    } else if (n === tablePage) {
+      console.log(`表块「${meta.tableName ?? '?'}」：56B 表头 + 32B 表名 @+${PAGE_BODY_OFF}`);
+      console.log(`  表头：magic=${meta.magic} version=${meta.version} row_count=${String(meta.rowCount)} data_first=#${meta.dataFirst} data_last=#${meta.dataLast} index_root=#${meta.indexRoot} index_height=${meta.indexHeight}`);
+      console.log(`  free_slot_head=${String(meta.freeSlotHead)} free_page_head=#${meta.freePageHead}`);
+    } else {
+      console.log('普通元数据页：不承载库头/目录/表块');
+    }
   } else if (h.pageType === PT_DATA) {
     const rows = dataPageRows(buf, n, meta.rowSize);
     console.log(`页体：${rowsPerPage(meta.rowSize)} 槽 × ${meta.rowSize}B，已用 ${h.nSlots}`);

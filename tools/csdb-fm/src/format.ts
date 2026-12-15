@@ -2,15 +2,17 @@ import { readFileSync, statSync } from 'node:fs';
 import type { Buffer } from 'node:buffer';
 
 /**
- * csdb-teach v3 二进制格式解析（与 inc/storage/page.h、record.h、btree.h 的 C 布局对应）。
+ * csdb-teach v4 二进制格式解析（与 inc/storage/page.h、record.h、catalog.h、btree.h 的 C 布局对应）。
  *
- * v3 = 单一 .csdb 文件，页大小 4096，每页 32B 页头（page_no / page_type / level / n_slots /
- * prev / next …），页类型决定页体的解释方式：
- *   page 0        元数据页：页头 + 56B 元数据（magic CSDBD003、数据页链、B+ 树根页/树高）
+ * v4 = 单一 .csdb 文件，页大小 4096，每页 32B 页头（page_no / page_type / level / n_slots /
+ * prev / next / checksum …），页类型决定页体的解释方式：
+ *   page 0        库头页：页头 + 40B 库头（magic CSDBD004、version=4、row_size、表数量、目录页）
+ *   catalog      表目录页：页头 + N × 40B 槽位（表名 32B + 表元数据页号）
+ *   table meta   每表一个元数据页：页头 + 56B 表头（magic CSDBTBL1）+ 32B 表名
  *   data          数据页：14 个 280B 定长槽位，prev/next 串成全表扫描链
  *   index-leaf    索引叶页：254 条 16B 条目，key(id) → (数据页号, 槽位)
  *   index-inner   索引内部页：254 条 16B 条目，key(子树最小 id) → 子页号
- *   free          空闲页：挂在 free_page_head 链上
+ *   free          空闲页：库级/表级 free_page_head 两条链，靠 next_page 串联
  *
  * 前提：C 端按本机字节序 fwrite 结构体，x86-64 上即小端（LE），
  * 这里一律按 LE 解码。换大端机器需同步两边（教学暂不处理）。
