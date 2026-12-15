@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "graphql.h"
+#include "catalog.h"
 #include "stmt.h"
 
 /* 小词法：逗号不显著，# 注释跳过 */
@@ -332,8 +333,7 @@ static int parse_object_into(glex_t *lx, gql_req_t *req)
 
 /* 解析参数表（无括号则跳过），对象值展平 */
 static int parse_args(glex_t *lx, gql_req_t *req)
-{
-    if (lx->kind != GT_LPAREN)
+{    if (lx->kind != GT_LPAREN)
     {
         return 0;
     }
@@ -496,9 +496,36 @@ static int parse_vardefs(glex_t *lx, gql_req_t *req)
 }
 
 /* 字段选择集（当前须为 {） */
-static int parse_selection(glex_t *lx, gql_req_t *req)
+/* 取 table 参数：从 pairs 移除并写到 req->table（与表名根字段冲突时报错） */
+static int extract_table_arg(gql_req_t *req)
 {
-    if (expect_tok(lx, GT_LBRACE, "字段选择集 { ... }") != 0)
+    for (int i = 0; i < req->npairs; i++)
+    {
+        if (strcmp(req->pairs[i].name, "table") != 0)
+        {
+            continue;
+        }
+        if (!db_table_name_ok(req->pairs[i].val))
+        {
+            fprintf(stderr, "GraphQL 错误：表名非法 %s\n", req->pairs[i].val);
+            return 1;
+        }
+        if (req->table[0] != '\0' && strcmp(req->table, req->pairs[i].val) != 0)
+        {
+            fprintf(stderr, "GraphQL 错误：根字段表名与 table 参数冲突\n");
+            return 1;
+        }
+        snprintf(req->table, sizeof(req->table), "%.31s", req->pairs[i].val);
+        memmove(&req->pairs[i], &req->pairs[i + 1],
+                (size_t)(req->npairs - i - 1) * sizeof(req->pairs[0]));
+        req->npairs--;
+        i--;
+    }
+    return 0;
+}
+
+static int parse_selection(glex_t *lx, gql_req_t *req)
+{    if (expect_tok(lx, GT_LBRACE, "字段选择集 { ... }") != 0)
     {
         return 1;
     }
@@ -608,6 +635,17 @@ int gql_parse_with_vars(const char *text, const gql_pair_t *vars, int nvars,
     {
         out->root = GQL_STUDENT;
     }
+    else if (out->op == GQL_OP_QUERY)
+    {
+        /* 任意表名作根字段：按列表查询 */
+        if (!db_table_name_ok(root) || strcmp(root, "table") == 0)
+        {
+            fprintf(stderr, "GraphQL 错误：未知根字段 %s\n", root);
+            return 1;
+        }
+        out->root = GQL_STUDENTS;
+        snprintf(out->table, sizeof(out->table), "%.31s", root);
+    }
     else if (out->op == GQL_OP_MUTATION && strcmp(root, "insertStudent") == 0)
     {
         out->root = GQL_INSERT;
@@ -626,6 +664,10 @@ int gql_parse_with_vars(const char *text, const gql_pair_t *vars, int nvars,
         return 1;
     }
     if (parse_args(&lx, out) != 0)
+    {
+        return 1;
+    }
+    if (extract_table_arg(out) != 0)
     {
         return 1;
     }

@@ -39,6 +39,7 @@ typedef struct
 {
     gql_op_t op;
     gql_root_t root;
+    char table[32];           /* 目标表名；空串表示默认表 students */
     int has_id;
     int64_t id;
     int has_min;

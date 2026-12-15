@@ -740,6 +740,13 @@ static char *gql_wrap(const char *root, sb_t *inner)
     return out.buf;
 }
 
+/* 把请求表名写进语句（空串表示默认表 students） */
+static void apply_table(stmt_t *st, const gql_req_t *req)
+{
+    snprintf(st->table, sizeof(st->table), "%s",
+             req->table[0] != '\0' ? req->table : "students");
+}
+
 char *graphql_exec_json(const char *db_path, const char *query, const char *vars_json)
 {
     if (wal_recover(db_path) != 0)
@@ -776,17 +783,19 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
             g.limit = 1000;
         }
         stmt_t st;
+        /* 响应根字段跟随查询根字段名 */
+        const char *resp_root = req.table[0] != '\0' ? req.table : "students";
         int rc;
         if (req.has_first && req.first == 0 && !req.has_id)
         {
-            rc = -2;
-            memset(&sb, 0, sizeof(sb));
-            sb_puts(&sb, "");
-            char *inner = sb.buf;
             sb_t wrap;
             memset(&wrap, 0, sizeof(wrap));
-            sb_puts(&wrap, "{\"data\":{\"students\":[]}}");
-            free(inner);
+            if (sb_puts(&wrap, "{\"data\":{\"") != 0 || sb_puts(&wrap, resp_root) != 0 ||
+                sb_puts(&wrap, "\":[]}}") != 0)
+            {
+                free(wrap.buf);
+                return gql_error("内存不足");
+            }
             return wrap.buf;
         }
         if (req.has_id)
@@ -796,13 +805,16 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
                 free(sb.buf);
                 return gql_error("非法 id");
             }
+            apply_table(&st, &req);
             rc = exec_query_cb(db_path, &st, t0, gql_collect, &g);
             if (rc == 1)
             {
                 free(sb.buf);
                 sb_t wrap;
                 memset(&wrap, 0, sizeof(wrap));
-                sb_puts(&wrap, "{\"data\":{\"students\":[]}}");
+                sb_puts(&wrap, "{\"data\":{\"");
+                sb_puts(&wrap, resp_root);
+                sb_puts(&wrap, "\":[]}}");
                 return wrap.buf;
             }
         }
@@ -814,6 +826,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
                 free(sb.buf);
                 return gql_error("查询参数非法");
             }
+            apply_table(&st, &req);
             rc = exec_query_cb(db_path, &st, t0, gql_collect, &g);
         }
         else
@@ -823,13 +836,14 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
                 free(sb.buf);
                 return gql_error("查询参数非法");
             }
+            apply_table(&st, &req);
             st.limit = g.limit;
             rc = exec_scan_all_cb(db_path, &st, t0, gql_collect, &g);
         }
         if (rc != 0)
         {
             free(sb.buf);
-            return gql_error("查询失败（索引损坏或 IO 错误）");
+            return gql_error("查询失败（表不存在 / 索引损坏 / IO 错误）");
         }
         if (sb.buf == NULL && sb_ensure(&sb, 1) == 0)
         {
@@ -837,7 +851,8 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
         }
         sb_t wrap;
         memset(&wrap, 0, sizeof(wrap));
-        if (sb_puts(&wrap, "{\"data\":{\"students\":[") != 0 ||
+        if (sb_puts(&wrap, "{\"data\":{\"") != 0 || sb_puts(&wrap, resp_root) != 0 ||
+            sb_puts(&wrap, "\":[") != 0 ||
             (sb.buf != NULL && sb_puts(&wrap, sb.buf) != 0) ||
             sb_puts(&wrap, "]}}") != 0)
         {
@@ -855,6 +870,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
         {
             return gql_error("非法 id");
         }
+        apply_table(&st, &req);
         sb_t sb;
         memset(&sb, 0, sizeof(sb));
         gql_collect_t g;
@@ -888,9 +904,11 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
     }
     if (req.root == GQL_INSERT)
     {
+        stmt_t ins = req.stmt;
+        apply_table(&ins, &req);
         exec_insert_out_t o;
         memset(&o, 0, sizeof(o));
-        int rc = exec_insert(db_path, &req.stmt, &o);
+        int rc = exec_insert(db_path, &ins, &o);
         if (rc == 1)
         {
             return gql_error("ID 已存在");
@@ -901,7 +919,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
         }
         sb_t inner;
         memset(&inner, 0, sizeof(inner));
-        if (gql_row_obj(&inner, (const student_t *)req.stmt.row, &req) != 0)
+        if (gql_row_obj(&inner, (const student_t *)ins.row, &req) != 0)
         {
             free(inner.buf);
             return gql_error("内存不足");
@@ -924,6 +942,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
             {
                 return gql_error("更新失败：列或值非法");
             }
+            apply_table(&st, &req);
             int rc = exec_update(db_path, &st);
             if (rc == 1)
             {
@@ -939,6 +958,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
         {
             return gql_error("更新后查询失败");
         }
+        apply_table(&st, &req);
         sb_t sb;
         memset(&sb, 0, sizeof(sb));
         gql_collect_t g;
@@ -970,6 +990,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
         {
             return gql_error("非法 id");
         }
+        apply_table(&st, &req);
         sb_t sb;
         memset(&sb, 0, sizeof(sb));
         gql_collect_t g;
@@ -987,7 +1008,9 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
         {
             return gql_error("删除失败");
         }
-        rc = exec_delete(db_path, &req.stmt);
+        stmt_t del = req.stmt;
+        apply_table(&del, &req);
+        rc = exec_delete(db_path, &del);
         if (rc == 1)
         {
             return gql_error("未找到该 ID 的行（或已被删除）");

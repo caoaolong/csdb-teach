@@ -177,6 +177,22 @@ try {
     Assert-Case 'gql-mutation' (Post-Json '/graphql' $f) '"score":81'
     $f = Write-Case 'gq-bad.json' '{"query":"{ students { bogus } }"}'
     Assert-Case 'gql-bad-field' (Post-Json '/graphql' $f) '"errors"'
+    $f = Write-Case 'ddl-create-t.json' '{"sql":"CREATE TABLE teachers"}'
+    Assert-Case 'gql-mt-create' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'gq-mt-ins.json' '{"query":"mutation { insertStudent(table: \"teachers\", input: {id: 12, student_no: \"T012\", name: \"xxx\", gender: \"1\", age: 32, major: \"m\", grade: \"g\", course: \"c\", score: 62, email: \"d@x.com\", phone: \"141\"}) { id score } }"}'
+    Assert-Case 'gql-mt-insert' (Post-Json '/graphql' $f) '"score":62'
+    $f = Write-Case 'gq-mt-root.json' '{"query":"{ teachers(first: 5) { id name } }"}'
+    Assert-Case 'gql-mt-root-field' (Post-Json '/graphql' $f) '"id":12'
+    $f = Write-Case 'gq-mt-arg.json' '{"query":"{ students(table: \"teachers\", id: 12) { id name } }"}'
+    Assert-Case 'gql-mt-table-arg' (Post-Json '/graphql' $f) '"id":12'
+    $f = Write-Case 'gq-mt-upd.json' '{"query":"mutation { updateStudent(table: \"teachers\", id: 12, score: 99) { id score } }"}'
+    Assert-Case 'gql-mt-update' (Post-Json '/graphql' $f) '"score":99'
+    $f = Write-Case 'gq-mt-del.json' '{"query":"mutation { deleteStudent(table: \"teachers\", id: 12) { id name } }"}'
+    Assert-Case 'gql-mt-delete' (Post-Json '/graphql' $f) '"id":12'
+    $f = Write-Case 'gq-mt-missing.json' '{"query":"{ nosuch(id: 1) { id } }"}'
+    Assert-Case 'gql-mt-missing-table' (Post-Json '/graphql' $f) '"errors"'
+    $f = Write-Case 'gq-mt-drop.json' '{"sql":"DROP TABLE teachers"}'
+    Assert-Case 'gql-mt-drop' (Post-Json '/sql' $f) '"ok":1'
 
     # fm 只读复核（元数据 + 下探命中）
     $meta = node (Join-Path $root 'tools\csdb-fm\dist\cli.js') --meta $db | Out-String

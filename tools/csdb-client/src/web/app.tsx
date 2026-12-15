@@ -23,8 +23,8 @@ const schema = buildSchema(`
     phone: String
   }
   type Query {
-    students(id: Int, first: Int, minId: Int, maxId: Int): [Student!]!
-    student(id: Int!): Student
+    students(table: String, id: Int, first: Int, minId: Int, maxId: Int): [Student!]!
+    student(table: String, id: Int!): Student
   }
   input StudentInput {
     id: Int!
@@ -52,8 +52,9 @@ const schema = buildSchema(`
     phone: String
   }
   type Mutation {
-    insertStudent(input: StudentInput!): Student
+    insertStudent(table: String, input: StudentInput!): Student
     updateStudent(
+      table: String
       id: Int!
       student_no: String
       name: String
@@ -67,7 +68,7 @@ const schema = buildSchema(`
       phone: String
       set: StudentUpdate
     ): Student
-    deleteStudent(id: Int!): Student
+    deleteStudent(table: String, id: Int!): Student
   }
 `);
 
