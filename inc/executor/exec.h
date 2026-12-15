@@ -37,14 +37,12 @@ typedef struct
 
 int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out);
 
-/* 聚合结果：单行 CSV；空集时 SUM/AVG/MIN/MAX 对应字段为空 */
-typedef struct
-{
-    char csv[2048];
-} exec_agg_out_t;
+/* 聚合结果行回调：csv 为一行已格式化的 CSV（分组列 + 聚合列） */
+typedef int (*exec_csv_row_cb)(const char *csv, void *ctx);
 
-/* 执行无 GROUP BY 的单表聚合（COUNT/SUM/AVG/MIN/MAX） */
-int exec_aggregate(const char *db_path, const stmt_t *st, struct timespec t0,
-                   exec_agg_out_t *out);
+/* 聚合 / GROUP BY：无分组时输出单行（HAVING 不满足则 0 行），
+ * 有 GROUP BY 时每组一行；空集 COUNT=0、其余为空字段。 */
+int exec_aggregate_cb(const char *db_path, const stmt_t *st, struct timespec t0,
+                      exec_csv_row_cb cb, void *ctx);
 
 #endif

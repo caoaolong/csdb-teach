@@ -165,6 +165,62 @@ try {
     $f = Write-Case 'agg-sum-text.json' '{"sql":"SELECT SUM(name) FROM students"}'
     Assert-Case 'agg-sum-text-rejected' (Post-Json '/sql' $f) '"ok":0'
 
+    # GROUP BY / HAVING：专用表 4 行，major = m,m,m,g；分数 90/80/70/60
+    $f = Write-Case 'grp-create.json' '{"sql":"CREATE TABLE grp_t"}'
+    Assert-Case 'group-setup-create' (Post-Json '/sql' $f) '"ok":1'
+    $grpRows = @(
+        @{ id = 1; age = 20; major = 'm'; score = 90 },
+        @{ id = 2; age = 20; major = 'm'; score = 80 },
+        @{ id = 3; age = 21; major = 'm'; score = 70 },
+        @{ id = 4; age = 22; major = 'g'; score = 60 }
+    )
+    foreach ($r in $grpRows) {
+        $body = '{"sql":"INSERT INTO grp_t VALUES (' + $r.id + ', ''S' + $r.id + ''', ''n' + $r.id +
+                ''', ''1'', ' + $r.age + ', ''' + $r.major + ''', ''gr'', ''co'', ' + $r.score +
+                ', ''e@x.com'', ''1380000000' + $r.id + ''')"}'
+        $f = Write-Case ("grp-ins-$($r.id).json") $body
+        Assert-Case "group-setup-insert-$($r.id)" (Post-Json '/sql' $f) '"ok":1'
+    }
+
+    $f = Write-Case 'grp-count.json' '{"sql":"SELECT major, COUNT(*) FROM grp_t GROUP BY major"}'
+    $grp = Post-Json '/sql' $f
+    Assert-Case 'group-count-cols' $grp '"columns":["major","COUNT(*)"]'
+    Assert-Case 'group-count-rows' $grp '"rows":["g,1","m,3"]'
+    $f = Write-Case 'grp-avg.json' '{"sql":"SELECT major, AVG(score) FROM grp_t GROUP BY major"}'
+    Assert-Case 'group-avg' (Post-Json '/sql' $f) '"rows":["g,60.00","m,80.00"]'
+    $f = Write-Case 'grp-having.json' '{"sql":"SELECT major, COUNT(*) FROM grp_t GROUP BY major HAVING COUNT(*) >= 2"}'
+    Assert-Case 'group-having-count' (Post-Json '/sql' $f) '"rows":["m,3"]'
+    $f = Write-Case 'grp-having-avg.json' '{"sql":"SELECT major, AVG(score) FROM grp_t GROUP BY major HAVING AVG(score) > 75.5"}'
+    Assert-Case 'group-having-avg-decimal' (Post-Json '/sql' $f) '"rows":["m,80.00"]'
+    $f = Write-Case 'grp-where.json' '{"sql":"SELECT major, COUNT(*), AVG(score) FROM grp_t WHERE score >= 80 GROUP BY major"}'
+    Assert-Case 'group-where' (Post-Json '/sql' $f) '"rows":["m,2,85.00"]'
+    $f = Write-Case 'grp-age.json' '{"sql":"SELECT age, COUNT(*) FROM grp_t GROUP BY age"}'
+    Assert-Case 'group-int-key' (Post-Json '/sql' $f) '"rows":["20,2","21,1","22,1"]'
+    $f = Write-Case 'grp-desc.json' '{"sql":"SELECT major, COUNT(*) FROM grp_t GROUP BY major ORDER BY major DESC"}'
+    Assert-Case 'group-order-desc' (Post-Json '/sql' $f) '"rows":["m,3","g,1"]'
+    $f = Write-Case 'grp-limit.json' '{"sql":"SELECT major FROM grp_t GROUP BY major LIMIT 1"}'
+    Assert-Case 'group-limit' (Post-Json '/sql' $f) '"rows":["g"]'
+    $f = Write-Case 'grp-having-none.json' '{"sql":"SELECT major, COUNT(*) FROM grp_t GROUP BY major HAVING COUNT(*) > 9"}'
+    Assert-Case 'group-having-empty' (Post-Json '/sql' $f) '"count":0'
+    $f = Write-Case 'grp-explain.json' '{"sql":"EXPLAIN SELECT major, COUNT(*) FROM grp_t GROUP BY major HAVING COUNT(*) > 1"}'
+    $gexp = Post-Json '/sql' $f
+    Assert-Case 'group-explain-key' $gexp 'GROUP BY major'
+    Assert-Case 'group-explain-having' $gexp 'HAVING COUNT(*) > 1'
+    $f = Write-Case 'grp-badcol.json' '{"sql":"SELECT name, COUNT(*) FROM grp_t GROUP BY major"}'
+    Assert-Case 'group-non-key-column-rejected' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'grp-badorder.json' '{"sql":"SELECT major, COUNT(*) FROM grp_t GROUP BY major ORDER BY COUNT(*)"}'
+    Assert-Case 'group-order-aggregate-rejected' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'grp-multicol.json' '{"sql":"SELECT major, age, COUNT(*) FROM grp_t GROUP BY major, age"}'
+    Assert-Case 'group-multi-column-rejected' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'grp-drop.json' '{"sql":"DROP TABLE grp_t"}'
+    Assert-Case 'group-setup-drop' (Post-Json '/sql' $f) '"ok":1'
+
+    # 无 GROUP BY 的 HAVING 作用于整体聚合（students 3 行）
+    $f = Write-Case 'having-nogroup-true.json' '{"sql":"SELECT COUNT(*) FROM students HAVING COUNT(*) >= 3"}'
+    Assert-Case 'having-no-group-true' (Post-Json '/sql' $f) '"rows":["3"]'
+    $f = Write-Case 'having-nogroup-false.json' '{"sql":"SELECT COUNT(*) FROM students HAVING COUNT(*) > 3"}'
+    Assert-Case 'having-no-group-false' (Post-Json '/sql' $f) '"count":0'
+
     $f = Write-Case 'ddl-create.json' '{"sql":"CREATE TABLE courses"}'
     Assert-Case 'ddl-create' (Post-Json '/sql' $f) '"ok":1'
     $f = Write-Case 'ddl-dup.json' '{"sql":"CREATE TABLE courses"}'

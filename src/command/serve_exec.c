@@ -138,6 +138,12 @@ static int sql_collect_row(const void *row, void *ctx)
     return rows_push(&c->rows, csv);
 }
 
+/* 聚合/分组多行结果适配到 rows_t */
+static int agg_csv_push(const char *csv, void *ctx)
+{
+    return rows_push((rows_t *)ctx, csv);
+}
+
 /* ---- EXPLAIN 计划文本与聚合列名 ---- */
 
 static const char *filter_op_sym(filter_op_t op)
@@ -167,10 +173,10 @@ static void pred_value_text(char *buf, size_t cap, int col,
     }
 }
 
-static void agg_label(const stmt_t *st, int i, char *out, size_t cap)
+static void agg_label_parts(int func, int col, char *out, size_t cap)
 {
     const char *fn = "AGG";
-    switch (st->agg_func[i])
+    switch (func)
     {
     case AGG_COUNT: fn = "COUNT"; break;
     case AGG_SUM:   fn = "SUM"; break;
@@ -179,14 +185,19 @@ static void agg_label(const stmt_t *st, int i, char *out, size_t cap)
     case AGG_MAX:   fn = "MAX"; break;
     default: break;
     }
-    if (st->agg_col[i] < 0)
+    if (col < 0)
     {
         snprintf(out, cap, "%s(*)", fn);
     }
     else
     {
-        snprintf(out, cap, "%s(%s)", fn, stmt_col_name(st->agg_col[i]));
+        snprintf(out, cap, "%s(%s)", fn, stmt_col_name(col));
     }
+}
+
+static void agg_label(const stmt_t *st, int i, char *out, size_t cap)
+{
+    agg_label_parts(st->agg_func[i], st->agg_col[i], out, cap);
 }
 
 /* 依据语句字段生成计划行；返回 0 成功，-1 内存不足 */
@@ -247,6 +258,29 @@ static int explain_build(const stmt_t *st, rows_t *r)
         if (rows_push(r, line) != 0) return -1;
     }
 
+    /* GROUP BY / HAVING */
+    if (st->has_group)
+    {
+        snprintf(line, sizeof(line), "GROUP BY %s", stmt_col_name(st->group_col));
+        if (rows_push(r, line) != 0) return -1;
+    }
+    if (st->having.active)
+    {
+        char hl[96];
+        agg_label_parts(st->having.func, st->having.col, hl, sizeof(hl));
+        if (st->having.text_val)
+        {
+            snprintf(line, sizeof(line), "HAVING %s %s '%s'", hl,
+                     filter_op_sym(st->having.op), st->having.sval);
+        }
+        else
+        {
+            snprintf(line, sizeof(line), "HAVING %s %s %g", hl,
+                     filter_op_sym(st->having.op), st->having.dval);
+        }
+        if (rows_push(r, line) != 0) return -1;
+    }
+
     /* 聚合 */
     if (st->is_aggregate)
     {
@@ -299,22 +333,38 @@ static int explain_build(const stmt_t *st, rows_t *r)
     return 0;
 }
 
-/* 聚合结果列名 JSON：["COUNT(*)","AVG(score)"] */
+/* 聚合/分组结果列名 JSON，按 SELECT 项顺序：["major","COUNT(*)"] */
 static int agg_columns_json(const stmt_t *st, char *out, size_t cap)
 {
+    int n = st->nsel > 0 ? st->nsel : st->nagg;
     size_t pos = 0;
-    int n = snprintf(out, cap, "[");
-    pos += (n > 0) ? (size_t)n : 0;
-    for (int i = 0; i < st->nagg; i++)
+    int w = snprintf(out, cap, "[");
+    pos += (w > 0) ? (size_t)w : 0;
+    for (int i = 0; i < n; i++)
     {
         char lab[96];
-        agg_label(st, i, lab, sizeof(lab));
-        n = snprintf(out + pos, cap - pos, "%s\"%s\"", i > 0 ? "," : "", lab);
-        if (n < 0 || (size_t)n >= cap - pos) return -1;
-        pos += (size_t)n;
+        if (st->nsel > 0 && !st->sel_is_agg[i])
+        {
+            snprintf(lab, sizeof(lab), "%s", stmt_col_name(st->sel_ref[i]));
+        }
+        else
+        {
+            int ai = (st->nsel > 0) ? st->sel_ref[i] : i;
+            if (ai < 0 || ai >= st->nagg)
+            {
+                snprintf(lab, sizeof(lab), "?");
+            }
+            else
+            {
+                agg_label(st, ai, lab, sizeof(lab));
+            }
+        }
+        w = snprintf(out + pos, cap - pos, "%s\"%s\"", i > 0 ? "," : "", lab);
+        if (w < 0 || (size_t)w >= cap - pos) return -1;
+        pos += (size_t)w;
     }
-    n = snprintf(out + pos, cap - pos, "]");
-    if (n < 0 || (size_t)n >= cap - pos) return -1;
+    w = snprintf(out + pos, cap - pos, "]");
+    if (w < 0 || (size_t)w >= cap - pos) return -1;
     return 0;
 }
 
@@ -498,25 +548,19 @@ char *sql_exec_json(const char *db_path, const char *sql)
             return (out != NULL) ? out : json_err("内存不足");
         }
 
-        /* 聚合：单行结果 */
+        /* 聚合 / GROUP BY：每组一行（无分组时单行，HAVING 可过滤为 0 行） */
         if (st.is_aggregate)
         {
-            exec_agg_out_t ao;
-            memset(&ao, 0, sizeof(ao));
-            int arc = exec_aggregate(db_path, &st, t0, &ao);
+            rows_t ar;
+            memset(&ar, 0, sizeof(ar));
+            int arc = exec_aggregate_cb(db_path, &st, t0, agg_csv_push, &ar);
             clock_gettime(CLOCK_MONOTONIC, &t1);
             ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
                  (t1.tv_nsec - t0.tv_nsec) / 1e6;
             if (arc != 0)
             {
-                return json_err("聚合查询失败（表不存在 / 索引损坏 / IO 错误）");
-            }
-            rows_t ar;
-            memset(&ar, 0, sizeof(ar));
-            if (rows_push(&ar, ao.csv) != 0)
-            {
                 free(ar.buf);
-                return json_err("内存不足");
+                return json_err("聚合查询失败（表不存在 / 索引损坏 / IO 错误）");
             }
             char cols[1024];
             if (agg_columns_json(&st, cols, sizeof(cols)) != 0)
@@ -524,8 +568,9 @@ char *sql_exec_json(const char *db_path, const char *sql)
                 free(ar.buf);
                 return json_err("内存不足");
             }
-            char extra[64];
-            snprintf(extra, sizeof(extra), "聚合查询用时 %.3f ms", ms);
+            char extra[80];
+            snprintf(extra, sizeof(extra), "%s查询用时 %.3f ms",
+                     st.has_group ? "分组聚合" : "聚合", ms);
             char *out = json_ok_cols(&ar, extra, cols);
             free(ar.buf);
             return (out != NULL) ? out : json_err("内存不足");

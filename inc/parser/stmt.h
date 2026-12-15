@@ -40,7 +40,7 @@ typedef struct
     char sval[256];
 } stmt_pred_t;
 
-/* 聚合函数（v4.2，无 GROUP BY） */
+/* 聚合函数（v4.2；v4.3 起可配合 GROUP BY） */
 typedef enum
 {
     AGG_NONE = 0,
@@ -50,6 +50,18 @@ typedef enum
     AGG_MIN,
     AGG_MAX
 } agg_func_t;
+
+/* HAVING 谓词：左值是一个聚合结果 */
+typedef struct
+{
+    int active;            /* 是否存在 HAVING */
+    int func;              /* agg_func_t */
+    int col;               /* 聚合参数列；-1 = COUNT(*) */
+    filter_op_t op;
+    double dval;           /* 数值阈值（AVG 可为小数） */
+    int text_val;          /* 1=文本聚合（MIN/MAX 文本列），用 sval 比较 */
+    char sval[256];
+} stmt_having_t;
 
 /* 列赋值（update 用）：列在行内的字节偏移 + 值 */
 typedef struct
@@ -71,10 +83,16 @@ typedef struct
     int proj[11];             /* 列投影下标（COLS 序）；nproj=0 表示 * */
     int nproj;
     int explain;              /* 1=EXPLAIN：只生成执行计划，不真正执行 */
-    int is_aggregate;         /* 1=SELECT 列表全部为聚合函数 */
+    int is_aggregate;         /* 1=SELECT 列表含聚合（可能同时有分组列） */
     int nagg;                 /* 聚合项个数 */
     agg_func_t agg_func[11];  /* 每项聚合函数 */
     int agg_col[11];          /* 聚合参数列下标；-1 表示 COUNT(*) */
+    int nsel;                 /* SELECT 列表项数（聚合/分组混排时的输出顺序） */
+    int sel_is_agg[11];       /* 1=该项是聚合，0=普通列 */
+    int sel_ref[11];          /* 聚合：agg 下标；列：列下标 */
+    int has_group;            /* 1=有 GROUP BY */
+    int group_col;            /* 分组列（教学版仅单列） */
+    stmt_having_t having;     /* HAVING 聚合谓词 */
     int has_order;            /* ORDER BY 是否存在 */
     int order_col;            /* ORDER BY 列下标 */
     int order_desc;           /* 1=DESC，0=ASC */

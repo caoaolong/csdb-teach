@@ -123,6 +123,15 @@ static void lex_next(lexer_t *lx)
         {
             lx->text[n++] = *p++;
         }
+        /* 可选小数部分（HAVING AVG(...) > 80.5） */
+        if (*p == '.' && isdigit((unsigned char)p[1]) && n + 2 < sizeof(lx->text))
+        {
+            lx->text[n++] = *p++;
+            while (isdigit((unsigned char)*p) && n + 1 < sizeof(lx->text))
+            {
+                lx->text[n++] = *p++;
+            }
+        }
         lx->text[n] = '\0';
         lx->p = p;
         lx->kind = T_NUM;
@@ -340,6 +349,149 @@ static int parse_order_tail(lexer_t *lx, stmt_t *out)
     return 0;
 }
 
+/* HAVING <聚合> <比较符> <值>（GROUP BY 之后，ORDER BY 之前） */
+static int parse_having(lexer_t *lx, stmt_t *out)
+{
+    if (lx->kind != T_IDENT || !kw_is(lx->text, "having"))
+    {
+        return 0;
+    }
+    lex_next(lx);
+    if (lx->kind != T_IDENT)
+    {
+        fprintf(stderr, "SQL 错误：HAVING 后需要聚合条件，如 COUNT(*) > 1\n");
+        return 1;
+    }
+    agg_func_t af = agg_keyword(lx->text);
+    if (af == AGG_NONE)
+    {
+        fprintf(stderr, "SQL 错误：HAVING 只支持聚合条件（普通列过滤请写在 WHERE）\n");
+        return 1;
+    }
+    lex_next(lx); /* 函数名 */
+    if (lx->kind != T_LPAREN)
+    {
+        fprintf(stderr, "SQL 错误：HAVING 聚合后需要 (\n");
+        return 1;
+    }
+    lex_next(lx);
+    int col = -1;
+    if (af == AGG_COUNT && lx->kind == T_STAR)
+    {
+        lex_next(lx);
+    }
+    else
+    {
+        if (lx->kind != T_IDENT)
+        {
+            fprintf(stderr, "SQL 错误：HAVING 聚合需要列参数（COUNT 可用 *）\n");
+            return 1;
+        }
+        col = stmt_col_index(lx->text);
+        if (col < 0)
+        {
+            fprintf(stderr, "SQL 错误：HAVING 未知列 %s\n", lx->text);
+            return 1;
+        }
+        if ((af == AGG_SUM || af == AGG_AVG) && !stmt_col_is_int(col))
+        {
+            fprintf(stderr, "SQL 错误：SUM/AVG 只支持数值列\n");
+            return 1;
+        }
+        lex_next(lx);
+    }
+    if (lx->kind != T_RPAREN)
+    {
+        fprintf(stderr, "SQL 错误：HAVING 聚合缺少 )\n");
+        return 1;
+    }
+    lex_next(lx);
+
+    filter_op_t op;
+    if (lx->kind == T_EQ) op = FILT_EQ;
+    else if (lx->kind == T_GE) op = FILT_GE;
+    else if (lx->kind == T_GT) op = FILT_GT;
+    else if (lx->kind == T_LE) op = FILT_LE;
+    else if (lx->kind == T_LT) op = FILT_LT;
+    else
+    {
+        fprintf(stderr, "SQL 错误：HAVING 比较只支持 = / >= / > / <= / <\n");
+        return 1;
+    }
+    lex_next(lx);
+
+    stmt_having_t *h = &out->having;
+    memset(h, 0, sizeof(*h));
+    h->active = 1;
+    h->func = (int)af;
+    h->col = col;
+    h->op = op;
+
+    int text_agg = (af == AGG_MIN || af == AGG_MAX) && col >= 0 &&
+                   !stmt_col_is_int(col);
+    if (text_agg)
+    {
+        if (lx->kind != T_STR && lx->kind != T_IDENT)
+        {
+            fprintf(stderr, "SQL 错误：HAVING 文本聚合需要字符串值\n");
+            return 1;
+        }
+        h->text_val = 1;
+        snprintf(h->sval, sizeof(h->sval), "%.255s", lx->text);
+        lex_next(lx);
+    }
+    else
+    {
+        if (lx->kind != T_NUM)
+        {
+            fprintf(stderr, "SQL 错误：HAVING 阈值须为数字\n");
+            return 1;
+        }
+        h->dval = strtod(lx->text, NULL);
+        lex_next(lx);
+    }
+    return 0;
+}
+
+/* 可选 GROUP BY 单列，随后可选 HAVING */
+static int parse_group_having_tail(lexer_t *lx, stmt_t *out)
+{
+    if (lx->kind == T_IDENT && kw_is(lx->text, "group"))
+    {
+        lex_next(lx);
+        if (lx->kind != T_IDENT || !kw_is(lx->text, "by"))
+        {
+            fprintf(stderr, "SQL 错误：GROUP 后需要 BY\n");
+            return 1;
+        }
+        lex_next(lx);
+        if (lx->kind != T_IDENT)
+        {
+            fprintf(stderr, "SQL 错误：GROUP BY 后需要列名\n");
+            return 1;
+        }
+        int gc = stmt_col_index(lx->text);
+        if (gc < 0)
+        {
+            fprintf(stderr, "SQL 错误：GROUP BY 未知列 %s\n", lx->text);
+            return 1;
+        }
+        lex_next(lx);
+        if (lx->kind == T_COMMA)
+        {
+            fprintf(stderr, "SQL 错误：教学版暂不支持多列 GROUP BY\n");
+            return 1;
+        }
+        out->has_group = 1;
+        out->group_col = gc;
+    }
+    if (parse_having(lx, out) != 0)
+    {
+        return 1;
+    }
+    return 0;
+}
+
 static int parse_select(lexer_t *lx, stmt_t *out)
 {
     /* SELECT (*|列清单|聚合清单) FROM students ... */
@@ -349,6 +501,9 @@ static int parse_select(lexer_t *lx, stmt_t *out)
     int agg_fn[11];
     int agg_arg[11];
     int nagg = 0;
+    int item_agg[11];
+    int item_ref[11];
+    int nsel = 0;
     int list_has_agg = 0;
     int list_has_col = 0;
     if (lx->kind == T_STAR)
@@ -413,6 +568,12 @@ static int parse_select(lexer_t *lx, stmt_t *out)
                 {
                     agg_fn[nagg] = (int)af;
                     agg_arg[nagg] = col;
+                    if (nsel < 11)
+                    {
+                        item_agg[nsel] = 1;
+                        item_ref[nsel] = nagg;
+                        nsel++;
+                    }
                     nagg++;
                 }
                 list_has_agg = 1;
@@ -438,6 +599,12 @@ static int parse_select(lexer_t *lx, stmt_t *out)
                 {
                     proj[nproj++] = idx;
                 }
+                if (nsel < 11)
+                {
+                    item_agg[nsel] = 0;
+                    item_ref[nsel] = idx;
+                    nsel++;
+                }
                 lex_next(lx);
                 list_has_col = 1;
             }
@@ -452,11 +619,7 @@ static int parse_select(lexer_t *lx, stmt_t *out)
             fprintf(stderr, "SQL 错误：SELECT 后需要 *、列名或聚合函数\n");
             return 1;
         }
-        if (list_has_agg && list_has_col)
-        {
-            fprintf(stderr, "SQL 错误：聚合查询不能混用普通列（暂不支持 GROUP BY）\n");
-            return 1;
-        }
+        /* 聚合与普通列混用是否合法，要等解析到 GROUP BY 后才能判定 */
     }
     if (lx->kind != T_IDENT || !kw_is(lx->text, "from"))
     {
@@ -479,7 +642,8 @@ static int parse_select(lexer_t *lx, stmt_t *out)
         rc = stmt_parse_query_all(out);
         goto tail;
     }
-    if (lx->kind == T_IDENT && (kw_is(lx->text, "limit") || kw_is(lx->text, "order")))
+    if (lx->kind == T_IDENT && (kw_is(lx->text, "limit") || kw_is(lx->text, "order") ||
+                                kw_is(lx->text, "group") || kw_is(lx->text, "having")))
     {
         rc = stmt_parse_query_all(out);
         goto tail;
@@ -634,13 +798,43 @@ tail:
     {
         return 1;
     }
+    if (parse_group_having_tail(lx, out) != 0)
+    {
+        return 1;
+    }
     if (parse_order_tail(lx, out) != 0)
     {
         return 1;
     }
-    if (nagg > 0 && out->has_order)
+    if (out->has_group)
     {
-        fprintf(stderr, "SQL 错误：聚合查询暂不支持 ORDER BY（无 GROUP BY 时只输出一行）\n");
+        if (nsel == 0)
+        {
+            fprintf(stderr, "SQL 错误：GROUP BY 时 SELECT 列表须为分组列或聚合，不能用 *\n");
+            return 1;
+        }
+        for (int i = 0; i < nsel; i++)
+        {
+            if (!item_agg[i] && item_ref[i] != out->group_col)
+            {
+                fprintf(stderr, "SQL 错误：列必须出现在 GROUP BY 中或被聚合（教学版仅支持按分组列取普通列）\n");
+                return 1;
+            }
+        }
+        if (out->has_order && out->order_col != out->group_col)
+        {
+            fprintf(stderr, "SQL 错误：分组查询暂只支持按 GROUP BY 列排序\n");
+            return 1;
+        }
+    }
+    else if (list_has_agg && list_has_col)
+    {
+        fprintf(stderr, "SQL 错误：聚合与普通列混用必须配合 GROUP BY\n");
+        return 1;
+    }
+    else if (nagg > 0 && out->has_order)
+    {
+        fprintf(stderr, "SQL 错误：无 GROUP BY 的聚合只输出一行，不支持 ORDER BY\n");
         return 1;
     }
     if (parse_limit_tail(lx, &limit) != 0)
@@ -655,10 +849,16 @@ tail:
     }
     if (nagg > 0)
     {
-        out->is_aggregate = 1;
         out->nagg = nagg;
         memcpy(out->agg_func, agg_fn, sizeof(int) * (size_t)nagg);
         memcpy(out->agg_col, agg_arg, sizeof(int) * (size_t)nagg);
+    }
+    if (nagg > 0 || out->has_group)
+    {
+        out->is_aggregate = 1;
+        out->nsel = nsel;
+        memcpy(out->sel_is_agg, item_agg, sizeof(int) * (size_t)nsel);
+        memcpy(out->sel_ref, item_ref, sizeof(int) * (size_t)nsel);
     }
     return 0;
 }

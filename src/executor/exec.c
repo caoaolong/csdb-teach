@@ -561,7 +561,7 @@ int exec_range_cb(const char *db_path, const stmt_t *st, struct timespec t0,
     return rc;
 }
 
-/* ---------- 聚合（无 GROUP BY，单行结果） ---------- */
+/* ---------- 聚合 / GROUP BY / HAVING ---------- */
 
 typedef struct
 {
@@ -575,10 +575,13 @@ typedef struct
     char smin[256], smax[256];
 } agg_acc_t;
 
+#define AGG_MAX_METRICS 12 /* SELECT 最多 11 项 + HAVING 额外一项 */
+
 typedef struct
 {
-    agg_acc_t a[11];
+    agg_acc_t a[AGG_MAX_METRICS];
     int n;
+    int having_idx; /* HAVING 左值对应的指标下标；-1 表示无 HAVING */
 } agg_ctx_t;
 
 static int agg_col_is_int(int col)
@@ -591,6 +594,33 @@ static int64_t agg_int_field(const student_t *r, int col)
     if (col == 0) return r->id;
     if (col == 4) return r->age;
     return r->score;
+}
+
+static int agg_same_metric(const agg_acc_t *a, int func, int col)
+{
+    return a->func == func && a->col == col;
+}
+
+/* 取一个指标：优先复用 SELECT 中同函数同参数的累加器，否则追加（给 HAVING） */
+static int agg_metric(agg_ctx_t *c, int func, int col)
+{
+    for (int i = 0; i < c->n; i++)
+    {
+        if (agg_same_metric(&c->a[i], func, col))
+        {
+            return i;
+        }
+    }
+    if (c->n >= AGG_MAX_METRICS)
+    {
+        return -1;
+    }
+    int i = c->n++;
+    memset(&c->a[i], 0, sizeof(c->a[i]));
+    c->a[i].func = func;
+    c->a[i].col = col;
+    c->a[i].is_int = (col >= 0) && agg_col_is_int(col);
+    return i;
 }
 
 static int agg_accum_row(const void *row, void *ctx)
@@ -640,89 +670,244 @@ static int agg_accum_row(const void *row, void *ctx)
     return 0;
 }
 
-int exec_aggregate(const char *db_path, const stmt_t *st, struct timespec t0,
-                   exec_agg_out_t *out)
+/* 单个聚合指标最终值（CSV 单元；空集 SUM/AVG/MIN/MAX 为空串） */
+static void agg_finalize_cell(const agg_acc_t *a, char *cell, size_t cap)
 {
-    if (out == NULL || st->nagg <= 0 || st->nagg > 11)
+    cell[0] = '\0';
+    switch (a->func)
     {
-        return -1;
+    case AGG_COUNT:
+        snprintf(cell, cap, "%llu", (unsigned long long)a->n);
+        break;
+    case AGG_SUM:
+        if (a->n > 0)
+            snprintf(cell, cap, "%lld", (long long)a->sum);
+        break;
+    case AGG_AVG:
+        if (a->n > 0)
+            snprintf(cell, cap, "%.2f", (double)a->sum / (double)a->n);
+        break;
+    case AGG_MIN:
+    case AGG_MAX:
+        if (a->has_mm)
+        {
+            if (a->is_int)
+            {
+                int64_t v = (a->func == AGG_MIN) ? a->imin : a->imax;
+                snprintf(cell, cap, "%lld", (long long)v);
+            }
+            else
+            {
+                const char *s = (a->func == AGG_MIN) ? a->smin : a->smax;
+                char esc[512];
+                csv_escape(s, esc, sizeof(esc));
+                snprintf(cell, cap, "%s", esc);
+            }
+        }
+        break;
+    default:
+        break;
     }
-    agg_ctx_t c;
-    memset(&c, 0, sizeof(c));
-    c.n = st->nagg;
-    for (int i = 0; i < c.n; i++)
-    {
-        c.a[i].func = st->agg_func[i];
-        c.a[i].col = st->agg_col[i];
-        c.a[i].is_int = (c.a[i].col >= 0) && agg_col_is_int(c.a[i].col);
-    }
+}
 
-    /* 聚合必须吃掉全部候选行：清掉排序/限量/投影，避免提前截断 */
-    stmt_t inner = *st;
-    inner.has_order = 0;
-    inner.limit = 0;
-    inner.nproj = 0;
-
-    int rc = exec_query_cb(db_path, &inner, t0, agg_accum_row, &c);
-    if (rc == 1)
+/* HAVING 谓词求值；无 HAVING 恒真 */
+static int agg_having_ok(const agg_ctx_t *c, const stmt_t *st)
+{
+    const stmt_having_t *h = &st->having;
+    if (!h->active || c->having_idx < 0)
     {
-        /* 点查无命中：空集，COUNT=0，其余为 NULL（空字段） */
-        rc = 0;
+        return 1;
     }
-    if (rc != 0)
+    const agg_acc_t *a = &c->a[c->having_idx];
+    if (h->text_val)
     {
-        return rc;
+        const char *s = (h->func == AGG_MAX) ? a->smax : a->smin;
+        return apply_filter_op(strcmp(s, h->sval), h->op);
     }
+    double v = 0.0;
+    switch (h->func)
+    {
+    case AGG_COUNT: v = (double)a->n; break;
+    case AGG_SUM:   v = (double)a->sum; break;
+    case AGG_AVG:   v = a->n > 0 ? (double)a->sum / (double)a->n : 0.0; break;
+    case AGG_MIN:
+    case AGG_MAX:
+        v = (double)((h->func == AGG_MIN) ? a->imin : a->imax);
+        break;
+    default: break;
+    }
+    int cmp = (v > h->dval) - (v < h->dval);
+    return apply_filter_op(cmp, h->op);
+}
 
+static void group_key_cell(const student_t *r, int col, char *cell, size_t cap)
+{
+    if (agg_col_is_int(col))
+    {
+        int64_t v = agg_int_field(r, col);
+        snprintf(cell, cap, "%lld", (long long)v);
+    }
+    else
+    {
+        char esc[512];
+        csv_escape(text_field(r, col), esc, sizeof(esc));
+        snprintf(cell, cap, "%s", esc);
+    }
+}
+
+/* 按 SELECT 项顺序拼一行：分组列取键值，其余取聚合结果 */
+static int agg_format_row(const stmt_t *st, const agg_ctx_t *c,
+                          const student_t *key_row, char *out, size_t cap)
+{
     size_t pos = 0;
-    out->csv[0] = '\0';
-    for (int i = 0; i < c.n; i++)
+    int nitems = st->nsel > 0 ? st->nsel : st->nagg;
+    for (int i = 0; i < nitems; i++)
     {
-        const agg_acc_t *a = &c.a[i];
         char cell[512];
         cell[0] = '\0';
-        switch (a->func)
+        if (st->nsel > 0 && !st->sel_is_agg[i])
         {
-        case AGG_COUNT:
-            snprintf(cell, sizeof(cell), "%llu", (unsigned long long)a->n);
-            break;
-        case AGG_SUM:
-            if (a->n > 0)
-                snprintf(cell, sizeof(cell), "%lld", (long long)a->sum);
-            break;
-        case AGG_AVG:
-            if (a->n > 0)
-                snprintf(cell, sizeof(cell), "%.2f", (double)a->sum / (double)a->n);
-            break;
-        case AGG_MIN:
-        case AGG_MAX:
-            if (a->has_mm)
+            if (key_row != NULL)
             {
-                if (a->is_int)
-                {
-                    int64_t v = (a->func == AGG_MIN) ? a->imin : a->imax;
-                    snprintf(cell, sizeof(cell), "%lld", (long long)v);
-                }
-                else
-                {
-                    const char *s = (a->func == AGG_MIN) ? a->smin : a->smax;
-                    char esc[512];
-                    csv_escape(s, esc, sizeof(esc));
-                    snprintf(cell, sizeof(cell), "%s", esc);
-                }
+                group_key_cell(key_row, st->sel_ref[i], cell, sizeof(cell));
             }
-            break;
-        default:
-            break;
         }
-        int n = snprintf(out->csv + pos, sizeof(out->csv) - pos, "%s%s",
-                         i > 0 ? "," : "", cell);
-        if (n < 0 || (size_t)n >= sizeof(out->csv) - pos)
+        else
+        {
+            int mi = (st->nsel > 0) ? st->sel_ref[i] : i;
+            if (mi >= 0 && mi < c->n)
+            {
+                agg_finalize_cell(&c->a[mi], cell, sizeof(cell));
+            }
+        }
+        int n = snprintf(out + pos, cap - pos, "%s%s", i > 0 ? "," : "", cell);
+        if (n < 0 || (size_t)n >= cap - pos)
         {
             return -2;
         }
         pos += (size_t)n;
     }
+    return 0;
+}
+
+static int group_key_equal(const student_t *a, const student_t *b, int col)
+{
+    if (agg_col_is_int(col))
+    {
+        return agg_int_field(a, col) == agg_int_field(b, col);
+    }
+    return strcmp(text_field(a, col), text_field(b, col)) == 0;
+}
+
+/* 初始化指标：SELECT 聚合 + HAVING 额外聚合 */
+static void agg_ctx_init(agg_ctx_t *c, const stmt_t *st)
+{
+    memset(c, 0, sizeof(*c));
+    c->having_idx = -1;
+    for (int i = 0; i < st->nagg && i < AGG_MAX_METRICS; i++)
+    {
+        int mi = agg_metric(c, st->agg_func[i], st->agg_col[i]);
+        (void)mi;
+    }
+    if (st->having.active)
+    {
+        c->having_idx = agg_metric(c, st->having.func, st->having.col);
+    }
+}
+
+int exec_aggregate_cb(const char *db_path, const stmt_t *st, struct timespec t0,
+                      exec_csv_row_cb cb, void *ctx)
+{
+    if (st == NULL || (!st->is_aggregate && !st->has_group))
+    {
+        return -1;
+    }
+
+    /* 先吃掉全部候选行：清排序/限量/投影，避免扫描提前截断 */
+    student_vec_t vec;
+    memset(&vec, 0, sizeof(vec));
+    stmt_t inner = *st;
+    inner.has_order = 0;
+    inner.limit = 0;
+    inner.nproj = 0;
+
+    int rc = exec_query_cb(db_path, &inner, t0, vec_collect, &vec);
+    if (rc == 1)
+    {
+        rc = 0; /* 点查无命中：按空集处理 */
+    }
+    if (rc != 0)
+    {
+        free(vec.v);
+        return rc;
+    }
+
+    int emitted = 0;
+    char line[2048];
+
+    if (st->has_group)
+    {
+        /* 按分组键排序后连续分段；ORDER BY 仅允许分组列（parser 已校验） */
+        g_order_idx = st->group_col;
+        g_order_desc = st->has_order ? st->order_desc : 0;
+        if (vec.n > 1)
+        {
+            qsort(vec.v, vec.n, sizeof(vec.v[0]), cmp_student_order);
+        }
+        for (size_t i = 0; i < vec.n; )
+        {
+            size_t j = i + 1;
+            while (j < vec.n &&
+                   group_key_equal(&vec.v[i], &vec.v[j], st->group_col))
+            {
+                j++;
+            }
+            agg_ctx_t c;
+            agg_ctx_init(&c, st);
+            for (size_t k = i; k < j; k++)
+            {
+                agg_accum_row(&vec.v[k], &c);
+            }
+            if (agg_having_ok(&c, st) &&
+                (st->limit <= 0 || emitted < st->limit))
+            {
+                if (agg_format_row(st, &c, &vec.v[i], line, sizeof(line)) != 0 ||
+                    (cb != NULL && cb(line, ctx) != 0))
+                {
+                    free(vec.v);
+                    return -2;
+                }
+                emitted++;
+            }
+            i = j;
+            if (st->limit > 0 && emitted >= st->limit)
+            {
+                break;
+            }
+        }
+    }
+    else
+    {
+        /* 无 GROUP BY：整体一组；空集也输出一行（COUNT=0，其余 NULL），除非 HAVING 过滤 */
+        agg_ctx_t c;
+        agg_ctx_init(&c, st);
+        for (size_t i = 0; i < vec.n; i++)
+        {
+            agg_accum_row(&vec.v[i], &c);
+        }
+        if (agg_having_ok(&c, st) &&
+            agg_format_row(st, &c, vec.n > 0 ? &vec.v[0] : NULL,
+                           line, sizeof(line)) == 0)
+        {
+            if (cb != NULL && cb(line, ctx) != 0)
+            {
+                free(vec.v);
+                return -2;
+            }
+        }
+    }
+
+    free(vec.v);
     return 0;
 }
 
