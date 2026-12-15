@@ -40,6 +40,17 @@ typedef struct
     char sval[256];
 } stmt_pred_t;
 
+/* 聚合函数（v4.2，无 GROUP BY） */
+typedef enum
+{
+    AGG_NONE = 0,
+    AGG_COUNT,
+    AGG_SUM,
+    AGG_AVG,
+    AGG_MIN,
+    AGG_MAX
+} agg_func_t;
+
 /* 列赋值（update 用）：列在行内的字节偏移 + 值 */
 typedef struct
 {
@@ -59,6 +70,11 @@ typedef struct
     int limit;                /* 0=不限；>0=最多输出行数 */
     int proj[11];             /* 列投影下标（COLS 序）；nproj=0 表示 * */
     int nproj;
+    int explain;              /* 1=EXPLAIN：只生成执行计划，不真正执行 */
+    int is_aggregate;         /* 1=SELECT 列表全部为聚合函数 */
+    int nagg;                 /* 聚合项个数 */
+    agg_func_t agg_func[11];  /* 每项聚合函数 */
+    int agg_col[11];          /* 聚合参数列下标；-1 表示 COUNT(*) */
     int has_order;            /* ORDER BY 是否存在 */
     int order_col;            /* ORDER BY 列下标 */
     int order_desc;           /* 1=DESC，0=ASC */

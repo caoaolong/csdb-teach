@@ -561,6 +561,171 @@ int exec_range_cb(const char *db_path, const stmt_t *st, struct timespec t0,
     return rc;
 }
 
+/* ---------- 聚合（无 GROUP BY，单行结果） ---------- */
+
+typedef struct
+{
+    int func;        /* agg_func_t */
+    int col;         /* 列下标；-1 = COUNT(*) */
+    int is_int;
+    uint64_t n;      /* 累计行数（COUNT / AVG 分母） */
+    int64_t sum;     /* SUM/AVG 整数和 */
+    int has_mm;      /* MIN/MAX 是否已有值 */
+    int64_t imin, imax;
+    char smin[256], smax[256];
+} agg_acc_t;
+
+typedef struct
+{
+    agg_acc_t a[11];
+    int n;
+} agg_ctx_t;
+
+static int agg_col_is_int(int col)
+{
+    return col == 0 || col == 4 || col == 8;
+}
+
+static int64_t agg_int_field(const student_t *r, int col)
+{
+    if (col == 0) return r->id;
+    if (col == 4) return r->age;
+    return r->score;
+}
+
+static int agg_accum_row(const void *row, void *ctx)
+{
+    const student_t *r = (const student_t *)row;
+    agg_ctx_t *c = (agg_ctx_t *)ctx;
+    for (int i = 0; i < c->n; i++)
+    {
+        agg_acc_t *a = &c->a[i];
+        a->n++;
+        if (a->func == AGG_SUM || a->func == AGG_AVG)
+        {
+            a->sum += agg_int_field(r, a->col);
+        }
+        else if (a->func == AGG_MIN || a->func == AGG_MAX)
+        {
+            if (a->is_int)
+            {
+                int64_t v = agg_int_field(r, a->col);
+                if (!a->has_mm)
+                {
+                    a->imin = a->imax = v;
+                    a->has_mm = 1;
+                }
+                else if (v < a->imin) a->imin = v;
+                else if (v > a->imax) a->imax = v;
+            }
+            else
+            {
+                const char *s = text_field(r, a->col);
+                if (!a->has_mm)
+                {
+                    snprintf(a->smin, sizeof(a->smin), "%s", s);
+                    snprintf(a->smax, sizeof(a->smax), "%s", s);
+                    a->has_mm = 1;
+                }
+                else
+                {
+                    if (strcmp(s, a->smin) < 0)
+                        snprintf(a->smin, sizeof(a->smin), "%s", s);
+                    if (strcmp(s, a->smax) > 0)
+                        snprintf(a->smax, sizeof(a->smax), "%s", s);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int exec_aggregate(const char *db_path, const stmt_t *st, struct timespec t0,
+                   exec_agg_out_t *out)
+{
+    if (out == NULL || st->nagg <= 0 || st->nagg > 11)
+    {
+        return -1;
+    }
+    agg_ctx_t c;
+    memset(&c, 0, sizeof(c));
+    c.n = st->nagg;
+    for (int i = 0; i < c.n; i++)
+    {
+        c.a[i].func = st->agg_func[i];
+        c.a[i].col = st->agg_col[i];
+        c.a[i].is_int = (c.a[i].col >= 0) && agg_col_is_int(c.a[i].col);
+    }
+
+    /* 聚合必须吃掉全部候选行：清掉排序/限量/投影，避免提前截断 */
+    stmt_t inner = *st;
+    inner.has_order = 0;
+    inner.limit = 0;
+    inner.nproj = 0;
+
+    int rc = exec_query_cb(db_path, &inner, t0, agg_accum_row, &c);
+    if (rc == 1)
+    {
+        /* 点查无命中：空集，COUNT=0，其余为 NULL（空字段） */
+        rc = 0;
+    }
+    if (rc != 0)
+    {
+        return rc;
+    }
+
+    size_t pos = 0;
+    out->csv[0] = '\0';
+    for (int i = 0; i < c.n; i++)
+    {
+        const agg_acc_t *a = &c.a[i];
+        char cell[512];
+        cell[0] = '\0';
+        switch (a->func)
+        {
+        case AGG_COUNT:
+            snprintf(cell, sizeof(cell), "%llu", (unsigned long long)a->n);
+            break;
+        case AGG_SUM:
+            if (a->n > 0)
+                snprintf(cell, sizeof(cell), "%lld", (long long)a->sum);
+            break;
+        case AGG_AVG:
+            if (a->n > 0)
+                snprintf(cell, sizeof(cell), "%.2f", (double)a->sum / (double)a->n);
+            break;
+        case AGG_MIN:
+        case AGG_MAX:
+            if (a->has_mm)
+            {
+                if (a->is_int)
+                {
+                    int64_t v = (a->func == AGG_MIN) ? a->imin : a->imax;
+                    snprintf(cell, sizeof(cell), "%lld", (long long)v);
+                }
+                else
+                {
+                    const char *s = (a->func == AGG_MIN) ? a->smin : a->smax;
+                    char esc[512];
+                    csv_escape(s, esc, sizeof(esc));
+                    snprintf(cell, sizeof(cell), "%s", esc);
+                }
+            }
+            break;
+        default:
+            break;
+        }
+        int n = snprintf(out->csv + pos, sizeof(out->csv) - pos, "%s%s",
+                         i > 0 ? "," : "", cell);
+        if (n < 0 || (size_t)n >= sizeof(out->csv) - pos)
+        {
+            return -2;
+        }
+        pos += (size_t)n;
+    }
+    return 0;
+}
+
 int exec_update(const char *db_path, const stmt_t *st)
 {
     db_header_t hdr;

@@ -160,6 +160,17 @@ static int kw_is(const char *a, const char *b)
     return *a == '\0' && *b == '\0';
 }
 
+/* 聚合关键字 -> 枚举；非聚合返回 AGG_NONE */
+static agg_func_t agg_keyword(const char *s)
+{
+    if (kw_is(s, "count")) return AGG_COUNT;
+    if (kw_is(s, "sum")) return AGG_SUM;
+    if (kw_is(s, "avg")) return AGG_AVG;
+    if (kw_is(s, "min")) return AGG_MIN;
+    if (kw_is(s, "max")) return AGG_MAX;
+    return AGG_NONE;
+}
+
 /* WHERE id = N（SELECT/UPDATE/DELETE 共用） */
 static int parse_where_id(lexer_t *lx, char *idbuf, size_t cap)
 {
@@ -331,13 +342,19 @@ static int parse_order_tail(lexer_t *lx, stmt_t *out)
 
 static int parse_select(lexer_t *lx, stmt_t *out)
 {
-    /* SELECT (*|列清单) FROM students ... */
+    /* SELECT (*|列清单|聚合清单) FROM students ... */
     lex_next(lx);
     int proj[11];
     int nproj = 0;
+    int agg_fn[11];
+    int agg_arg[11];
+    int nagg = 0;
+    int list_has_agg = 0;
+    int list_has_col = 0;
     if (lx->kind == T_STAR)
     {
         lex_next(lx);
+        list_has_col = 1;
     }
     else
     {
@@ -345,38 +362,99 @@ static int parse_select(lexer_t *lx, stmt_t *out)
         {
             if (lx->kind != T_IDENT)
             {
-                fprintf(stderr, "SQL 错误：SELECT 后需要 * 或列名\n");
+                fprintf(stderr, "SQL 错误：SELECT 后需要 *、列名或聚合函数\n");
                 return 1;
             }
-            int idx = stmt_col_index(lx->text);
-            if (idx < 0)
+            agg_func_t af = agg_keyword(lx->text);
+            if (af != AGG_NONE)
             {
-                fprintf(stderr, "SQL 错误：未知列 %s\n", lx->text);
-                return 1;
-            }
-            int dup = 0;
-            for (int i = 0; i < nproj; i++)
-            {
-                if (proj[i] == idx)
+                /* COUNT(*) / COUNT(col) / SUM|AVG|MIN|MAX(col) */
+                lex_next(lx); /* 函数名 */
+                if (lx->kind != T_LPAREN)
                 {
-                    dup = 1;
-                    break;
+                    fprintf(stderr, "SQL 错误：聚合函数 %s 后需要 (\n",
+                            af == AGG_COUNT ? "COUNT" : "聚合");
+                    return 1;
                 }
+                lex_next(lx); /* ( */
+                int col = -1;
+                if (af == AGG_COUNT && lx->kind == T_STAR)
+                {
+                    lex_next(lx);
+                }
+                else
+                {
+                    if (lx->kind != T_IDENT)
+                    {
+                        fprintf(stderr, "SQL 错误：%s 需要列参数（COUNT 可用 *）\n",
+                                af == AGG_COUNT ? "COUNT" : "该聚合函数");
+                        return 1;
+                    }
+                    col = stmt_col_index(lx->text);
+                    if (col < 0)
+                    {
+                        fprintf(stderr, "SQL 错误：未知列 %s\n", lx->text);
+                        return 1;
+                    }
+                    if ((af == AGG_SUM || af == AGG_AVG) && !stmt_col_is_int(col))
+                    {
+                        fprintf(stderr, "SQL 错误：SUM/AVG 只支持数值列\n");
+                        return 1;
+                    }
+                    lex_next(lx);
+                }
+                if (lx->kind != T_RPAREN)
+                {
+                    fprintf(stderr, "SQL 错误：聚合函数缺少 )\n");
+                    return 1;
+                }
+                lex_next(lx); /* ) */
+                if (nagg < 11)
+                {
+                    agg_fn[nagg] = (int)af;
+                    agg_arg[nagg] = col;
+                    nagg++;
+                }
+                list_has_agg = 1;
             }
-            if (!dup && nproj < 11)
+            else
             {
-                proj[nproj++] = idx;
+                int idx = stmt_col_index(lx->text);
+                if (idx < 0)
+                {
+                    fprintf(stderr, "SQL 错误：未知列 %s\n", lx->text);
+                    return 1;
+                }
+                int dup = 0;
+                for (int i = 0; i < nproj; i++)
+                {
+                    if (proj[i] == idx)
+                    {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (!dup && nproj < 11)
+                {
+                    proj[nproj++] = idx;
+                }
+                lex_next(lx);
+                list_has_col = 1;
             }
-            lex_next(lx);
             if (lx->kind != T_COMMA)
             {
                 break;
             }
             lex_next(lx);
         }
-        if (nproj == 0)
+        if (nproj == 0 && nagg == 0)
         {
-            fprintf(stderr, "SQL 错误：SELECT 后需要 * 或列名\n");
+            fprintf(stderr, "SQL 错误：SELECT 后需要 *、列名或聚合函数\n");
+            return 1;
+        }
+        if (list_has_agg && list_has_col)
+        {
+            fprintf(stderr, "SQL 错误：聚合查询不能混用普通列（暂不支持 GROUP BY）\n");
             return 1;
         }
     }
@@ -560,6 +638,11 @@ tail:
     {
         return 1;
     }
+    if (nagg > 0 && out->has_order)
+    {
+        fprintf(stderr, "SQL 错误：聚合查询暂不支持 ORDER BY（无 GROUP BY 时只输出一行）\n");
+        return 1;
+    }
     if (parse_limit_tail(lx, &limit) != 0)
     {
         return 1;
@@ -569,6 +652,13 @@ tail:
     {
         memcpy(out->proj, proj, sizeof(int) * (size_t)nproj);
         out->nproj = nproj;
+    }
+    if (nagg > 0)
+    {
+        out->is_aggregate = 1;
+        out->nagg = nagg;
+        memcpy(out->agg_func, agg_fn, sizeof(int) * (size_t)nagg);
+        memcpy(out->agg_col, agg_arg, sizeof(int) * (size_t)nagg);
     }
     return 0;
 }
@@ -828,7 +918,21 @@ int sql_parse(const char *sql, stmt_t *out)
         return 1;
     }
     int rc;
-    if (kw_is(lx.text, "select"))
+    if (kw_is(lx.text, "explain"))
+    {
+        lex_next(&lx);
+        if (lx.kind != T_IDENT || !kw_is(lx.text, "select"))
+        {
+            fprintf(stderr, "SQL 错误：目前只支持 EXPLAIN SELECT ...\n");
+            return 1;
+        }
+        rc = parse_select(&lx, out);
+        if (rc == 0)
+        {
+            out->explain = 1;
+        }
+    }
+    else if (kw_is(lx.text, "select"))
     {
         rc = parse_select(&lx, out);
     }
