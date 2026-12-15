@@ -1,6 +1,6 @@
 # csdb-teach
 
-教学用的小型关系数据库：从 4KB 页、B+ 树索引、WAL 一直做到 SQL / GraphQL 接口，配套终端客户端、二进制文件查看器和数据生成器。C11 写引擎，Node.js 写工具。
+教学用的小型关系数据库：从 4KB 页、B+ 树索引、WAL 一直做到 SQL / GraphQL 接口，配套终端客户端、JDBC 驱动、二进制文件查看器和数据生成器。C11 写引擎，Node.js/Java 写外围工具。
 
 当前版本 **v4**：单文件多表（`CSDBD004`），索引内嵌在数据文件里，页级校验和 + 预写日志。
 
@@ -16,6 +16,7 @@ inc/                    头文件
 src/                    对应实现
 scripts/
   regress.ps1           全链路回归（构建 → 导入 → serve → SQL/GraphQL → fm）
+  jdbc-smoke.ps1        JDBC 最小驱动冒烟（构建 → 起库 → 查询/更新/事务）
   import.sql            SQLite 风格的表结构参考（教学对照用）
 third_party/
   mongoose/             HTTP 服务（单文件 C 库）
@@ -24,6 +25,7 @@ tools/
   csdb-client/          终端 SQL 客户端 + 本地 GraphiQL 网页
   csdb-fm/              文件格式 TUI 查看器（页 / 记录 / B+ 树 / 布局）
   csdb-gd/              faker 造数，导出 CSV
+  csdb-jdbc/            最小 JDBC 驱动（通过 HTTP /sql 适配，JDK 17 + Maven）
 build/                  构建产物与样例库（已 gitignore）
 ```
 
@@ -42,6 +44,12 @@ make clean    # 只删构建产物，保留 *.csv / *.csdb / *.csdb-wal
 cd tools/csdb-client && npm install && npm run build
 cd tools/csdb-fm     && npm install && npm run build
 cd tools/csdb-gd     && npm install && npm run build
+```
+
+JDBC 驱动需要 JDK 17+ 和 Maven：
+
+```bash
+cd tools/csdb-jdbc && mvn -DskipTests package
 ```
 
 ## 快速开始
@@ -134,6 +142,20 @@ curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -
 { student(id: 500) { id name score } }
 ```
 
+## JDBC 驱动
+
+`tools/csdb-jdbc` 提供最小 JDBC 驱动，通过 HTTP `/sql` 适配当前服务，URL 为：
+
+```text
+jdbc:csdb://127.0.0.1:18080
+```
+
+支持 `Statement` 查询/更新、内存 `ResultSet`、列元数据，以及 `setAutoCommit/commit/rollback` 到服务端事务的映射；暂不支持 `PreparedStatement` 和 GUI 工具所需的完整 `DatabaseMetaData`。详见 [`tools/csdb-jdbc/README.md`](tools/csdb-jdbc/README.md)。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
+```
+
 ## 文件格式（v4）
 
 ```
@@ -168,6 +190,12 @@ cd tools/csdb-client && npm test
 cd tools/csdb-gd && npm test
 ```
 
+JDBC 驱动冒烟：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
+```
+
 ## 已知限制（教学定位）
 
 - **事务是单版本、单事务的**：同一时刻只允许一个活动事务，没有锁和并发控制；mongoose 单线程串行处理请求，多连接同时写会收到“已有活动事务”错误。没有隔离级别、保存点和语句级回滚——事务内某条写语句发生 IO/索引硬错误时，整个事务自动回滚（“未找到 id”“id 重复”这类业务错误不会改动数据，事务保留）。
@@ -185,7 +213,8 @@ cd tools/csdb-gd && npm test
 
 ## 版本
 
-- **v4.4**（当前）：查询表达力补全——文本列 `LIKE`（`%`/`_`，UTF-8 字符级通配）、`SELECT DISTINCT` 投影去重（含与 `ORDER BY/LIMIT` 组合的正确截断顺序）、分组结果按 SELECT 中的聚合表达式排序；`EXPLAIN` 展示对应节点；回归 142 例。
+- **v4.5-jdbc**（当前）：新增 `tools/csdb-jdbc` 最小 JDBC 驱动，通过 HTTP `/sql` 适配查询、更新、结果集元数据和事务提交/回滚；提供 `scripts/jdbc-smoke.ps1` 冒烟验证。
+- **v4.4**：查询表达力补全——文本列 `LIKE`（`%`/`_`，UTF-8 字符级通配）、`SELECT DISTINCT` 投影去重（含与 `ORDER BY/LIMIT` 组合的正确截断顺序）、分组结果按 SELECT 中的聚合表达式排序；`EXPLAIN` 展示对应节点；回归 142 例。
 - **v4.3**：`GROUP BY` 单列分组与 `HAVING` 聚合过滤，分组列/聚合可按任意顺序出现在 SELECT，支持分组键排序与 `LIMIT`；`EXPLAIN` 展示分组与 HAVING；回归 129 例。
 - **v4.2**：`EXPLAIN` 执行计划与无分组聚合 `COUNT/SUM/AVG/MIN/MAX`；聚合可复用现有 WHERE/范围/AND-OR 扫描路径，空集返回 `0/NULL`；回归 106 例。
 - **v4.1**：事务 `BEGIN/COMMIT/ROLLBACK`，页级 UNDO 前像 + 崩溃未提交事务自动撤销，事务内新页回滚截断；回归 91 例。

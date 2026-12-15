@@ -18,3 +18,7 @@
 !tools/**/test/**/*.csv
 
 .workbuddy/
+
+# Java / Maven
+target/
+*.class
