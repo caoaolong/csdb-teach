@@ -1050,11 +1050,13 @@ static char *server_exec_sql(server_t *server, const char *sql,
     memset(&st, 0, sizeof(st));
     if (sql_parse(sql, &st) != 0)
     {
-        return json_err("SQL 解析失败（支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/DESCRIBE/BEGIN/COMMIT/ROLLBACK）");
+        return json_err("SQL 解析失败（支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/DESCRIBE/BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE）");
     }
 
     /* 事务控制语句：句柄保存在当前会话槽里 */
-    if (st.type == STMT_BEGIN || st.type == STMT_COMMIT || st.type == STMT_ROLLBACK)
+    if (st.type == STMT_BEGIN || st.type == STMT_COMMIT ||
+        st.type == STMT_ROLLBACK || st.type == STMT_SAVEPOINT ||
+        st.type == STMT_ROLLBACK_TO || st.type == STMT_RELEASE_SAVEPOINT)
     {
         rows_t r;
         memset(&r, 0, sizeof(r));
@@ -1092,6 +1094,38 @@ static char *server_exec_sql(server_t *server, const char *sql,
             }
             sess->txn = NULL;
             return json_ok(&r, "已提交");
+        }
+        if (st.type == STMT_SAVEPOINT)
+        {
+            int rc = sess->txn->savepoint(sess->txn, st.savepoint);
+            if (rc != 0)
+            {
+                return json_err(rc == 1 ? "保存点名称无效或数量已达上限（32 个）"
+                                        : "创建保存点失败（IO 错误）");
+            }
+            return json_ok(&r, "保存点已创建");
+        }
+        if (st.type == STMT_ROLLBACK_TO)
+        {
+            int rc = sess->txn->rollback_to(sess->txn, st.savepoint);
+            if (rc == 1)
+            {
+                return json_err("保存点不存在");
+            }
+            if (rc != 0)
+            {
+                return json_err("回滚到保存点过程中出现 IO 错误，可继续 ROLLBACK 整个事务");
+            }
+            return json_ok(&r, "已回滚到保存点");
+        }
+        if (st.type == STMT_RELEASE_SAVEPOINT)
+        {
+            int rc = sess->txn->release_savepoint(sess->txn, st.savepoint);
+            if (rc == 1)
+            {
+                return json_err("保存点不存在");
+            }
+            return json_ok(&r, "保存点已释放");
         }
         {
             int rc = sess->txn->rollback(sess->txn);

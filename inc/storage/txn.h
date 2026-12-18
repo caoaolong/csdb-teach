@@ -27,6 +27,8 @@ typedef struct txn_undo_entry
     unsigned char *img; /* PAGE_SIZE 字节修改前镜像 */
 } undo_entry_t;
 
+typedef struct txn_savepoint txn_savepoint_t;
+
 /* 事务对象（方法指针在 txn_begin 中绑定，可按 t->commit(t) 方式调用） */
 struct txn
 {
@@ -38,6 +40,9 @@ struct txn
     size_t n;
     size_t cap;
     txn_mgr_t *mgr;
+    txn_savepoint_t *savepoints;
+    size_t nsavepoints;
+    size_t capsavepoints;
 
     int (*commit)(struct txn *txn);
     int (*rollback)(struct txn *txn);
@@ -45,6 +50,9 @@ struct txn
                         const unsigned char *before);
     int (*is_active)(const struct txn *txn);
     uint32_t (*get_id)(const struct txn *txn);
+    int (*savepoint)(struct txn *txn, const char *name);
+    int (*rollback_to)(struct txn *txn, const char *name);
+    int (*release_savepoint)(struct txn *txn, const char *name);
 };
 
 /* 开启事务：成功返回 0 且 *out 为句柄（调用方用 txn_commit/txn_rollback 结束并释放）；
@@ -70,5 +78,12 @@ uint32_t txn_get_id(const txn_t *txn);
  * txn 为 NULL/未激活直接返回 0；WAL 写失败返回 -1（调用方应中止该语句）。 */
 int txn_capture_page(txn_t *txn, const char *db_path, uint32_t page_no,
                      const unsigned char *before);
+
+/* 保存点：保存点是事务内的命名回滚点，不写独立日志；记录当时的文件页数，
+ * 并在此后首次改页时按保存点分别保存该页前像（内存）。
+ * 成功返回 0；未激活/名称非法/保存点不存在/数量超限返回 1；IO 错误返回 -1。 */
+int txn_savepoint(txn_t *txn, const char *name);
+int txn_rollback_to_savepoint(txn_t *txn, const char *name);
+int txn_release_savepoint(txn_t *txn, const char *name);
 
 #endif

@@ -1499,14 +1499,43 @@ static int sql_parser_parse(sql_parser_t *parser)
     {
         rc = parser->parse_describe(parser);
     }
-    /* 事务相关 */
+    /* 事务/保存点相关 */
     else if (kw_is(lx->text, "begin") || kw_is(lx->text, "commit") ||
-             kw_is(lx->text, "rollback") || kw_is(lx->text, "start"))
+             kw_is(lx->text, "rollback") || kw_is(lx->text, "start") ||
+             kw_is(lx->text, "savepoint") || kw_is(lx->text, "release"))
     {
         char first[16];
         snprintf(first, sizeof(first), "%.15s", lx->text);
         lex_next(lx);
-        if (kw_is(first, "start"))
+        if (kw_is(first, "savepoint"))
+        {
+            if (lx->kind != T_IDENT)
+            {
+                fprintf(stderr, "SQL 错误：SAVEPOINT 后需要名称\n");
+                return 1;
+            }
+            snprintf(out->savepoint, sizeof(out->savepoint), "%.31s", lx->text);
+            lex_next(lx);
+            out->type = STMT_SAVEPOINT;
+            rc = 0;
+        }
+        else if (kw_is(first, "release"))
+        {
+            if (lx->kind == T_IDENT && kw_is(lx->text, "savepoint"))
+            {
+                lex_next(lx);
+            }
+            if (lx->kind != T_IDENT)
+            {
+                fprintf(stderr, "SQL 错误：RELEASE SAVEPOINT 后需要名称\n");
+                return 1;
+            }
+            snprintf(out->savepoint, sizeof(out->savepoint), "%.31s", lx->text);
+            lex_next(lx);
+            out->type = STMT_RELEASE_SAVEPOINT;
+            rc = 0;
+        }
+        else if (kw_is(first, "start"))
         {
             if (lx->kind != T_IDENT || !kw_is(lx->text, "transaction"))
             {
@@ -1515,6 +1544,7 @@ static int sql_parser_parse(sql_parser_t *parser)
             }
             lex_next(lx);
             out->type = STMT_BEGIN;
+            rc = 0;
         }
         else
         {
@@ -1530,17 +1560,36 @@ static int sql_parser_parse(sql_parser_t *parser)
             {
                 out->type = STMT_ROLLBACK;
             }
+            /* 可选的 WORK / TRANSACTION 后缀 */
             if (lx->kind == T_IDENT &&
                 (kw_is(lx->text, "work") || kw_is(lx->text, "transaction")))
             {
                 lex_next(lx);
             }
+            /* ROLLBACK [WORK] TO [SAVEPOINT] 名称 */
+            if (kw_is(first, "rollback") && lx->kind == T_IDENT &&
+                kw_is(lx->text, "to"))
+            {
+                lex_next(lx);
+                if (lx->kind == T_IDENT && kw_is(lx->text, "savepoint"))
+                {
+                    lex_next(lx);
+                }
+                if (lx->kind != T_IDENT)
+                {
+                    fprintf(stderr, "SQL 错误：ROLLBACK TO 后需要保存点名称\n");
+                    return 1;
+                }
+                snprintf(out->savepoint, sizeof(out->savepoint), "%.31s", lx->text);
+                lex_next(lx);
+                out->type = STMT_ROLLBACK_TO;
+            }
+            rc = 0;
         }
-        rc = 0;
     }
     else
     {
-        fprintf(stderr, "SQL 错误：只支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/DESCRIBE/BEGIN/COMMIT/ROLLBACK\n");
+        fprintf(stderr, "SQL 错误：只支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/DESCRIBE/BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE\n");
         return 1;
     }
     if (rc != 0)

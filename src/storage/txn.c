@@ -26,6 +26,25 @@ struct txn_mgr
     txn_t *(*current)(txn_mgr_t *mgr);
 };
 
+/* 保存点：名称、创建时的文件页数、创建后首次改页时保存的页前像 */
+#define TXN_SP_MAX 32
+#define TXN_SP_NAME_MAX 32
+
+typedef struct
+{
+    uint32_t page_no;
+    unsigned char *img;
+} sp_page_t;
+
+struct txn_savepoint
+{
+    char name[TXN_SP_NAME_MAX];
+    uint32_t npage;
+    sp_page_t *pages;
+    size_t n;
+    size_t cap;
+};
+
 static int mgr_add(txn_mgr_t *m, txn_t *t)
 {
     if (m == NULL || t == NULL || m->count >= TXN_REG_MAX)
@@ -71,6 +90,52 @@ static void undo_clear(txn_t *t)
     }
     t->n = 0;
     /* 保留容量缓冲，避免每个事务重新分配 */
+}
+
+static void savepoint_free(txn_savepoint_t *sp)
+{
+    if (sp == NULL)
+    {
+        return;
+    }
+    for (size_t i = 0; i < sp->n; i++)
+    {
+        free(sp->pages[i].img);
+    }
+    free(sp->pages);
+    memset(sp, 0, sizeof(*sp));
+}
+
+static void savepoints_clear(txn_t *t)
+{
+    if (t == NULL)
+    {
+        return;
+    }
+    for (size_t i = 0; i < t->nsavepoints; i++)
+    {
+        savepoint_free(&t->savepoints[i]);
+    }
+    free(t->savepoints);
+    t->savepoints = NULL;
+    t->nsavepoints = 0;
+    t->capsavepoints = 0;
+}
+
+static int savepoint_find(const txn_t *t, const char *name)
+{
+    if (t == NULL || name == NULL || name[0] == '\0')
+    {
+        return -1;
+    }
+    for (size_t i = t->nsavepoints; i > 0; i--)
+    {
+        if (strcmp(t->savepoints[i - 1].name, name) == 0)
+        {
+            return (int)(i - 1);
+        }
+    }
+    return -1;
 }
 
 static uint32_t count_pages(const char *path)
@@ -152,6 +217,9 @@ static int mgr_begin(txn_mgr_t *m, const char *db_path, txn_t **out)
     t->capture_page = txn_capture_page;
     t->is_active = txn_is_active;
     t->get_id = txn_get_id;
+    t->savepoint = txn_savepoint;
+    t->rollback_to = txn_rollback_to_savepoint;
+    t->release_savepoint = txn_release_savepoint;
     if (mgr_add(m, t) != 0)
     {
         free(t);
@@ -189,43 +257,210 @@ int txn_capture_page(txn_t *t, const char *db_path, uint32_t page_no,
     {
         return 0; /* 别的库文件：本教学版服务进程只开一个库，忽略 */
     }
+
+    int have_undo = 0;
     for (size_t i = 0; i < t->n; i++)
     {
         if (t->undo[i].page_no == page_no)
         {
-            return 0; /* 本事务已捕获过该页的最初镜像 */
+            have_undo = 1; /* 本事务已捕获过该页的最初镜像 */
+            break;
         }
     }
-
-    unsigned char *img = (unsigned char *)malloc(PAGE_SIZE);
-    if (img == NULL)
+    if (!have_undo)
     {
-        return -1;
-    }
-    memcpy(img, before, PAGE_SIZE);
+        unsigned char *img = (unsigned char *)malloc(PAGE_SIZE);
+        if (img == NULL)
+        {
+            return -1;
+        }
+        memcpy(img, before, PAGE_SIZE);
 
-    /* 先持久化撤销前像（undo 文件 fsync），再允许后续修改帧落盘 */
-    if (undo_append(t->path, t->id, page_no, img) != 0)
-    {
-        free(img);
-        return -1;
-    }
-
-    if (t->n == t->cap)
-    {
-        size_t ncap = t->cap == 0 ? 32 : t->cap * 2;
-        undo_entry_t *g = (undo_entry_t *)realloc(t->undo, ncap * sizeof(*g));
-        if (g == NULL)
+        /* 先持久化撤销前像（undo 文件 fsync），再允许后续修改帧落盘 */
+        if (undo_append(t->path, t->id, page_no, img) != 0)
         {
             free(img);
             return -1;
         }
-        t->undo = g;
-        t->cap = ncap;
+
+        if (t->n == t->cap)
+        {
+            size_t ncap = t->cap == 0 ? 32 : t->cap * 2;
+            undo_entry_t *g = (undo_entry_t *)realloc(t->undo, ncap * sizeof(*g));
+            if (g == NULL)
+            {
+                free(img);
+                return -1;
+            }
+            t->undo = g;
+            t->cap = ncap;
+        }
+        t->undo[t->n].page_no = page_no;
+        t->undo[t->n].img = img;
+        t->n++;
     }
-    t->undo[t->n].page_no = page_no;
-    t->undo[t->n].img = img;
-    t->n++;
+
+    /* 活动保存点：每个保存点各自保存“创建后第一次改页前”的镜像（仅内存）。
+     * 新分配的页（page_no >= 保存点时页数）不需要前像，回滚时直接截断。 */
+    for (size_t s = 0; s < t->nsavepoints; s++)
+    {
+        txn_savepoint_t *sp = &t->savepoints[s];
+        if (page_no >= sp->npage)
+        {
+            continue;
+        }
+        int found = 0;
+        for (size_t i = 0; i < sp->n; i++)
+        {
+            if (sp->pages[i].page_no == page_no)
+            {
+                found = 1;
+                break;
+            }
+        }
+        if (found)
+        {
+            continue;
+        }
+        unsigned char *spimg = (unsigned char *)malloc(PAGE_SIZE);
+        if (spimg == NULL)
+        {
+            return -1;
+        }
+        memcpy(spimg, before, PAGE_SIZE);
+        if (sp->n == sp->cap)
+        {
+            size_t ncap = sp->cap == 0 ? 8 : sp->cap * 2;
+            sp_page_t *g = (sp_page_t *)realloc(sp->pages, ncap * sizeof(*g));
+            if (g == NULL)
+            {
+                free(spimg);
+                return -1;
+            }
+            sp->pages = g;
+            sp->cap = ncap;
+        }
+        sp->pages[sp->n].page_no = page_no;
+        sp->pages[sp->n].img = spimg;
+        sp->n++;
+    }
+    return 0;
+}
+
+int txn_savepoint(txn_t *t, const char *name)
+{
+    if (t == NULL || !t->active || name == NULL || name[0] == '\0')
+    {
+        return 1;
+    }
+    if (t->nsavepoints >= TXN_SP_MAX)
+    {
+        return 1;
+    }
+    uint32_t npage = count_pages(t->path);
+    if (npage == 0)
+    {
+        return -1;
+    }
+    if (t->nsavepoints == t->capsavepoints)
+    {
+        size_t ncap = t->capsavepoints == 0 ? 4 : t->capsavepoints * 2;
+        txn_savepoint_t *g = (txn_savepoint_t *)realloc(t->savepoints, ncap * sizeof(*g));
+        if (g == NULL)
+        {
+            return -1;
+        }
+        t->savepoints = g;
+        t->capsavepoints = ncap;
+    }
+    txn_savepoint_t *sp = &t->savepoints[t->nsavepoints];
+    memset(sp, 0, sizeof(*sp));
+    snprintf(sp->name, sizeof(sp->name), "%.31s", name);
+    sp->npage = npage;
+    t->nsavepoints++;
+    return 0;
+}
+
+int txn_rollback_to_savepoint(txn_t *t, const char *name)
+{
+    if (t == NULL || !t->active || name == NULL || name[0] == '\0')
+    {
+        return 1;
+    }
+    int idx = savepoint_find(t, name);
+    if (idx < 0)
+    {
+        return 1;
+    }
+    txn_savepoint_t *sp = &t->savepoints[idx];
+    int rc = 0;
+
+    /* 1. 整页还原该保存点之后改过的既存页；新页靠下面的截断回收 */
+    pager_t *pg = pager_open(t->path, 1);
+    if (pg == NULL)
+    {
+        fprintf(stderr, "回滚到保存点：打开数据文件失败\n");
+        rc = -1;
+    }
+    else
+    {
+        for (size_t i = 0; i < sp->n; i++)
+        {
+            if (sp->pages[i].page_no >= sp->npage)
+            {
+                continue;
+            }
+            if (pg->restore_page(pg, sp->pages[i].page_no, sp->pages[i].img) != 0)
+            {
+                fprintf(stderr, "回滚到保存点：还原第 %u 页失败\n", sp->pages[i].page_no);
+                rc = -1;
+                break;
+            }
+        }
+        if (rc == 0 && pg->flush(pg) != 0)
+        {
+            fprintf(stderr, "回滚到保存点：刷盘失败\n");
+            rc = -1;
+        }
+        pg->close(pg);
+    }
+
+    /* 2. 截断保存点之后新增长的文件 */
+    if (db_truncate_pages(t->path, sp->npage) != 0)
+    {
+        rc = -1;
+    }
+    if (rc != 0)
+    {
+        return rc;
+    }
+
+    /* 3. 保留命中的保存点本身，丢弃其后创建的保存点 */
+    for (size_t i = (size_t)idx + 1; i < t->nsavepoints; i++)
+    {
+        savepoint_free(&t->savepoints[i]);
+    }
+    t->nsavepoints = (size_t)idx + 1;
+    return 0;
+}
+
+int txn_release_savepoint(txn_t *t, const char *name)
+{
+    if (t == NULL || !t->active || name == NULL || name[0] == '\0')
+    {
+        return 1;
+    }
+    int idx = savepoint_find(t, name);
+    if (idx < 0)
+    {
+        return 1;
+    }
+    /* RELEASE 销毁命名保存点及其后创建的所有保存点 */
+    for (size_t i = (size_t)idx; i < t->nsavepoints; i++)
+    {
+        savepoint_free(&t->savepoints[i]);
+    }
+    t->nsavepoints = (size_t)idx;
     return 0;
 }
 
@@ -245,6 +480,7 @@ int txn_commit(txn_t *t)
     /* 无活动事务：写 CHECKPOINT、压缩 redo 并清空 undo */
     (void)redo_checkpoint(t->path);
 
+    savepoints_clear(t);
     undo_clear(t);
     free(t->undo);
     if (t->mgr != NULL)
@@ -309,6 +545,7 @@ int txn_rollback(txn_t *t)
     }
     (void)redo_checkpoint(t->path);
 
+    savepoints_clear(t);
     undo_clear(t);
     free(t->undo);
     if (t->mgr != NULL)

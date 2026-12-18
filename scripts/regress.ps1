@@ -678,6 +678,93 @@ try {
     Assert-Case 'v5-reentry-redo-header-only' "len=$(Log-Len $v5redo)|" 'len=32|'
     Assert-Case 'v5-reentry-undo-header-only' "len=$(Log-Len $v5undo)|" 'len=32|'
 
+    # (6) SAVEPOINT / ROLLBACK TO SAVEPOINT / RELEASE SAVEPOINT
+    $f = Write-Case 'sp-outside.json' '{"sql":"SAVEPOINT x","session":"v5sp"}'
+    Assert-Case 'sp-outside-txn-rejected' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'sp-begin.json' '{"sql":"BEGIN","session":"v5sp"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'sp-s1.json' '{"sql":"SAVEPOINT s1","session":"v5sp"}'
+    Assert-Case 'sp-create-s1' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'sp-u90.json' '{"sql":"UPDATE students SET score = 90 WHERE id = 1","session":"v5sp"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'sp-s2.json' '{"sql":"SAVEPOINT s2","session":"v5sp"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'sp-u91.json' '{"sql":"UPDATE students SET score = 91 WHERE id = 1","session":"v5sp"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'sp-s3.json' '{"sql":"SAVEPOINT s3","session":"v5sp"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'sp-u92.json' '{"sql":"UPDATE students SET score = 92 WHERE id = 1","session":"v5sp"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'sp-rb-s2.json' '{"sql":"ROLLBACK TO SAVEPOINT s2","session":"v5sp"}'
+    Assert-Case 'sp-rollback-to-s2' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'sp-q90.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'sp-s2-image-restored' (Post-Json '/sql' $f) '"rows":["1,90"]'
+    $f = Write-Case 'sp-rb-s3.json' '{"sql":"ROLLBACK TO s3","session":"v5sp"}'
+    Assert-Case 'sp-later-savepoint-discarded' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'sp-u93.json' '{"sql":"UPDATE students SET score = 93 WHERE id = 1","session":"v5sp"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'sp-rb-s2-again.json' '{"sql":"ROLLBACK TO s2","session":"v5sp"}'
+    Assert-Case 'sp-target-savepoint-kept' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'sp-q90b.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'sp-repeat-rollback-s2' (Post-Json '/sql' $f) '"rows":["1,90"]'
+    $f = Write-Case 'sp-rel-s2.json' '{"sql":"RELEASE SAVEPOINT s2","session":"v5sp"}'
+    Assert-Case 'sp-release-s2' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'sp-rb-s2-gone.json' '{"sql":"ROLLBACK TO s2","session":"v5sp"}'
+    Assert-Case 'sp-released-savepoint-gone' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'sp-rb-s1.json' '{"sql":"ROLLBACK TO SAVEPOINT s1","session":"v5sp"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'sp-q58.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'sp-s1-image-restored' (Post-Json '/sql' $f) '"rows":["1,58"]'
+    # 回滚到较早保存点会丢弃其后创建的保存点
+    $f = Write-Case 'sp-sa.json' '{"sql":"SAVEPOINT a","session":"v5sp"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'sp-u70.json' '{"sql":"UPDATE students SET score = 70 WHERE id = 1","session":"v5sp"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'sp-sb.json' '{"sql":"SAVEPOINT b","session":"v5sp"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'sp-u71.json' '{"sql":"UPDATE students SET score = 71 WHERE id = 1","session":"v5sp"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'sp-rb-a.json' '{"sql":"ROLLBACK TO a","session":"v5sp"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'sp-q58b.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'sp-outer-savepoint-restored' (Post-Json '/sql' $f) '"rows":["1,58"]'
+    $f = Write-Case 'sp-rb-b-gone.json' '{"sql":"ROLLBACK TO b","session":"v5sp"}'
+    Assert-Case 'sp-inner-savepoint-discarded' (Post-Json '/sql' $f) '"ok":0'
+    # 回滚到保存点后继续修改并提交，提交结果应保留
+    $f = Write-Case 'sp-u72.json' '{"sql":"UPDATE students SET score = 72 WHERE id = 1","session":"v5sp"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'sp-commit.json' '{"sql":"COMMIT","session":"v5sp"}'
+    Assert-Case 'sp-commit-after-rollback' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'sp-q72.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'sp-commit-value-visible' (Post-Json '/sql' $f) '"rows":["1,72"]'
+    $f = Write-Case 'sp-after-commit.json' '{"sql":"ROLLBACK TO a","session":"v5sp"}'
+    Assert-Case 'sp-cleared-on-commit' (Post-Json '/sql' $f) '"ok":0'
+
+    # 保存点回滚同时回收事务内新增的文件页
+    $spBeforeLen = (Get-Item -LiteralPath $v5db).Length
+    $f = Write-Case 'spg-begin.json' '{"sql":"BEGIN","session":"v5spg"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'spg-save.json' '{"sql":"SAVEPOINT g","session":"v5spg"}'
+    Post-Json '/sql' $f | Out-Null
+    for ($id = 900; $id -le 915; $id++) {
+        $spgSql = '{"sql":"INSERT INTO students VALUES (' + $id + ', ''S' + $id + ''', ''sp'', ''1'', 20, ''m'', ''g'', ''c'', 60, ''sp' + $id + '@x.com'', ''1'')","session":"v5spg"}'
+        $f = Write-Case "spg-$id.json" $spgSql
+        $r = Post-Json '/sql' $f
+        if ($r -notlike '*"ok":1*') { throw "spg insert id=$id 失败: $r" }
+    }
+    $spGrownLen = (Get-Item -LiteralPath $v5db).Length
+    Assert-Case 'spg-file-grew' ("grew=" + ($spGrownLen -gt $spBeforeLen) + "|") 'grew=True|'
+    $f = Write-Case 'spg-rb.json' '{"sql":"ROLLBACK TO g","session":"v5spg"}'
+    Assert-Case 'spg-rollback' (Post-Json '/sql' $f) '"ok":1'
+    $spAfterLen = (Get-Item -LiteralPath $v5db).Length
+    Assert-Case 'spg-file-truncated' ("same=" + ($spAfterLen -eq $spBeforeLen) + "|") 'same=True|'
+    $f = Write-Case 'spg-count.json' '{"sql":"SELECT * FROM students"}'
+    Assert-Case 'spg-rows-restored' (Post-Json '/sql' $f) '"count":3'
+    $f = Write-Case 'spg-commit.json' '{"sql":"COMMIT","session":"v5spg"}'
+    Assert-Case 'spg-commit' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'spg-q900.json' '{"sql":"SELECT * FROM students WHERE id = 900"}'
+    Assert-Case 'spg-new-rows-gone' (Post-Json '/sql' $f) '"ok":0'
+
     Write-Host ""
     Write-Host "REGRESS PASS ($passed cases)"
 }

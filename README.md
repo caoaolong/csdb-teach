@@ -130,7 +130,7 @@ curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -
 | `SHOW` | `SHOW DATABASES`（当前文件即一个库）、`SHOW TABLES` |
 | `CREATE / DROP` | `CREATE TABLE 表名 [(列 类型 [约束], ...)]`、`DROP TABLE [IF EXISTS] 表名`；类型支持 `decimal(p,s)`、`int`、`varchar(n)`、`char(n)`、`date`，约束支持 `NOT NULL / NULL / DEFAULT`。表名限字母数字下划线、1–31 字符，单库最多 32 张表，单表最多 16 列 |
 | `DESCRIBE` | `DESCRIBE 表`：固定学生表返回 11 列定义；通用表返回各自列名 / 类型 / 可空性 |
-| 事务 | `BEGIN`（或 `START TRANSACTION`）、`COMMIT`、`ROLLBACK`；事务内支持 INSERT/UPDATE/DELETE，DDL 需在事务外执行 |
+| 事务 | `BEGIN`（或 `START TRANSACTION`）、`COMMIT`、`ROLLBACK`；支持 `SAVEPOINT 名称`、`ROLLBACK [WORK] TO [SAVEPOINT] 名称`、`RELEASE SAVEPOINT 名称`（保存点可嵌套，回滚到保存点保留该保存点并丢弃其后保存点，RELEASE 丢弃命名保存点及其后保存点；事务提交/回滚/崩溃恢复时保存点一并清除）。事务内支持 INSERT/UPDATE/DELETE，DDL 需在事务外执行 |
 
 **两种表结构并存**：`CREATE TABLE 表名`（不带列定义）建的是旧的固定 11 列学生结构（280B 行）；`CREATE TABLE 表名 (列定义...)` 建通用表（v4.7），列定义与行宽存本表元数据页，行按 schema 定长编码（`float`/`decimal` 按定点文本规范化，NULL 用位图）。通用表支持 `SELECT * FROM 表 [LIMIT n]` 与 `DESCRIBE`，以及 INSERT（含 NULL、空闲槽复用、redo 页差异记录）；投影/过滤/聚合/UPDATE/DELETE 目前仍只支持学生表。
 
@@ -182,7 +182,7 @@ page 0        40B 页头 + 40B 库头（CSDBD004 / version=4 / 表数 / 目录�
 ## 测试
 
 ```powershell
-# 全链路回归：构建 + 小库导入 + 起服务 + SQL/GraphQL + fm 校验（172 例）
+# 全链路回归：构建 + 小库导入 + 起服务 + SQL/GraphQL + fm 校验（193 例）
 powershell -ExecutionPolicy Bypass -File scripts\regress.ps1 -Port 18093
 ```
 
@@ -204,7 +204,7 @@ powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 
 ## 已知限制（教学定位）
 
-- **事务是单版本、单事务的**：同一时刻只允许一个活动事务，没有锁和并发控制；mongoose 单线程串行处理请求，多连接同时写会收到“已有活动事务”错误。事务句柄按 HTTP `session`（或 JDBC 连接）隔离，但没有隔离级别、保存点和语句级回滚——事务内某条写语句发生 IO/索引硬错误时，整个事务自动回滚（“未找到 id”“id 重复”这类业务错误不会改动数据，事务保留）。
+- **事务是单版本、单事务的**：同一时刻只允许一个活动事务，没有锁和并发控制；mongoose 单线程串行处理请求，多连接同时写会收到“已有活动事务”错误。事务句柄按 HTTP `session`（或 JDBC 连接）隔离，但没有隔离级别；保存点前像只保存在事务内存中（不写独立日志），崩溃时仍按 Undo 回滚整个未提交事务。事务内某条写语句发生 IO/索引硬错误时，整个事务自动回滚（“未找到 id”“id 重复”这类业务错误不会改动数据，事务保留）。
 - **DDL 不支持事务**：`CREATE/DROP TABLE` 必须在事务外执行；不带列定义的 `CREATE TABLE` 仍只建表名，沿用 280B/11 列学生结构。
 - **通用表查询能力有限**：自定义列的表目前只支持 `SELECT *`（可带 `LIMIT`）、`DESCRIBE` 和 `INSERT`；列投影/WHERE/聚合/ORDER BY/UPDATE/DELETE/GraphQL 仍面向固定 11 列学生表，通用表上的 `INSERT` 按列数位置取值（不支持部分列名清单）。
 - **没有并发控制**：没有页锁/行锁/MVCC，多客户端并发写没有隔离保证。
@@ -220,7 +220,8 @@ powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 
 ## 版本
 
-- **v5.0-redo-undo**（当前）：对齐 InnoDB 的 Redo/Undo 分离、页级 LSN、Checkpoint——页头扩为 40B 并加入 `page_lsn`；`redo.c` 记录页差异字节段，数据页落盘前先写 redo 并 fsync，无活动事务时 checkpoint 压缩日志；`undo.c` 只保存未提交事务整页前像；恢复时重放已提交 redo、按 undo 回滚未提交事务并截断新页；删除旧 `wal.c`。
+- **v5.1-savepoint**（当前）：事务对象 `txn_t` 增加 `savepoint / rollback_to / release_savepoint` 方法；`SAVEPOINT` 记录当时文件页数，此后首次改页时按保存点分别保存该页内存前像，`ROLLBACK TO` 整页还原并截断保存点后新增页；`RELEASE SAVEPOINT` 级联释放；提交/回滚/恢复时清理。回归 172 → 193 例。
+- **v5.0-redo-undo**：对齐 InnoDB 的 Redo/Undo 分离、页级 LSN、Checkpoint——页头扩为 40B 并加入 `page_lsn`；`redo.c` 记录页差异字节段，数据页落盘前先写 redo 并 fsync，无活动事务时 checkpoint 压缩日志；`undo.c` 只保存未提交事务整页前像；恢复时重放已提交 redo、按 undo 回滚未提交事务并截断新页；删除旧 `wal.c`。
 - **v4.7-schema**：支持带列定义的 `CREATE TABLE`（decimal/varchar/char/int/date、NOT NULL、DEFAULT）、`DROP TABLE IF EXISTS`、任意列数 `INSERT` 与 `NULL`（通用表按 schema 定长编码，另加 `SELECT *`/`DESCRIBE`/空闲槽复用/WAL 记录）；可正确执行 `tests/test.sql`；客户端新增 `-f/--file` 执行 SQL 文件。
 - **v4.6-session**：事务上下文对象化——`txn_t` 句柄替代 `txn.c` / `wal.c` 的进程级全局状态，pager 绑定所属事务捕获前像；HTTP `/sql`、`/graphql` 支持可选 `session` 字段按会话保存事务句柄，JDBC 驱动为每个连接生成 session id。
 - **v4.5-jdbc**：新增 `tools/csdb-jdbc` 最小 JDBC 驱动，通过 HTTP `/sql` 适配查询、更新、结果集元数据和事务提交/回滚；提供 `scripts/jdbc-smoke.ps1` 冒烟验证。

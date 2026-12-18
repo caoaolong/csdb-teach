@@ -20,7 +20,10 @@ typedef enum
     STMT_DESCRIBE,
     STMT_BEGIN,
     STMT_COMMIT,
-    STMT_ROLLBACK
+    STMT_ROLLBACK,
+    STMT_SAVEPOINT,
+    STMT_ROLLBACK_TO,
+    STMT_RELEASE_SAVEPOINT
 } stmt_type_t;
 
 /* 过滤比较符（非 id 列 WHERE 用） */
@@ -104,6 +107,7 @@ typedef struct
     int order_agg_func;       /* order_is_agg 时的 agg_func_t */
     int order_agg_col;        /* 聚合参数列；-1 = COUNT(*) */
     char table[32];           /* 目标表名；空串表示默认表 students */
+    char savepoint[32];       /* SAVEPOINT / ROLLBACK TO / RELEASE 的保存点名 */
     int is_filter;            /* STMT_QUERY：1=非 id 列过滤（扫描谓词） */
     int filter_col;           /* 过滤列下标 */
     filter_op_t filter_op;    /* 过滤比较符 */
