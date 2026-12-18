@@ -483,8 +483,10 @@ static void server_destroy(server_t *server)
 int serve_http(const char *db_path, int port)
 {
     server_t server;
+    memset(&server, 0, sizeof(server));
+    server.init = server_init;
 
-    if (server_init(&server, db_path, port) != 0)
+    if (server.init(&server, db_path, port) != 0)
     {
         return 1;
     }
@@ -1077,7 +1079,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
         }
         if (st.type == STMT_COMMIT)
         {
-            int rc = txn_commit(sess->txn);
+            int rc = sess->txn->commit(sess->txn);
             if (rc == 1)
             {
                 sess->txn = NULL;
@@ -1092,7 +1094,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
             return json_ok(&r, "已提交");
         }
         {
-            int rc = txn_rollback(sess->txn);
+            int rc = sess->txn->rollback(sess->txn);
             sess->txn = NULL; /* txn_rollback 无论成败都释放句柄 */
             if (rc == 1)
             {
@@ -1109,7 +1111,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
     txn_t *txn = sess->txn;
 
     /* DDL 涉及目录页/文件增长，教学版不允许混在 DML 事务里 */
-    if (txn_is_active(txn) &&
+    if ((txn != NULL && txn->is_active(txn)) &&
         (st.type == STMT_CREATE_TABLE || st.type == STMT_DROP_TABLE))
     {
         return json_err("事务内不支持 CREATE/DROP TABLE，请先 COMMIT 或 ROLLBACK");
@@ -1140,11 +1142,11 @@ static char *server_exec_sql(server_t *server, const char *sql,
                 if (schema_load(gpg, gtbl.hdr.meta_page, &gsch) != 0 ||
                     genrow_scan_csv(gpg, &gtbl.hdr, &gsch, st.limit, agg_csv_push, &gr) != 0)
                 {
-                    pager_close(gpg);
+                    gpg->close(gpg);
                     free(gr.buf);
                     return json_err("通用表查询失败（schema 损坏 / IO 错误）");
                 }
-                pager_close(gpg);
+                gpg->close(gpg);
                 clock_gettime(CLOCK_MONOTONIC, &t1);
                 ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
                 char cols[768];
@@ -1171,7 +1173,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
             }
             if (gpg != NULL)
             {
-                pager_close(gpg);
+                gpg->close(gpg);
             }
         }
 
@@ -1276,9 +1278,9 @@ static char *server_exec_sql(server_t *server, const char *sql,
         }
         if (rc != 0)
         {
-            if (txn_is_active(txn))
+            if (txn != NULL && txn->is_active(txn))
             {
-                (void)txn_rollback(txn);
+                (void)txn->rollback(txn);
                 sess->txn = NULL;
                 return json_err("更新失败，事务已回滚");
             }
@@ -1297,9 +1299,9 @@ static char *server_exec_sql(server_t *server, const char *sql,
         }
         if (rc != 0)
         {
-            if (txn_is_active(txn))
+            if (txn != NULL && txn->is_active(txn))
             {
-                (void)txn_rollback(txn);
+                (void)txn->rollback(txn);
                 sess->txn = NULL;
                 return json_err("删除失败，事务已回滚");
             }
@@ -1331,12 +1333,12 @@ static char *server_exec_sql(server_t *server, const char *sql,
             }
             if (trc == 1)
             {
-                pager_close(ipg);
+                ipg->close(ipg);
                 return json_err("表不存在");
             }
             if (trc != 0)
             {
-                pager_close(ipg);
+                ipg->close(ipg);
                 return json_err("插入失败（读取表元数据错误）");
             }
             if (itbl.hdr.version == DB_TABLE_VERSION_SCHEMA)
@@ -1344,7 +1346,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
                 table_schema_t isch;
                 if (schema_load(ipg, itbl.hdr.meta_page, &isch) != 0)
                 {
-                    pager_close(ipg);
+                    ipg->close(ipg);
                     return json_err("表结构定义损坏");
                 }
                 const char *vals[GEN_MAX_COLS];
@@ -1357,10 +1359,10 @@ static char *server_exec_sql(server_t *server, const char *sql,
                 errmsg[0] = '\0';
                 gen_insert_out_t go;
                 memset(&go, 0, sizeof(go));
-                int irc = genrow_insert(db_path, txn_get_id(txn), ipg, &itbl.hdr, &isch,
+                int irc = genrow_insert(db_path, (txn != NULL ? txn->get_id(txn) : 0), ipg, &itbl.hdr, &isch,
                                         vals, st.ins_null, st.nins, &go, errmsg,
                                         sizeof(errmsg));
-                pager_close(ipg);
+                ipg->close(ipg);
                 if (irc == 1)
                 {
                     char em[256];
@@ -1369,9 +1371,9 @@ static char *server_exec_sql(server_t *server, const char *sql,
                 }
                 if (irc != 0)
                 {
-                    if (txn_is_active(txn))
+                    if (txn != NULL && txn->is_active(txn))
                     {
-                        (void)txn_rollback(txn);
+                        (void)txn->rollback(txn);
                         sess->txn = NULL;
                         return json_err("插入失败，事务已回滚");
                     }
@@ -1384,7 +1386,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
                          go.reused ? "已插入 1 行（复用空闲槽）" : "已插入 1 行（追加）");
                 return json_ok(&r, extra);
             }
-            pager_close(ipg);
+            ipg->close(ipg);
             /* 旧式学生表：还原成 CSV 走原有 11 列校验与索引插入 */
             if (legacy_insert_from_vals(&st, &legacy_st) != 0)
             {
@@ -1401,9 +1403,9 @@ static char *server_exec_sql(server_t *server, const char *sql,
         }
         if (rc != 0)
         {
-            if (txn_is_active(txn))
+            if (txn != NULL && txn->is_active(txn))
             {
-                (void)txn_rollback(txn);
+                (void)txn->rollback(txn);
                 sess->txn = NULL;
                 return json_err("插入失败，事务已回滚");
             }
@@ -1460,7 +1462,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
             {
                 n = db_table_list(pg, &lib, names, DB_TABLE_MAX);
             }
-            pager_close(pg);
+            pg->close(pg);
             if (lrc != 0)
             {
                 free(r.buf);
@@ -1511,7 +1513,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
             {
                 rc = db_table_create_schema(pg, &lib, st.table, &sch, &tbl);
             }
-            pager_close(pg);
+            pg->close(pg);
             if (rc == 0)
             {
                 (void)redo_checkpoint(db_path);
@@ -1543,7 +1545,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
         {
             rc = db_table_create(pg, &lib, st.table, &tbl);
         }
-        pager_close(pg);
+        pg->close(pg);
         if (rc == 0)
         {
             (void)redo_checkpoint(db_path);
@@ -1575,7 +1577,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
         {
             rc = db_table_drop(pg, &lib, st.table);
         }
-        pager_close(pg);
+        pg->close(pg);
         if (rc == 0)
         {
             (void)redo_checkpoint(db_path);
@@ -1623,7 +1625,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
                 is_schema = (schema_load(pg, tbl.hdr.meta_page, &dsch) == 0);
             }
         }
-        pager_close(pg);
+        pg->close(pg);
         if (!found)
         {
             return json_err("表不存在");
@@ -2214,7 +2216,8 @@ char *sql_exec_json(const char *db_path, const char *sql, const char *session_id
     server_t server;
     memset(&server, 0, sizeof(server));
     server.db_path = db_path;
-    return server_exec_sql(&server, sql, session_id);
+    server.exec_sql = server_exec_sql;
+    return server.exec_sql(&server, sql, session_id);
 }
 
 char *graphql_exec_json(const char *db_path, const char *query,
@@ -2223,5 +2226,6 @@ char *graphql_exec_json(const char *db_path, const char *query,
     server_t server;
     memset(&server, 0, sizeof(server));
     server.db_path = db_path;
-    return server_exec_graphql(&server, query, vars_json, session_id);
+    server.exec_graphql = server_exec_graphql;
+    return server.exec_graphql(&server, query, vars_json, session_id);
 }

@@ -115,7 +115,7 @@ int import_csv_table(const char *csv_path, const char *db_path, const char *tabl
         }
         else
         {
-            pager_close(pg);
+            pg->close(pg);
             pg = NULL;
         }
     }
@@ -129,11 +129,11 @@ int import_csv_table(const char *csv_path, const char *db_path, const char *tabl
             fclose(fp);
             return 1;
         }
-        pager_disable_redo(pg);
+        pg->disable_redo(pg);
     }
     else
     {
-        pager_disable_redo(pg);
+        pg->disable_redo(pg);
     }
 
     /* page 0：库头；表元数据单独一页（v4 多表目录） */
@@ -142,7 +142,7 @@ int import_csv_table(const char *csv_path, const char *db_path, const char *tabl
         (append == 0 && db_lib_load(pg, &lib) != 0))
     {
         fprintf(stderr, "写入库头失败\n");
-        pager_close(pg);
+        pg->close(pg);
         fclose(fp);
         if (!append)
         {
@@ -155,7 +155,7 @@ int import_csv_table(const char *csv_path, const char *db_path, const char *tabl
     if (crc != 0)
     {
         fprintf(stderr, "%s\n", crc == 1 ? "表已存在" : "建表失败");
-        pager_close(pg);
+        pg->close(pg);
         fclose(fp);
         if (!append)
         {
@@ -180,7 +180,7 @@ int import_csv_table(const char *csv_path, const char *db_path, const char *tabl
     if (db_header_store(pg, &hdr) != 0)
     {
         fprintf(stderr, "写入表元数据失败\n");
-        pager_close(pg);
+        pg->close(pg);
         fclose(fp);
         remove(tmp_path);
         return 1;
@@ -309,7 +309,7 @@ int import_csv_table(const char *csv_path, const char *db_path, const char *tabl
             cur_slot = 0;
         }
         long long off = db_slot_to_off(cur_page, (uint16_t)cur_slot, sizeof(student_t));
-        if (off < 0 || pager_write(pg, off, &r, sizeof(r)) != 0)
+        if (off < 0 || pg->write(pg, off, &r, sizeof(r)) != 0)
         {
             fprintf(stderr, "写入记录失败\n");
             goto done;
@@ -317,13 +317,13 @@ int import_csv_table(const char *csv_path, const char *db_path, const char *tabl
         /* 页头 n_slots 是"已用槽数"，全表扫描靠它决定读几行 */
         {
             unsigned char *pp = NULL;
-            if (pager_get(pg, cur_page, &pp) != 0)
+            if (pg->get(pg, cur_page, &pp) != 0)
             {
                 fprintf(stderr, "读数据页失败\n");
                 goto done;
             }
             page_hdr(pp)->n_slots = (uint16_t)(cur_slot + 1);
-            if (pager_mark_dirty(pg, cur_page) != 0)
+            if (pg->mark_dirty(pg, cur_page) != 0)
             {
                 fprintf(stderr, "标记数据页失败\n");
                 goto done;
@@ -356,7 +356,7 @@ int import_csv_table(const char *csv_path, const char *db_path, const char *tabl
         {
             int64_t tomb = TOMBSTONE_ID;
             long long off = db_slot_to_off(vec.v[i].page, vec.v[i].slot, sizeof(student_t));
-            if (off < 0 || pager_write(pg, off, &tomb, sizeof(tomb)) != 0 ||
+            if (off < 0 || pg->write(pg, off, &tomb, sizeof(tomb)) != 0 ||
                 db_free_push(pg, &hdr, off) != 0)
             {
                 fprintf(stderr, "处理重复 ID 失败: %lld\n", (long long)vec.v[i].key);
@@ -374,7 +374,7 @@ int import_csv_table(const char *csv_path, const char *db_path, const char *tabl
         fprintf(stderr, "构建索引失败\n");
         goto done;
     }
-    if (pager_flush(pg) != 0)
+    if (pg->flush(pg) != 0)
     {
         fprintf(stderr, "刷盘失败\n");
         goto done;
@@ -385,7 +385,7 @@ done:
     free(line);
     free(vec.v);
     fclose(fp);
-    pager_close(pg);
+    pg->close(pg);
     if (rc != 0)
     {
         if (!append)

@@ -80,14 +80,14 @@ int build_index_table(const char *db_path, const char *table)
     if (db_lib_load(pg, &lib) != 0 || db_table_lookup(pg, &lib, table, &tbl) != 0)
     {
         fprintf(stderr, "打开表失败: %s\n", table);
-        pager_close(pg);
+        pg->close(pg);
         return -1;
     }
     db_header_t hdr = tbl.hdr;
     if (hdr.row_size != sizeof(student_t))
     {
         fprintf(stderr, "不是 CSDB v4 数据文件或版本不支持: %s\n", db_path);
-        pager_close(pg);
+        pg->close(pg);
         return -1;
     }
 
@@ -95,7 +95,7 @@ int build_index_table(const char *db_path, const char *table)
     idx_rec_t *arr = (idx_rec_t *)malloc(cap * sizeof(idx_rec_t));
     if (arr == NULL)
     {
-        pager_close(pg);
+        pg->close(pg);
         return -1;
     }
 
@@ -103,10 +103,10 @@ int build_index_table(const char *db_path, const char *table)
     while (page != 0)
     {
         unsigned char *p = NULL;
-        if (pager_get(pg, page, &p) != 0)
+        if (pg->get(pg, page, &p) != 0)
         {
             free(arr);
-            pager_close(pg);
+            pg->close(pg);
             return -1;
         }
         page_hdr_t *h = page_hdr(p);
@@ -125,7 +125,7 @@ int build_index_table(const char *db_path, const char *table)
                 if (g == NULL)
                 {
                     free(arr);
-                    pager_close(pg);
+                    pg->close(pg);
                     return -1;
                 }
                 arr = g;
@@ -155,15 +155,15 @@ int build_index_table(const char *db_path, const char *table)
         arr[uniq++] = arr[i];
     }
 
-    if (btree_build(pg, &hdr, arr, uniq) != 0 || pager_flush(pg) != 0)
+    if (btree_build(pg, &hdr, arr, uniq) != 0 || pg->flush(pg) != 0)
     {
         fprintf(stderr, "重建索引失败\n");
         free(arr);
-        pager_close(pg);
+        pg->close(pg);
         return -1;
     }
     free(arr);
-    pager_close(pg);
+    pg->close(pg);
 
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;

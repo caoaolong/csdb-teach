@@ -1,7 +1,10 @@
 #ifndef TXN_H
 #define TXN_H
 
+#include <stddef.h>
 #include <stdint.h>
+
+#include "engine.h"
 
 /* 显式事务（v4.6 会话化：事务状态收进 txn_t 对象，不再用文件级全局变量）。
  *
@@ -16,6 +19,33 @@
  */
 
 typedef struct txn txn_t;
+typedef struct txn_mgr txn_mgr_t;
+
+typedef struct txn_undo_entry
+{
+    uint32_t page_no;
+    unsigned char *img; /* PAGE_SIZE 字节修改前镜像 */
+} undo_entry_t;
+
+/* 事务对象（方法指针在 txn_begin 中绑定，可按 t->commit(t) 方式调用） */
+struct txn
+{
+    int active;
+    uint32_t id;
+    uint32_t init_npage;
+    char path[PATH_CAP];
+    undo_entry_t *undo;
+    size_t n;
+    size_t cap;
+    txn_mgr_t *mgr;
+
+    int (*commit)(struct txn *txn);
+    int (*rollback)(struct txn *txn);
+    int (*capture_page)(struct txn *txn, const char *db_path, uint32_t page_no,
+                        const unsigned char *before);
+    int (*is_active)(const struct txn *txn);
+    uint32_t (*get_id)(const struct txn *txn);
+};
 
 /* 开启事务：成功返回 0 且 *out 为句柄（调用方用 txn_commit/txn_rollback 结束并释放）；
  * 已有活动事务返回 1（*out 置 NULL）；IO 错误返回 -1（*out 置 NULL）。 */

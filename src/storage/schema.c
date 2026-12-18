@@ -485,7 +485,7 @@ int schema_store(pager_t *pg, uint32_t meta_page, const table_schema_t *s)
     {
         return -1;
     }
-    return pager_write(pg, (int64_t)meta_page * (int64_t)PAGE_SIZE + TABLE_SCHEMA_OFF,
+    return pg->write(pg, (int64_t)meta_page * (int64_t)PAGE_SIZE + TABLE_SCHEMA_OFF,
                        s, sizeof(*s));
 }
 
@@ -495,7 +495,7 @@ int schema_load(pager_t *pg, uint32_t meta_page, table_schema_t *out)
     {
         return -1;
     }
-    if (pager_read(pg, (int64_t)meta_page * (int64_t)PAGE_SIZE + TABLE_SCHEMA_OFF,
+    if (pg->read(pg, (int64_t)meta_page * (int64_t)PAGE_SIZE + TABLE_SCHEMA_OFF,
                    out, sizeof(*out)) != 0)
     {
         return -1;
@@ -564,7 +564,7 @@ int genrow_insert(const char *db_path, uint32_t txn_id, pager_t *pg, db_header_t
         if (last != 0)
         {
             unsigned char *p = NULL;
-            if (pager_get(pg, last, &p) != 0)
+            if (pg->get(pg, last, &p) != 0)
             {
                 return -1;
             }
@@ -589,7 +589,7 @@ int genrow_insert(const char *db_path, uint32_t txn_id, pager_t *pg, db_header_t
     }
 
     unsigned char *pp = NULL;
-    if (pager_get(pg, page, &pp) != 0)
+    if (pg->get(pg, page, &pp) != 0)
     {
         return -1;
     }
@@ -613,21 +613,21 @@ int genrow_insert(const char *db_path, uint32_t txn_id, pager_t *pg, db_header_t
         }
     }
 
-    if (pager_write(pg, off, row, hdr->row_size) != 0)
+    if (pg->write(pg, off, row, hdr->row_size) != 0)
     {
         return -1;
     }
-    if (pager_get(pg, page, &pp) != 0)
+    if (pg->get(pg, page, &pp) != 0)
     {
         return -1;
     }
     *page_hdr(pp) = post_page;
-    if (pager_mark_dirty(pg, page) != 0)
+    if (pg->mark_dirty(pg, page) != 0)
     {
         return -1;
     }
     *hdr = post;
-    if (db_header_store(pg, hdr) != 0 || pager_flush(pg) != 0)
+    if (db_header_store(pg, hdr) != 0 || pg->flush(pg) != 0)
     {
         return -1;
     }
@@ -667,7 +667,7 @@ int genrow_scan_csv(pager_t *pg, const db_header_t *hdr, const table_schema_t *s
             return -1; /* 页链成环 */
         }
         unsigned char *p = NULL;
-        if (pager_get(pg, page, &p) != 0)
+        if (pg->get(pg, page, &p) != 0)
         {
             return -1;
         }

@@ -39,7 +39,7 @@ int db_table_name_ok(const char *name)
 
 int db_lib_load(pager_t *pg, db_lib_t *out)
 {
-    if (pager_read(pg, (int64_t)PAGE_BODY_OFF, out, sizeof(*out)) != 0)
+    if (pg->read(pg, (int64_t)PAGE_BODY_OFF, out, sizeof(*out)) != 0)
     {
         return -1;
     }
@@ -53,7 +53,7 @@ int db_lib_load(pager_t *pg, db_lib_t *out)
 
 int db_lib_store(pager_t *pg, const db_lib_t *lib)
 {
-    return pager_write(pg, (int64_t)PAGE_BODY_OFF, lib, sizeof(*lib));
+    return pg->write(pg, (int64_t)PAGE_BODY_OFF, lib, sizeof(*lib));
 }
 
 int db_lib_init(pager_t *pg)
@@ -66,7 +66,7 @@ int db_lib_init(pager_t *pg)
     lib.table_count = 0;
     lib.catalog_page = 0;
     lib.free_page_head = 0;
-    if (pager_init_page(pg, 0, PT_META, 0) != 0)
+    if (pg->init_page(pg, 0, PT_META, 0) != 0)
     {
         return -1;
     }
@@ -89,7 +89,7 @@ int db_table_lookup(pager_t *pg, db_lib_t *lib, const char *name, db_table_t *ou
         return 1;
     }
     unsigned char *p = NULL;
-    if (pager_get(pg, lib->catalog_page, &p) != 0)
+    if (pg->get(pg, lib->catalog_page, &p) != 0)
     {
         return -1;
     }
@@ -130,7 +130,7 @@ int db_table_list(pager_t *pg, db_lib_t *lib, char names[][DB_TABLE_NAME_LEN], i
         return 0;
     }
     unsigned char *p = NULL;
-    if (pager_get(pg, lib->catalog_page, &p) != 0)
+    if (pg->get(pg, lib->catalog_page, &p) != 0)
     {
         return -1;
     }
@@ -165,11 +165,11 @@ static int catalog_slot_new(pager_t *pg, db_lib_t *lib, const char *name,
     if (lib->catalog_page == 0)
     {
         uint32_t page = 0;
-        if (pager_grow(pg, &page) != 0)
+        if (pg->grow(pg, &page) != 0)
         {
             return -1;
         }
-        if (pager_init_page(pg, page, PT_META, 0) != 0)
+        if (pg->init_page(pg, page, PT_META, 0) != 0)
         {
             return -1;
         }
@@ -179,7 +179,7 @@ static int catalog_slot_new(pager_t *pg, db_lib_t *lib, const char *name,
             return -1;
         }
     }
-    if (pager_get(pg, lib->catalog_page, &p) != 0)
+    if (pg->get(pg, lib->catalog_page, &p) != 0)
     {
         return -1;
     }
@@ -194,7 +194,7 @@ static int catalog_slot_new(pager_t *pg, db_lib_t *lib, const char *name,
     snprintf(s->name, sizeof(s->name), "%.31s", name);
     s->meta_page = meta_page;
     h->n_slots = (uint16_t)(h->n_slots + 1);
-    return pager_mark_dirty(pg, lib->catalog_page);
+    return pg->mark_dirty(pg, lib->catalog_page);
 }
 
 int db_table_create(pager_t *pg, db_lib_t *lib, const char *name, db_table_t *out)
@@ -220,7 +220,7 @@ int db_table_create(pager_t *pg, db_lib_t *lib, const char *name, db_table_t *ou
         return -1;
     }
     uint32_t meta = 0;
-    if (pager_grow(pg, &meta) != 0 || pager_init_page(pg, meta, PT_META, 0) != 0)
+    if (pg->grow(pg, &meta) != 0 || pg->init_page(pg, meta, PT_META, 0) != 0)
     {
         return -1;
     }
@@ -278,7 +278,7 @@ int db_table_create_schema(pager_t *pg, db_lib_t *lib, const char *name,
         return -1;
     }
     uint32_t meta = 0;
-    if (pager_grow(pg, &meta) != 0 || pager_init_page(pg, meta, PT_META, 0) != 0)
+    if (pg->grow(pg, &meta) != 0 || pg->init_page(pg, meta, PT_META, 0) != 0)
     {
         return -1;
     }
@@ -316,7 +316,7 @@ int db_table_load(pager_t *pg, const db_table_t *tbl_in, db_table_t *out)
     {
         return -1;
     }
-    if (pager_read(pg, (int64_t)tbl_in->hdr.meta_page * (int64_t)PAGE_SIZE + PAGE_BODY_OFF,
+    if (pg->read(pg, (int64_t)tbl_in->hdr.meta_page * (int64_t)PAGE_SIZE + PAGE_BODY_OFF,
                    out, sizeof(*out)) != 0)
     {
         return -1;
@@ -335,7 +335,7 @@ int db_table_store(pager_t *pg, const db_table_t *tbl)
     if (tbl->hdr.meta_page == 0)
     {
         return -1;
-    }    return pager_write(pg, (int64_t)tbl->hdr.meta_page * (int64_t)PAGE_SIZE + PAGE_BODY_OFF,
+    }    return pg->write(pg, (int64_t)tbl->hdr.meta_page * (int64_t)PAGE_SIZE + PAGE_BODY_OFF,
                        tbl, sizeof(*tbl));
 }
 
@@ -343,7 +343,7 @@ int db_table_store(pager_t *pg, const db_table_t *tbl)
 static void push_free_page(pager_t *pg, db_lib_t *lib, uint32_t page_no)
 {
     unsigned char *p = NULL;
-    if (pager_get(pg, page_no, &p) != 0)
+    if (pg->get(pg, page_no, &p) != 0)
     {
         return;
     }
@@ -352,7 +352,7 @@ static void push_free_page(pager_t *pg, db_lib_t *lib, uint32_t page_no)
     h->page_no = page_no;
     h->page_type = PT_FREE;
     h->next_page = lib->free_page_head;
-    if (pager_mark_dirty(pg, page_no) == 0)
+    if (pg->mark_dirty(pg, page_no) == 0)
     {
         lib->free_page_head = page_no;
     }
@@ -365,7 +365,7 @@ int db_table_drop(pager_t *pg, db_lib_t *lib, const char *name)
         return 1;
     }
     unsigned char *cp = NULL;
-    if (pager_get(pg, lib->catalog_page, &cp) != 0)
+    if (pg->get(pg, lib->catalog_page, &cp) != 0)
     {
         return -1;
     }
@@ -415,7 +415,7 @@ int db_table_drop(pager_t *pg, db_lib_t *lib, const char *name)
     while (page != 0 && guard < 0x100000u)
     {
         unsigned char *p = NULL;
-        if (pager_get(pg, page, &p) != 0)
+        if (pg->get(pg, page, &p) != 0)
         {
             return -1;
         }
@@ -427,7 +427,7 @@ int db_table_drop(pager_t *pg, db_lib_t *lib, const char *name)
     /* 索引树：从根 BFS 收全部页（父页条目即孩子页，覆盖整棵树） */
     if (t.hdr.index_root != 0)
     {
-        uint32_t total = pager_npage(pg);
+        uint32_t total = pg->get_npage(pg);
         uint32_t *queue = (uint32_t *)malloc(sizeof(uint32_t) * ((size_t)total + 1));
         if (queue == NULL)
         {
@@ -439,7 +439,7 @@ int db_table_drop(pager_t *pg, db_lib_t *lib, const char *name)
         {
             uint32_t cur = queue[head++];
             unsigned char *p = NULL;
-            if (pager_get(pg, cur, &p) != 0)
+            if (pg->get(pg, cur, &p) != 0)
             {
                 free(queue);
                 return -1;
@@ -467,13 +467,13 @@ int db_table_drop(pager_t *pg, db_lib_t *lib, const char *name)
     push_free_page(pg, lib, meta_page);
 
     /* 目录槽清空（保持槽数不变，后续建表可复用） */
-    if (pager_get(pg, lib->catalog_page, &cp) != 0)
+    if (pg->get(pg, lib->catalog_page, &cp) != 0)
     {
         return -1;
     }
     db_catalog_slot_t *s = cat_slot(cp, hit);
     memset(s, 0, sizeof(*s));
-    if (pager_mark_dirty(pg, lib->catalog_page) != 0)
+    if (pg->mark_dirty(pg, lib->catalog_page) != 0)
     {
         return -1;
     }

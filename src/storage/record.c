@@ -67,7 +67,7 @@ int db_header_load(pager_t *pg, db_header_t *out)
         fprintf(stderr, "表元数据页号未设置\n");
         return -1;
     }
-    if (pager_read(pg, (int64_t)out->meta_page * (int64_t)PAGE_SIZE + PAGE_BODY_OFF,
+    if (pg->read(pg, (int64_t)out->meta_page * (int64_t)PAGE_SIZE + PAGE_BODY_OFF,
                    out, sizeof(*out)) != 0)
     {
         return -1;
@@ -103,7 +103,7 @@ int db_header_store(pager_t *pg, const db_header_t *hdr)
         fprintf(stderr, "表元数据页号未设置\n");
         return -1;
     }
-    return pager_write(pg, (int64_t)hdr->meta_page * (int64_t)PAGE_SIZE + PAGE_BODY_OFF,
+    return pg->write(pg, (int64_t)hdr->meta_page * (int64_t)PAGE_SIZE + PAGE_BODY_OFF,
                        hdr, sizeof(*hdr));
 }
 
@@ -115,35 +115,35 @@ int db_data_page_new(pager_t *pg, db_header_t *hdr, uint32_t *page_out)
     {
         return -1;
     }
-    if (rc == 1 && pager_grow(pg, &page) != 0)
+    if (rc == 1 && pg->grow(pg, &page) != 0)
     {
         return -1;
     }
-    if (pager_init_page(pg, page, PT_DATA, 0) != 0)
+    if (pg->init_page(pg, page, PT_DATA, 0) != 0)
     {
         return -1;
     }
     unsigned char *p = NULL;
-    if (pager_get(pg, page, &p) != 0)
+    if (pg->get(pg, page, &p) != 0)
     {
         return -1;
     }
     page_hdr_t *h = page_hdr(p);
     h->prev_page = hdr->data_last;
     h->next_page = 0;
-    if (pager_mark_dirty(pg, page) != 0)
+    if (pg->mark_dirty(pg, page) != 0)
     {
         return -1;
     }
     if (hdr->data_last != 0)
     {
         unsigned char *last = NULL;
-        if (pager_get(pg, hdr->data_last, &last) != 0)
+        if (pg->get(pg, hdr->data_last, &last) != 0)
         {
             return -1;
         }
         page_hdr(last)->next_page = page;
-        if (pager_mark_dirty(pg, hdr->data_last) != 0)
+        if (pg->mark_dirty(pg, hdr->data_last) != 0)
         {
             return -1;
         }
@@ -165,7 +165,7 @@ int db_data_page_new(pager_t *pg, db_header_t *hdr, uint32_t *page_out)
 int db_free_push(pager_t *pg, db_header_t *hdr, int64_t slot_off)
 {
     int64_t head = (int64_t)hdr->free_slot_head;
-    if (pager_write(pg, slot_off + FREE_NEXT_OFF, &head, sizeof(head)) != 0)
+    if (pg->write(pg, slot_off + FREE_NEXT_OFF, &head, sizeof(head)) != 0)
     {
         return -1;
     }
@@ -186,7 +186,7 @@ int db_free_pop(pager_t *pg, db_header_t *hdr, int64_t *slot_out)
         return -1;
     }
     int64_t next = 0;
-    if (pager_read(pg, slot + FREE_NEXT_OFF, &next, sizeof(next)) != 0)
+    if (pg->read(pg, slot + FREE_NEXT_OFF, &next, sizeof(next)) != 0)
     {
         return -1;
     }
@@ -207,7 +207,7 @@ int db_free_page_pop(pager_t *pg, db_header_t *hdr, uint32_t *page_out)
     }
     uint32_t page = hdr->free_page_head;
     unsigned char *p = NULL;
-    if (pager_get(pg, page, &p) != 0)
+    if (pg->get(pg, page, &p) != 0)
     {
         return -1;
     }
@@ -228,7 +228,7 @@ int db_free_page_pop(pager_t *pg, db_header_t *hdr, uint32_t *page_out)
 int db_free_page_push(pager_t *pg, db_header_t *hdr, uint32_t page_no)
 {
     unsigned char *p = NULL;
-    if (pager_get(pg, page_no, &p) != 0)
+    if (pg->get(pg, page_no, &p) != 0)
     {
         return -1;
     }
@@ -237,7 +237,7 @@ int db_free_page_push(pager_t *pg, db_header_t *hdr, uint32_t page_no)
     h->page_no = page_no;
     h->page_type = PT_FREE;
     h->next_page = hdr->free_page_head;
-    if (pager_mark_dirty(pg, page_no) != 0)
+    if (pg->mark_dirty(pg, page_no) != 0)
     {
         return -1;
     }

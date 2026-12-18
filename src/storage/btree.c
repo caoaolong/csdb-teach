@@ -21,7 +21,7 @@ static int page_fetch(pager_t *pg, uint32_t page_no, uint16_t want_type,
                       unsigned char **p_out, page_hdr_t **h_out)
 {
     unsigned char *p = NULL;
-    if (pager_get(pg, page_no, &p) != 0)
+    if (pg->get(pg, page_no, &p) != 0)
     {
         return -1;
     }
@@ -71,7 +71,7 @@ static int page_alloc(pager_t *pg, db_header_t *hdr, uint32_t *out)
     {
         return -1;
     }
-    if (rc == 1 && pager_grow(pg, &page) != 0)
+    if (rc == 1 && pg->grow(pg, &page) != 0)
     {
         return -1;
     }
@@ -195,7 +195,7 @@ static int leaf_split(pager_t *pg, uint32_t page, uint32_t newpage,
     lh->n_slots = (uint16_t)left;
     uint32_t next = lh->next_page;
     lh->next_page = newpage;
-    if (pager_mark_dirty(pg, page) != 0)
+    if (pg->mark_dirty(pg, page) != 0)
     {
         return -1;
     }
@@ -210,7 +210,7 @@ static int leaf_split(pager_t *pg, uint32_t page, uint32_t newpage,
     nh->n_slots = (uint16_t)right;
     nh->prev_page = page;
     nh->next_page = next;
-    if (pager_mark_dirty(pg, newpage) != 0)
+    if (pg->mark_dirty(pg, newpage) != 0)
     {
         return -1;
     }
@@ -223,7 +223,7 @@ static int leaf_split(pager_t *pg, uint32_t page, uint32_t newpage,
             return -1;
         }
         xh->prev_page = newpage;
-        if (pager_mark_dirty(pg, next) != 0)
+        if (pg->mark_dirty(pg, next) != 0)
         {
             return -1;
         }
@@ -238,7 +238,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
     {
         uint32_t page = 0;
         if (page_alloc(pg, hdr, &page) != 0 ||
-            pager_init_page(pg, page, PT_IDX_LEAF, 0) != 0)
+            pg->init_page(pg, page, PT_IDX_LEAF, 0) != 0)
         {
             return -1;
         }
@@ -254,7 +254,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
         r->slot = loc.slot;
         r->pad = 0;
         h->n_slots = 1;
-        if (pager_mark_dirty(pg, page) != 0)
+        if (pg->mark_dirty(pg, page) != 0)
         {
             return -1;
         }
@@ -308,7 +308,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
             idx_rec_t *r = page_rec(lp, u - 1);
             r->page = loc.page;
             r->slot = loc.slot;
-            return pager_mark_dirty(pg, page);
+            return pg->mark_dirty(pg, page);
         }
     }
 
@@ -322,7 +322,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
         r->slot = loc.slot;
         r->pad = 0;
         lh->n_slots = (uint16_t)(n + 1);
-        return pager_mark_dirty(pg, page);
+        return pg->mark_dirty(pg, page);
     }
 
     /* 叶子满：带上新条目一起分裂 */
@@ -339,7 +339,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
     uint32_t right = total - left;
     uint32_t newpage = 0;
     if (page_alloc(pg, hdr, &newpage) != 0 ||
-        pager_init_page(pg, newpage, PT_IDX_LEAF, 0) != 0)
+        pg->init_page(pg, newpage, PT_IDX_LEAF, 0) != 0)
     {
         return -1;
     }
@@ -377,7 +377,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
             r->slot = 0;
             r->pad = 0;
             ph->n_slots = (uint16_t)(pn + 1);
-            if (pager_mark_dirty(pg, par) != 0)
+            if (pg->mark_dirty(pg, par) != 0)
             {
                 return -1;
             }
@@ -398,7 +398,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
         uint32_t iright = itotal - ileft;
         uint32_t npar = 0;
         if (page_alloc(pg, hdr, &npar) != 0 ||
-            pager_init_page(pg, npar, PT_IDX_INNER, plevel) != 0)
+            pg->init_page(pg, npar, PT_IDX_INNER, plevel) != 0)
         {
             return -1;
         }
@@ -413,7 +413,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
         lh2->n_slots = (uint16_t)ileft;
         uint32_t next = lh2->next_page;
         lh2->next_page = npar;
-        if (pager_mark_dirty(pg, par) != 0)
+        if (pg->mark_dirty(pg, par) != 0)
         {
             return -1;
         }
@@ -429,7 +429,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
         nh2->prev_page = par;
         nh2->next_page = next;
         nh2->level = plevel;
-        if (pager_mark_dirty(pg, npar) != 0)
+        if (pg->mark_dirty(pg, npar) != 0)
         {
             return -1;
         }
@@ -442,7 +442,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
                 return -1;
             }
             xh->prev_page = npar;
-            if (pager_mark_dirty(pg, next) != 0)
+            if (pg->mark_dirty(pg, next) != 0)
             {
                 return -1;
             }
@@ -465,7 +465,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
 
         uint32_t root = 0;
         if (page_alloc(pg, hdr, &root) != 0 ||
-            pager_init_page(pg, root, PT_IDX_INNER, (uint16_t)(oldlevel + 1)) != 0)
+            pg->init_page(pg, root, PT_IDX_INNER, (uint16_t)(oldlevel + 1)) != 0)
         {
             return -1;
         }
@@ -486,7 +486,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
         r1->slot = 0;
         r1->pad = 0;
         rh->n_slots = 2;
-        if (pager_mark_dirty(pg, root) != 0)
+        if (pg->mark_dirty(pg, root) != 0)
         {
             return -1;
         }
@@ -548,7 +548,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
     }
     memmove(page_rec(lp, u - 1), page_rec(lp, u), (size_t)(n - u) * IDX_REC_SIZE);
     lh->n_slots = (uint16_t)(n - 1);
-    if (pager_mark_dirty(pg, page) != 0)
+    if (pg->mark_dirty(pg, page) != 0)
     {
         return -1;
     }
@@ -667,7 +667,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
             }
             lh2->n_slots = (uint16_t)(ln + rn);
             lh2->next_page = rnext;
-            if (pager_mark_dirty(pg, left_page) != 0)
+            if (pg->mark_dirty(pg, left_page) != 0)
             {
                 return -1;
             }
@@ -680,7 +680,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
                     return -1;
                 }
                 xh->prev_page = left_page;
-                if (pager_mark_dirty(pg, rnext) != 0)
+                if (pg->mark_dirty(pg, rnext) != 0)
                 {
                     return -1;
                 }
@@ -700,7 +700,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
                 memcpy(pp2 + PAGE_BODY_OFF, precs, (size_t)pn * IDX_REC_SIZE);
             }
             ph2->n_slots = (uint16_t)pn;
-            if (pager_mark_dirty(pg, par) != 0)
+            if (pg->mark_dirty(pg, par) != 0)
             {
                 return -1;
             }
@@ -723,7 +723,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
                 return -1;
             }
             xh->n_slots = (uint16_t)(sn - 1);
-            if (pager_mark_dirty(pg, sib_page) != 0)
+            if (pg->mark_dirty(pg, sib_page) != 0)
             {
                 return -1;
             }
@@ -737,7 +737,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
             }
             *page_rec(xp, 0) = moved;
             xh->n_slots = (uint16_t)(cn + 1);
-            if (pager_mark_dirty(pg, cur) != 0)
+            if (pg->mark_dirty(pg, cur) != 0)
             {
                 return -1;
             }
@@ -757,7 +757,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
                 memmove(page_rec(xp, 0), page_rec(xp, 1), (size_t)(sn - 1) * IDX_REC_SIZE);
             }
             xh->n_slots = (uint16_t)(sn - 1);
-            if (pager_mark_dirty(pg, sib_page) != 0)
+            if (pg->mark_dirty(pg, sib_page) != 0)
             {
                 return -1;
             }
@@ -767,7 +767,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
             }
             *page_rec(xp, cn) = moved;
             xh->n_slots = (uint16_t)(cn + 1);
-            if (pager_mark_dirty(pg, cur) != 0)
+            if (pg->mark_dirty(pg, cur) != 0)
             {
                 return -1;
             }
@@ -782,7 +782,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
             }
             memcpy(pp2 + PAGE_BODY_OFF, precs, (size_t)pn * IDX_REC_SIZE);
             ph2->n_slots = (uint16_t)pn;
-            if (pager_mark_dirty(pg, par) != 0)
+            if (pg->mark_dirty(pg, par) != 0)
             {
                 return -1;
             }
@@ -845,7 +845,7 @@ static int build_level(pager_t *pg, db_header_t *hdr, const idx_rec_t *src, size
     {
         uint32_t page = 0;
         if (page_alloc(pg, hdr, &page) != 0 ||
-            pager_init_page(pg, page, type, level) != 0)
+            pg->init_page(pg, page, type, level) != 0)
         {
             free(upper);
             return -1;
@@ -862,7 +862,7 @@ static int build_level(pager_t *pg, db_header_t *hdr, const idx_rec_t *src, size
         h->n_slots = (uint16_t)cnt;
         h->prev_page = prev;
         h->next_page = 0;
-        if (pager_mark_dirty(pg, page) != 0)
+        if (pg->mark_dirty(pg, page) != 0)
         {
             free(upper);
             return -1;
@@ -877,7 +877,7 @@ static int build_level(pager_t *pg, db_header_t *hdr, const idx_rec_t *src, size
                 return -1;
             }
             ph->next_page = page;
-            if (pager_mark_dirty(pg, prev) != 0)
+            if (pg->mark_dirty(pg, prev) != 0)
             {
                 free(upper);
                 return -1;

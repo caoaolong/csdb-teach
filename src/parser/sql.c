@@ -34,7 +34,7 @@ typedef struct
     char text[256];
 } lexer_t;
 
-/* SQL 解析器对象：词法状态、输出语句和解析方法都挂在同一个对象上。 */
+/* SQL 解析器对象 */
 typedef struct sql_parser_t
 {
     const char *sql;
@@ -174,6 +174,7 @@ static void lex_next(lexer_t *lx)
     lex_next(lx);
 }
 
+/* 忽略大小写比较 */
 static int kw_is(const char *a, const char *b)
 {
     while (*a != '\0' && *b != '\0')
@@ -1432,6 +1433,7 @@ static int parse_describe(sql_parser_t *parser)
     return 0;
 }
 
+/* SQL 解析主函数 */
 static int sql_parser_parse(sql_parser_t *parser)
 {
     if (parser == NULL || parser->stmt == NULL)
@@ -1497,11 +1499,10 @@ static int sql_parser_parse(sql_parser_t *parser)
     {
         rc = parser->parse_describe(parser);
     }
+    /* 事务相关 */
     else if (kw_is(lx->text, "begin") || kw_is(lx->text, "commit") ||
              kw_is(lx->text, "rollback") || kw_is(lx->text, "start"))
     {
-        /* 事务控制：BEGIN [WORK|TRANSACTION] / COMMIT [WORK] / ROLLBACK [WORK]；
-         * START TRANSACTION 归一为 BEGIN */
         char first[16];
         snprintf(first, sizeof(first), "%.15s", lx->text);
         lex_next(lx);
@@ -1529,7 +1530,6 @@ static int sql_parser_parse(sql_parser_t *parser)
             {
                 out->type = STMT_ROLLBACK;
             }
-            /* 可选的 WORK / TRANSACTION 后缀 */
             if (lx->kind == T_IDENT &&
                 (kw_is(lx->text, "work") || kw_is(lx->text, "transaction")))
             {
@@ -1582,8 +1582,10 @@ static int sql_parser_init(sql_parser_t *parser, const char *sql, stmt_t *out)
 int sql_parse(const char *sql, stmt_t *out)
 {
     sql_parser_t parser;
+    memset(&parser, 0, sizeof(parser));
+    parser.init = sql_parser_init;
 
-    if (sql_parser_init(&parser, sql, out) != 0)
+    if (parser.init(&parser, sql, out) != 0)
     {
         return 1;
     }

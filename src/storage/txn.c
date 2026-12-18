@@ -13,50 +13,54 @@
 #include "txn.h"
 #include "undo.h"
 
-typedef struct
-{
-    uint32_t page_no;
-    unsigned char *img; /* PAGE_SIZE 字节修改前镜像 */
-} undo_entry_t;
-
-/* 事务对象：所有状态挂在句柄上，调用方（会话）持有握手心 */
-struct txn
-{
-    int active;
-    uint32_t id;
-    uint32_t init_npage;
-    char path[PATH_CAP];
-    undo_entry_t *undo;
-    size_t n;
-    size_t cap;
-};
-
 /* 活动事务登记（教学版只允许一个，登记用于拒绝并发第二个事务） */
 #define TXN_REG_MAX 8
-static txn_t *g_reg[TXN_REG_MAX];
-static size_t g_reg_n = 0;
-
-static int reg_add(txn_t *t)
+struct txn_mgr
 {
-    if (g_reg_n >= TXN_REG_MAX)
+    txn_t *slots[TXN_REG_MAX];
+    size_t count;
+
+    int (*begin)(struct txn_mgr *mgr, const char *db_path, txn_t **out);
+    void (*remove)(struct txn_mgr *mgr, txn_t *txn);
+    int (*has_active)(const txn_mgr_t *mgr);
+    txn_t *(*current)(txn_mgr_t *mgr);
+};
+
+static int mgr_add(txn_mgr_t *m, txn_t *t)
+{
+    if (m == NULL || t == NULL || m->count >= TXN_REG_MAX)
     {
         return -1;
     }
-    g_reg[g_reg_n++] = t;
+    m->slots[m->count++] = t;
     return 0;
 }
 
-static void reg_remove(txn_t *t)
+static void mgr_remove(txn_mgr_t *m, txn_t *t)
 {
-    for (size_t i = 0; i < g_reg_n; i++)
+    if (m == NULL)
     {
-        if (g_reg[i] == t)
+        return;
+    }
+    for (size_t i = 0; i < m->count; i++)
+    {
+        if (m->slots[i] == t)
         {
-            g_reg[i] = g_reg[g_reg_n - 1];
-            g_reg_n--;
+            m->slots[i] = m->slots[m->count - 1];
+            m->count--;
             return;
         }
     }
+}
+
+static int mgr_has_active(const txn_mgr_t *m)
+{
+    return (m != NULL && m->count > 0) ? 1 : 0;
+}
+
+static txn_t *mgr_current(txn_mgr_t *m)
+{
+    return (m != NULL && m->count > 0) ? m->slots[0] : NULL;
 }
 
 static void undo_clear(txn_t *t)
@@ -100,17 +104,17 @@ uint32_t txn_get_id(const txn_t *t)
     return (t != NULL && t->active) ? t->id : 0;
 }
 
-int txn_begin(const char *db_path, txn_t **out)
+static int mgr_begin(txn_mgr_t *m, const char *db_path, txn_t **out)
 {
     if (out != NULL)
     {
         *out = NULL;
     }
-    if (db_path == NULL || db_path[0] == '\0' || out == NULL)
+    if (m == NULL || db_path == NULL || db_path[0] == '\0' || out == NULL)
     {
         return -1;
     }
-    if (g_reg_n > 0)
+    if (m->has_active(m))
     {
         return 1; /* 已有活动事务 */
     }
@@ -142,7 +146,13 @@ int txn_begin(const char *db_path, txn_t **out)
     t->id = id;
     t->init_npage = npage;
     t->active = 1;
-    if (reg_add(t) != 0)
+    t->mgr = m;
+    t->commit = txn_commit;
+    t->rollback = txn_rollback;
+    t->capture_page = txn_capture_page;
+    t->is_active = txn_is_active;
+    t->get_id = txn_get_id;
+    if (mgr_add(m, t) != 0)
     {
         free(t);
         (void)redo_txn_abort(db_path, id);
@@ -151,6 +161,20 @@ int txn_begin(const char *db_path, txn_t **out)
     }
     *out = t;
     return 0;
+}
+
+static txn_mgr_t g_txn_mgr = {
+    .slots = {NULL},
+    .count = 0,
+    .begin = mgr_begin,
+    .remove = mgr_remove,
+    .has_active = mgr_has_active,
+    .current = mgr_current,
+};
+
+int txn_begin(const char *db_path, txn_t **out)
+{
+    return g_txn_mgr.begin(&g_txn_mgr, db_path, out);
 }
 
 int txn_capture_page(txn_t *t, const char *db_path, uint32_t page_no,
@@ -223,7 +247,10 @@ int txn_commit(txn_t *t)
 
     undo_clear(t);
     free(t->undo);
-    reg_remove(t);
+    if (t->mgr != NULL)
+    {
+        t->mgr->remove(t->mgr, t);
+    }
     t->active = 0;
     free(t);
     return 0;
@@ -253,19 +280,19 @@ int txn_rollback(txn_t *t)
             {
                 continue; /* 事务中新分配的页：截断回收 */
             }
-            if (pager_restore_page(pg, t->undo[i].page_no, t->undo[i].img) != 0)
+            if (pg->restore_page(pg, t->undo[i].page_no, t->undo[i].img) != 0)
             {
                 fprintf(stderr, "回滚：还原第 %u 页失败\n", t->undo[i].page_no);
                 rc = -1;
                 break;
             }
         }
-        if (rc == 0 && pager_flush(pg) != 0)
+        if (rc == 0 && pg->flush(pg) != 0)
         {
             fprintf(stderr, "回滚：刷盘失败\n");
             rc = -1;
         }
-        pager_close(pg);
+        pg->close(pg);
     }
 
     /* 2. 截断事务期间增长的文件（即使上面失败也尝试，尽量回到原页数） */
@@ -284,7 +311,10 @@ int txn_rollback(txn_t *t)
 
     undo_clear(t);
     free(t->undo);
-    reg_remove(t);
+    if (t->mgr != NULL)
+    {
+        t->mgr->remove(t->mgr, t);
+    }
     t->active = 0;
     free(t);
     return rc;

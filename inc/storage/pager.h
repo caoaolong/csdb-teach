@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 
+#include "engine.h"
 #include "page.h"
 
 /* 缓存帧数：B+ 树一次下探最多同时用到 root/内部/叶/数据 4 页，
@@ -11,6 +12,41 @@
 
 typedef struct pager pager_t;
 typedef struct txn txn_t;
+
+typedef struct pager_frame
+{
+    int64_t page_no; /* -1 = 空槽 */
+    int dirty;
+    unsigned char data[PAGE_SIZE];
+    /* 首次载入时的干净镜像：事务第一次标脏时取它做撤销前像 */
+    unsigned char clean[PAGE_SIZE];
+} pager_frame_t;
+
+/* 页管理器对象（方法指针在 pager_open_txn / pager_create 中绑定，可按 pg->get(pg, ...) 方式调用） */
+struct pager
+{
+    FILE *fp;
+    int writable;
+    txn_t *txn; /* 所属事务（可 NULL）：标脏时交给它捕获撤销前像 */
+    int no_redo; /* 1 = 不写 redo（import 重建临时库时用，完成后原子替换/重置日志） */
+    uint32_t npage;
+    int cursor; /* 轮转淘汰游标（CLOCK 简化） */
+    char path[PATH_CAP];
+    pager_frame_t frames[PAGER_CACHE_CAP];
+
+    void (*close)(struct pager *pg);
+    void (*disable_redo)(struct pager *pg);
+    int (*get)(struct pager *pg, uint32_t page_no, unsigned char **page_out);
+    int (*mark_dirty)(struct pager *pg, uint32_t page_no);
+    int (*flush)(struct pager *pg);
+    int (*ensure)(struct pager *pg, uint32_t page_count);
+    int (*grow)(struct pager *pg, uint32_t *page_out);
+    int (*init_page)(struct pager *pg, uint32_t page_no, uint16_t type, uint16_t level);
+    int (*restore_page)(struct pager *pg, uint32_t page_no, const unsigned char *image);
+    uint32_t (*get_npage)(const struct pager *pg);
+    int (*read)(struct pager *pg, int64_t off, void *buf, size_t len);
+    int (*write)(struct pager *pg, int64_t off, const void *buf, size_t len);
+};
 
 /* 打开已有库：writable=0 只读，1 可读写。失败返回 NULL。 */
 pager_t *pager_open(const char *path, int writable);

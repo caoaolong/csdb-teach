@@ -11,26 +11,21 @@
 #include "redo.h"
 #include "txn.h"
 
-typedef struct
+static void pager_bind_ops(pager_t *pg)
 {
-    int64_t page_no; /* -1 = 空槽 */
-    int dirty;
-    unsigned char data[PAGE_SIZE];
-    /* 首次载入时的干净镜像：事务第一次标脏时取它做撤销前像 */
-    unsigned char clean[PAGE_SIZE];
-} pager_frame_t;
-
-struct pager
-{
-    FILE *fp;
-    int writable;
-    txn_t *txn; /* 所属事务（可 NULL）：标脏时交给它捕获撤销前像 */
-    int no_redo; /* 1 = 不写 redo（import 重建临时库时用，完成后原子替换/重置日志） */
-    uint32_t npage;
-    int cursor; /* 轮转淘汰游标（CLOCK 简化） */
-    char path[PATH_CAP];
-    pager_frame_t frames[PAGER_CACHE_CAP];
-};
+    pg->close = pager_close;
+    pg->disable_redo = pager_disable_redo;
+    pg->get = pager_get;
+    pg->mark_dirty = pager_mark_dirty;
+    pg->flush = pager_flush;
+    pg->ensure = pager_ensure;
+    pg->grow = pager_grow;
+    pg->init_page = pager_init_page;
+    pg->restore_page = pager_restore_page;
+    pg->get_npage = pager_npage;
+    pg->read = pager_read;
+    pg->write = pager_write;
+}
 
 static void frames_init(pager_t *pg)
 {
@@ -88,8 +83,8 @@ static int flush_frame(pager_t *pg, pager_frame_t *fr)
     /* 写入协议：数据页落盘前先追加 REDO_PAGE 并 fsync，记录里只取差异字节段 */
     if (!pg->no_redo)
     {
-        uint32_t tid = (pg->txn != NULL && txn_is_active(pg->txn))
-                           ? txn_get_id(pg->txn)
+        uint32_t tid = (pg->txn != NULL && pg->txn->is_active(pg->txn))
+                           ? pg->txn->get_id(pg->txn)
                            : 0;
         uint64_t lsn = 0;
         if (redo_append_page(pg->path, tid, (uint32_t)fr->page_no, fr->clean,
@@ -178,6 +173,7 @@ pager_t *pager_open_txn(const char *path, int writable, txn_t *txn)
         free(pg);
         return NULL;
     }
+    pager_bind_ops(pg);
     return pg;
 }
 
@@ -206,6 +202,7 @@ pager_t *pager_create(const char *path)
         return NULL;
     }
     pg->npage = 1;
+    pager_bind_ops(pg);
     return pg;
 }
 
@@ -225,7 +222,7 @@ void pager_close(pager_t *pg)
     }
     if (pg->writable)
     {
-        (void)pager_flush(pg);
+        (void)pg->flush(pg);
     }
     fclose(pg->fp);
     free(pg);
@@ -263,7 +260,7 @@ int pager_grow(pager_t *pg, uint32_t *page_out)
         return -1;
     }
     uint32_t no = pg->npage;
-    if (pager_ensure(pg, no + 1) != 0)
+    if (pg->ensure(pg, no + 1) != 0)
     {
         return -1;
     }
@@ -274,7 +271,7 @@ int pager_grow(pager_t *pg, uint32_t *page_out)
 int pager_init_page(pager_t *pg, uint32_t page_no, uint16_t type, uint16_t level)
 {
     unsigned char *p = NULL;
-    if (pager_get(pg, page_no, &p) != 0)
+    if (pg->get(pg, page_no, &p) != 0)
     {
         return -1;
     }
@@ -287,7 +284,7 @@ int pager_init_page(pager_t *pg, uint32_t page_no, uint16_t type, uint16_t level
     h->free_off = (uint16_t)PAGE_BODY_OFF;
     h->prev_page = 0;
     h->next_page = 0;
-    return pager_mark_dirty(pg, page_no);
+    return pg->mark_dirty(pg, page_no);
 }
 
 const char *page_type_name(uint16_t type)
@@ -370,7 +367,7 @@ int pager_mark_dirty(pager_t *pg, uint32_t page_no)
         h->frag_bytes = (uint16_t)((IDX_REC_CAP - h->n_slots) * IDX_REC_SIZE);
     }
     /* 事务内第一次改这页：把载入时的干净镜像交给 undo 日志（模块内去重） */
-    if (pg->txn != NULL && txn_capture_page(pg->txn, pg->path, page_no, fr->clean) != 0)
+    if (pg->txn != NULL && pg->txn->capture_page(pg->txn, pg->path, page_no, fr->clean) != 0)
     {
         fprintf(stderr, "写撤销日志失败（事务将中止）\n");
         return -1;
@@ -386,13 +383,13 @@ int pager_restore_page(pager_t *pg, uint32_t page_no, const unsigned char *image
         return -1;
     }
     unsigned char *page = NULL;
-    if (pager_get(pg, page_no, &page) != 0)
+    if (pg->get(pg, page_no, &page) != 0)
     {
         return -1;
     }
     memcpy(page, image, PAGE_SIZE);
     /* 还原页自带旧 checksum；flush_frame 会按当前内容重算，这里仅标脏 */
-    return pager_mark_dirty(pg, page_no);
+    return pg->mark_dirty(pg, page_no);
 }
 
 int pager_flush(pager_t *pg)
@@ -433,7 +430,7 @@ int pager_read(pager_t *pg, int64_t off, void *buf, size_t len)
         return -1;
     }
     unsigned char *page = NULL;
-    if (pager_get(pg, page_no, &page) != 0)
+    if (pg->get(pg, page_no, &page) != 0)
     {
         return -1;
     }
@@ -454,15 +451,15 @@ int pager_write(pager_t *pg, int64_t off, const void *buf, size_t len)
         fprintf(stderr, "pager_write: 跨页或越界（教学格式行不应跨页）\n");
         return -1;
     }
-    if (pager_ensure(pg, page_no + 1) != 0)
+    if (pg->ensure(pg, page_no + 1) != 0)
     {
         return -1;
     }
     unsigned char *page = NULL;
-    if (pager_get(pg, page_no, &page) != 0)
+    if (pg->get(pg, page_no, &page) != 0)
     {
         return -1;
     }
     memcpy(page + page_off, buf, len);
-    return pager_mark_dirty(pg, page_no);
+    return pg->mark_dirty(pg, page_no);
 }
