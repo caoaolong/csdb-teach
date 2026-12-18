@@ -11,7 +11,7 @@ main.c                  CLI 入口：import / index / --serve
 inc/                    头文件
   parser/               SQL 词法与语法、GraphQL 解析、语句结构
   executor/             执行器（点查、范围、扫描、更新、删除、插入）
-  storage/              page / pager / record / btree / catalog / wal / engine / index
+  storage/              page / pager / record / btree / catalog / redo / undo / engine / index
   command/              HTTP 服务、CSV 导入
 src/                    对应实现
 scripts/
@@ -35,7 +35,7 @@ build/                  构建产物与样例库（已 gitignore）
 
 ```bash
 make          # 产出 build/csdbm.exe
-make clean    # 只删构建产物，保留 *.csv / *.csdb / *.csdb-wal
+make clean    # 只删构建产物，保留 *.csv / *.csdb / *.csdb-redo / *.csdb-undo
 ```
 
 工具需要 Node.js >= 18：
@@ -62,7 +62,7 @@ cd tools/csdb-jdbc && mvn -DskipTests package
 # 2. 重建 B+ 树索引（索引损坏或手工改过数据文件后）
 ./build/csdbm.exe build/students.csdb index
 
-# 3. 起 HTTP 服务（启动时先重放 <库>.csdb-wal）
+# 3. 起 HTTP 服务（启动时先按 <库>.csdb-redo / .csdb-undo 恢复）
 ./build/csdbm.exe build/students.csdb --serve 18080
 ```
 
@@ -132,7 +132,7 @@ curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -
 | `DESCRIBE` | `DESCRIBE 表`：固定学生表返回 11 列定义；通用表返回各自列名 / 类型 / 可空性 |
 | 事务 | `BEGIN`（或 `START TRANSACTION`）、`COMMIT`、`ROLLBACK`；事务内支持 INSERT/UPDATE/DELETE，DDL 需在事务外执行 |
 
-**两种表结构并存**：`CREATE TABLE 表名`（不带列定义）建的是旧的固定 11 列学生结构（280B 行）；`CREATE TABLE 表名 (列定义...)` 建通用表（v4.7），列定义与行宽存本表元数据页，行按 schema 定长编码（`float`/`decimal` 按定点文本规范化，NULL 用位图）。通用表支持 `SELECT * FROM 表 [LIMIT n]` 与 `DESCRIBE`，以及 INSERT（含 NULL、空闲槽复用、WAL 记录）；投影/过滤/聚合/UPDATE/DELETE 目前仍只支持学生表。
+**两种表结构并存**：`CREATE TABLE 表名`（不带列定义）建的是旧的固定 11 列学生结构（280B 行）；`CREATE TABLE 表名 (列定义...)` 建通用表（v4.7），列定义与行宽存本表元数据页，行按 schema 定长编码（`float`/`decimal` 按定点文本规范化，NULL 用位图）。通用表支持 `SELECT * FROM 表 [LIMIT n]` 与 `DESCRIBE`，以及 INSERT（含 NULL、空闲槽复用、redo 页差异记录）；投影/过滤/聚合/UPDATE/DELETE 目前仍只支持学生表。
 
 仓库自带 `tests/test.sql`（Oracle 经典 emp/dept 建表与插数脚本），可直接 `node dist/cli.js -P 18080 -f ../../tests/test.sql` 执行。
 
@@ -161,22 +161,23 @@ jdbc:csdb://127.0.0.1:18080
 powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 ```
 
-## 文件格式（v4）
+## 文件格式（v5）
 
 ```
-page 0        32B 页头 + 40B 库头（CSDBD004 / version=4 / 表数 / 目录页号 / 库级空闲页链）
-目录页        32B 页头 + N × 40B 槽（表名 32B + 表块页号）
-表块页        每表一个：32B 页头 + 56B 表头（CSDBTBL1）+ 32B 表名
-数据页        32B 页头 + 14 × 280B 槽位，prev/next 串成全表扫描链
-索引叶页      254 × 16B，id → (数据页, 槽位)
-索引内部页    254 × 16B，子树最小 key → 子页号
+page 0        40B 页头 + 40B 库头（CSDBD004 / version=4 / 表数 / 目录页号 / 库级空闲页链）
+目录页        40B 页头 + N × 40B 槽（表名 32B + 表块页号）
+表块页        每表一个：40B 页头 + 56B 表头（CSDBTBL1）+ 32B 表名
+数据页        40B 页头 + 14 × 280B 槽位，prev/next 串成全表扫描链
+索引叶页      253 × 16B，id → (数据页, 槽位)
+索引内部页    253 × 16B，子树最小 key → 子页号
 空闲页        page_type=0，挂在库级或表级 free_page_head 链上
 ```
 
-- 页头 32B：页号、类型、层、条目数、prev/next、整页 FNV-1a 校验和（读页校验，校验失败整页拒绝）。
+- 页头 40B：页号、类型、层、条目数、prev/next、整页 FNV-1a 校验和、页级 `page_lsn`（最后一次写入该页的 redo LSN）。
 - 删除行打墓碑（`id <= 0`），槽位进空闲槽链；`insert` 优先复用空闲槽，再考虑新页。
-- WAL：`<库>.csdb-wal`，物理日志，写完 `fsync`。帧类型包括重做数据（CELL/HEAD/ROW）、CHECKPOINT、事务标记（BEGIN/COMMIT/ABORT）和页级撤销前像（UNDO_PAGE）。
-- 事务模型：同一时刻只有一个活动事务。事务状态收在 `txn_t` 对象里，由调用方（服务端会话表）持有句柄；事务内每条语句仍即时刷数据页，但不打 CHECKPOINT；页第一次被改前把整页前像写入 UNDO_PAGE。`ROLLBACK` 用前像整页还原并截断事务新页；进程崩溃在 COMMIT 前时，重启恢复自动撤销未提交事务，COMMIT 后的修改重做生效。
+- Redo：`<库>.csdb-redo`，只记页级物理差异字节段（REDO_PAGE）与 TXN_BEGIN/COMMIT/ABORT、CHECKPOINT。数据页落盘前必须先追加 REDO_PAGE 并 `fsync`；LSN 是记录结束处的逻辑字节位置。CHECKPOINT 在无活动事务时压缩日志（重置 `base_lsn` 并截断到 32B 文件头）。
+- Undo：`<库>.csdb-undo`，只保存未提交事务的整页前像（同事务同页只记一次），页被修改前先落盘并 `fsync`；提交/回滚/检查点后清空，只保留 32B 文件头。
+- 事务模型：同一时刻只有一个活动事务。事务状态收在 `txn_t` 对象里，由调用方（服务端会话表）持有句柄；事务内每条语句即时刷数据页并用页级 LSN 记录 redo，但不打 CHECKPOINT。`ROLLBACK` 用 undo 前像整页还原并截断事务新页；进程崩溃后启动时 `redo_recover` 重放已提交页变化、按 undo 还原未提交事务并补 ABORT/CHECKPOINT。
 
 ## 测试
 
@@ -219,7 +220,8 @@ powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 
 ## 版本
 
-- **v4.7-schema**（当前）：支持带列定义的 `CREATE TABLE`（decimal/varchar/char/int/date、NOT NULL、DEFAULT）、`DROP TABLE IF EXISTS`、任意列数 `INSERT` 与 `NULL`（通用表按 schema 定长编码，另加 `SELECT *`/`DESCRIBE`/空闲槽复用/WAL 记录）；可正确执行 `tests/test.sql`；客户端新增 `-f/--file` 执行 SQL 文件。
+- **v5.0-redo-undo**（当前）：对齐 InnoDB 的 Redo/Undo 分离、页级 LSN、Checkpoint——页头扩为 40B 并加入 `page_lsn`；`redo.c` 记录页差异字节段，数据页落盘前先写 redo 并 fsync，无活动事务时 checkpoint 压缩日志；`undo.c` 只保存未提交事务整页前像；恢复时重放已提交 redo、按 undo 回滚未提交事务并截断新页；删除旧 `wal.c`。
+- **v4.7-schema**：支持带列定义的 `CREATE TABLE`（decimal/varchar/char/int/date、NOT NULL、DEFAULT）、`DROP TABLE IF EXISTS`、任意列数 `INSERT` 与 `NULL`（通用表按 schema 定长编码，另加 `SELECT *`/`DESCRIBE`/空闲槽复用/WAL 记录）；可正确执行 `tests/test.sql`；客户端新增 `-f/--file` 执行 SQL 文件。
 - **v4.6-session**：事务上下文对象化——`txn_t` 句柄替代 `txn.c` / `wal.c` 的进程级全局状态，pager 绑定所属事务捕获前像；HTTP `/sql`、`/graphql` 支持可选 `session` 字段按会话保存事务句柄，JDBC 驱动为每个连接生成 session id。
 - **v4.5-jdbc**：新增 `tools/csdb-jdbc` 最小 JDBC 驱动，通过 HTTP `/sql` 适配查询、更新、结果集元数据和事务提交/回滚；提供 `scripts/jdbc-smoke.ps1` 冒烟验证。
 - **v4.4**：查询表达力补全——文本列 `LIKE`（`%`/`_`，UTF-8 字符级通配）、`SELECT DISTINCT` 投影去重（含与 `ORDER BY/LIMIT` 组合的正确截断顺序）、分组结果按 SELECT 中的聚合表达式排序；`EXPLAIN` 展示对应节点；回归 142 例。

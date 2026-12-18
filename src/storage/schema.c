@@ -8,7 +8,7 @@
 #include "pager.h"
 #include "record.h"
 #include "schema.h"
-#include "wal.h"
+#include "redo.h"
 
 /* 行宽下限：空闲槽链的 next 指针借用行内 [8,16)，行宽小于 16 会越界到下一槽 */
 #define GEN_ROW_MIN 16
@@ -613,15 +613,6 @@ int genrow_insert(const char *db_path, uint32_t txn_id, pager_t *pg, db_header_t
         }
     }
 
-    /* 先写 WAL：整行 + 数据页页头 + 元数据页（无索引，不需要索引 WAL） */
-    if (wal_cell(db_path, txn_id, off, row, hdr->row_size) != 0 ||
-        wal_cell(db_path, txn_id, (int64_t)page * (int64_t)PAGE_SIZE, &post_page,
-                 sizeof(post_page)) != 0 ||
-        wal_head(db_path, txn_id, hdr->meta_page, &post, sizeof(post)) != 0)
-    {
-        return -2;
-    }
-
     if (pager_write(pg, off, row, hdr->row_size) != 0)
     {
         return -1;
@@ -640,7 +631,7 @@ int genrow_insert(const char *db_path, uint32_t txn_id, pager_t *pg, db_header_t
     {
         return -1;
     }
-    if (txn_id == 0 && wal_checkpoint(db_path) != 0)
+    if (txn_id == 0 && redo_checkpoint(db_path) != 0)
     {
         return -2;
     }

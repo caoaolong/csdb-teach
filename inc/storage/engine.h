@@ -24,4 +24,7 @@ int file_fsync(FILE *fp);
 int file_replace(const char *tmp_path, const char *dst_path);
 int make_tmp_path(const char *src, char *out, size_t cap);
 
+/* 把数据文件截断到 npage 页并 fsync（回滚/崩溃恢复丢弃事务中新分配的页） */
+int db_truncate_pages(const char *db_path, uint32_t npage);
+
 #endif

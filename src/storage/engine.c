@@ -5,14 +5,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <fcntl.h>
 #include <io.h>
+#include <share.h>
 #else
 #include <unistd.h>
 #endif
 
 #include "engine.h"
+#include "page.h"
 
 int csv_span(const char *line, size_t len, size_t target, size_t *s_out, size_t *e_out)
 {
@@ -214,5 +219,52 @@ int make_tmp_path(const char *src, char *out, size_t cap)
     {
         return -1;
     }
+    return 0;
+}
+
+int db_truncate_pages(const char *db_path, uint32_t npage)
+{
+    long long bytes = (long long)npage * (long long)PAGE_SIZE;
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    int fd = -1;
+    if (_sopen_s(&fd, db_path, _O_RDWR, _SH_DENYNO, 0) != 0 || fd < 0)
+    {
+        perror("截断时打开数据文件失败");
+        return 1;
+    }
+    if (_chsize_s(fd, bytes) != 0)
+    {
+        perror("截断数据文件失败");
+        _close(fd);
+        return 1;
+    }
+    if (_commit(fd) != 0)
+    {
+        perror("截断 fsync 失败");
+        _close(fd);
+        return 1;
+    }
+    _close(fd);
+#else
+    FILE *fp = fopen(db_path, "r+b");
+    if (fp == NULL)
+    {
+        perror("截断时打开数据文件失败");
+        return 1;
+    }
+    if (ftruncate(fileno(fp), (off_t)bytes) != 0)
+    {
+        perror("截断数据文件失败");
+        fclose(fp);
+        return 1;
+    }
+    if (file_fsync(fp) != 0)
+    {
+        perror("截断 fsync 失败");
+        fclose(fp);
+        return 1;
+    }
+    fclose(fp);
+#endif
     return 0;
 }

@@ -19,9 +19,9 @@ import type { Buffer } from 'node:buffer';
  */
 
 export const PAGE_SIZE = 4096;
-export const PAGE_HEADER_SIZE = 32;
-export const PAGE_BODY_OFF = 32;
-export const PAGE_BODY_SIZE = PAGE_SIZE - PAGE_HEADER_SIZE; // 4064
+export const PAGE_HEADER_SIZE = 40; // v5：32B 基础页头 + 8B page_lsn
+export const PAGE_BODY_OFF = 40;
+export const PAGE_BODY_SIZE = PAGE_SIZE - PAGE_HEADER_SIZE; // 4056
 
 export const DB_MAGIC = 'CSDBD004';
 export const DB_VERSION = 3;
@@ -30,7 +30,7 @@ export const META_SIZE = 56;
 
 export const DBD_ROW_SIZE = 280;
 export const IDX_REC_SIZE = 16;
-/** 每页索引条目容量 = 4064 / 16 = 254（C 端可被 -DIDX_REC_CAP 覆盖） */
+/** 每页索引条目容量 = 4056 / 16 = 253（C 端可被 -DIDX_REC_CAP 覆盖） */
 export const IDX_REC_CAP = Math.floor(PAGE_BODY_SIZE / IDX_REC_SIZE);
 
 /** 空闲槽链指针位置：offsetof(student_t, student_no) = 8，借用学号前 8 字节 */
@@ -81,6 +81,7 @@ export interface PageHeader {
   nextPage: number;
   checksum: number;
   reserved: number;
+  pageLsn: bigint;
 }
 
 /** 读第 pageNo 页的页头，并校验页头里的 page_no 与所在位置一致 */
@@ -103,6 +104,7 @@ export function parsePageHeader(buf: Buffer, pageNo: number): PageHeader {
     nextPage: dv.getUint32(20, true),
     checksum: dv.getUint32(24, true),
     reserved: dv.getUint32(28, true),
+    pageLsn: dv.getBigUint64(32, true),
   };
   if (h.pageNo !== pageNo) {
     throw new Error(`页号校验失败：第 ${pageNo} 页的页头写的是 ${h.pageNo}（页错位或文件被截断）`);

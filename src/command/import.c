@@ -12,6 +12,7 @@
 #include "page.h"
 #include "pager.h"
 #include "record.h"
+#include "redo.h"
 
 /* 期望列（按 CSV 列序无关，靠表头名定位） */
 static const char *WANT[] = {
@@ -118,6 +119,7 @@ int import_csv_table(const char *csv_path, const char *db_path, const char *tabl
             pg = NULL;
         }
     }
+    /* import 整库重建后原子替换（或追加建表）：期间不逐页写 redo，成功后统一封口/重置日志 */
     if (!append)
     {
         pg = pager_create(tmp_path);
@@ -127,6 +129,11 @@ int import_csv_table(const char *csv_path, const char *db_path, const char *tabl
             fclose(fp);
             return 1;
         }
+        pager_disable_redo(pg);
+    }
+    else
+    {
+        pager_disable_redo(pg);
     }
 
     /* page 0：库头；表元数据单独一页（v4 多表目录） */
@@ -392,6 +399,25 @@ done:
         perror("原子替换失败");
         remove(tmp_path);
         return 1;
+    }
+    if (append)
+    {
+        /* 追加表已直接刷盘：压缩既有 redo 并封口 */
+        (void)redo_checkpoint(db_path);
+    }
+    else
+    {
+        /* 新库覆盖了旧文件：丢弃临时库日志并重置最终库的 redo/undo */
+        char tr[PATH_CAP], tu[PATH_CAP];
+        derive_redo_path(tmp_path, tr, sizeof(tr));
+        derive_undo_path(tmp_path, tu, sizeof(tu));
+        remove(tr);
+        remove(tu);
+        if (redo_reset_db(db_path) != 0)
+        {
+            fprintf(stderr, "重置日志失败\n");
+            return 1;
+        }
     }
 
     clock_gettime(CLOCK_MONOTONIC, &t1);

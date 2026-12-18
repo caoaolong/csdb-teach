@@ -8,6 +8,7 @@
 
 #include "engine.h"
 #include "pager.h"
+#include "redo.h"
 #include "txn.h"
 
 typedef struct
@@ -24,6 +25,7 @@ struct pager
     FILE *fp;
     int writable;
     txn_t *txn; /* 所属事务（可 NULL）：标脏时交给它捕获撤销前像 */
+    int no_redo; /* 1 = 不写 redo（import 重建临时库时用，完成后原子替换/重置日志） */
     uint32_t npage;
     int cursor; /* 轮转淘汰游标（CLOCK 简化） */
     char path[PATH_CAP];
@@ -83,6 +85,21 @@ static int flush_frame(pager_t *pg, pager_frame_t *fr)
     {
         return -1;
     }
+    /* 写入协议：数据页落盘前先追加 REDO_PAGE 并 fsync，记录里只取差异字节段 */
+    if (!pg->no_redo)
+    {
+        uint32_t tid = (pg->txn != NULL && txn_is_active(pg->txn))
+                           ? txn_get_id(pg->txn)
+                           : 0;
+        uint64_t lsn = 0;
+        if (redo_append_page(pg->path, tid, (uint32_t)fr->page_no, fr->clean,
+                             fr->data, &lsn) != 0)
+        {
+            fprintf(stderr, "写 redo 日志失败（页 %lld）\n", (long long)fr->page_no);
+            return -1;
+        }
+        page_hdr(fr->data)->page_lsn = lsn;
+    }
     page_hdr(fr->data)->checksum = page_checksum(fr->data);
     if (fseeko(pg->fp, fr->page_no * (off_t)PAGE_SIZE, SEEK_SET) != 0)
     {
@@ -93,6 +110,8 @@ static int flush_frame(pager_t *pg, pager_frame_t *fr)
         return -1;
     }
     fr->dirty = 0;
+    /* 已落盘内容成为下一次差异记录与撤销捕获的基准干净镜像 */
+    memcpy(fr->clean, fr->data, PAGE_SIZE);
     return 0;
 }
 
@@ -188,6 +207,14 @@ pager_t *pager_create(const char *path)
     }
     pg->npage = 1;
     return pg;
+}
+
+void pager_disable_redo(pager_t *pg)
+{
+    if (pg != NULL)
+    {
+        pg->no_redo = 1;
+    }
 }
 
 void pager_close(pager_t *pg)

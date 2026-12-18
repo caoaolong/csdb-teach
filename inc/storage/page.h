@@ -6,7 +6,7 @@
 
 /* 页大小固定 4KB，与 MySQL InnoDB 默认页一致 */
 #define PAGE_SIZE 4096u
-#define PAGE_HEADER_SIZE 32u
+#define PAGE_HEADER_SIZE 40u
 #define PAGE_BODY_OFF PAGE_HEADER_SIZE
 #define PAGE_BODY_SIZE (PAGE_SIZE - PAGE_HEADER_SIZE)
 
@@ -17,7 +17,8 @@
 #define PT_IDX_LEAF 3u   /* 索引叶页：id -> (page, slot) */
 #define PT_IDX_INNER 4u  /* 索引内部页：子页首 key -> 子页号 */
 
-/* 页头 32 字节，布局对齐 InnoDB FIL 页头的精简版 */
+/* 页头 40 字节（v5）：在 32B 基础上补齐 8 字节页级 LSN（对齐 InnoDB 页头 FIL_PAGE_LSN）。
+ * page_lsn 记录最后一次写入该页的 redo 记录 LSN；恢复重放时仅当 rec.lsn > page_lsn 才覆盖。 */
 typedef struct
 {
     uint32_t page_no;    /* 0  页号，回读校验用 */
@@ -31,9 +32,10 @@ typedef struct
     uint32_t next_page;  /* 20 同类型页后继，0 表示无 */
     uint32_t checksum;   /* 24 整页 FNV-1a，字段本身按 0 计 */
     uint32_t reserved;   /* 28 对齐填充 */
+    uint64_t page_lsn;   /* 32 最近一次修改该页的 redo LSN（0=尚未落过日志） */
 } page_hdr_t;
 
-_Static_assert(sizeof(page_hdr_t) == PAGE_HEADER_SIZE, "page header must be 32 bytes");
+_Static_assert(sizeof(page_hdr_t) == PAGE_HEADER_SIZE, "page header must be 40 bytes");
 
 /* 页内页头视图 */
 static inline page_hdr_t *page_hdr(unsigned char *page)
@@ -62,7 +64,7 @@ static inline uint32_t page_slot_off(uint32_t slot, uint32_t row_size)
 #define IDX_REC_SIZE 16u
 /* 每页条目容量；允许 -D 覆盖以便用小容量做分裂压力测试 */
 #ifndef IDX_REC_CAP
-#define IDX_REC_CAP (PAGE_BODY_SIZE / IDX_REC_SIZE) /* 默认每页 254 条 */
+#define IDX_REC_CAP (PAGE_BODY_SIZE / IDX_REC_SIZE) /* 默认每页 253 条 */
 #endif
 
 typedef struct

@@ -24,6 +24,10 @@ pager_t *pager_create(const char *path);
 
 void pager_close(pager_t *pg);
 
+/* import 等“整库重建后再原子替换”的路径可关闭 redo 记录，避免逐页 fsync 日志；
+ * 调用方负责在成功后重置日志。 */
+void pager_disable_redo(pager_t *pg);
+
 /* 取页：*page_out 指向缓存中的 PAGE_SIZE 缓冲（调用方勿 free）。 */
 int pager_get(pager_t *pg, uint32_t page_no, unsigned char **page_out);
 

@@ -9,8 +9,9 @@
 #include "engine.h"
 #include "pager.h"
 #include "page.h"
+#include "redo.h"
 #include "txn.h"
-#include "wal.h"
+#include "undo.h"
 
 typedef struct
 {
@@ -125,7 +126,7 @@ int txn_begin(const char *db_path, txn_t **out)
     {
         id = 1;
     }
-    if (wal_begin(db_path, id, npage) != 0)
+    if (redo_txn_begin(db_path, id, npage) != 0)
     {
         return -1;
     }
@@ -133,8 +134,8 @@ int txn_begin(const char *db_path, txn_t **out)
     txn_t *t = (txn_t *)calloc(1, sizeof(*t));
     if (t == NULL)
     {
-        (void)wal_abort(db_path, id);
-        (void)wal_checkpoint(db_path);
+        (void)redo_txn_abort(db_path, id);
+        (void)redo_checkpoint(db_path);
         return -1;
     }
     snprintf(t->path, sizeof(t->path), "%s", db_path);
@@ -144,8 +145,8 @@ int txn_begin(const char *db_path, txn_t **out)
     if (reg_add(t) != 0)
     {
         free(t);
-        (void)wal_abort(db_path, id);
-        (void)wal_checkpoint(db_path);
+        (void)redo_txn_abort(db_path, id);
+        (void)redo_checkpoint(db_path);
         return 1;
     }
     *out = t;
@@ -179,8 +180,8 @@ int txn_capture_page(txn_t *t, const char *db_path, uint32_t page_no,
     }
     memcpy(img, before, PAGE_SIZE);
 
-    /* 先持久化撤销前像（fsync），再允许后续修改帧落盘 */
-    if (wal_undo_page(t->path, t->id, page_no, img) != 0)
+    /* 先持久化撤销前像（undo 文件 fsync），再允许后续修改帧落盘 */
+    if (undo_append(t->path, t->id, page_no, img) != 0)
     {
         free(img);
         return -1;
@@ -211,13 +212,14 @@ int txn_commit(txn_t *t)
         return 1;
     }
 
-    /* 各语句的数据页已 pager_flush + fsync；COMMIT 帧是提交点 */
-    if (wal_commit(t->path, t->id) != 0)
+    /* 各语句的数据页已按协议先写 REDO_PAGE 再落盘；COMMIT 记录是提交点 */
+    if (redo_txn_commit(t->path, t->id) != 0)
     {
         fprintf(stderr, "COMMIT 日志写入失败，事务仍处于活动状态\n");
         return -1;
     }
-    (void)wal_checkpoint(t->path);
+    /* 无活动事务：写 CHECKPOINT、压缩 redo 并清空 undo */
+    (void)redo_checkpoint(t->path);
 
     undo_clear(t);
     free(t->undo);
@@ -267,18 +269,18 @@ int txn_rollback(txn_t *t)
     }
 
     /* 2. 截断事务期间增长的文件（即使上面失败也尝试，尽量回到原页数） */
-    if (wal_truncate_db(t->path, t->init_npage) != 0)
+    if (db_truncate_pages(t->path, t->init_npage) != 0)
     {
         rc = -1;
     }
 
-    /* 3. ABORT + CHECKPOINT 封口；若 ABORT 没写成，崩溃恢复会按 UNDO_PAGE 重做撤销 */
-    if (wal_abort(t->path, t->id) != 0)
+    /* 3. ABORT + CHECKPOINT 封口；若 ABORT 没写成，崩溃恢复会按 undo 前像重做撤销 */
+    if (redo_txn_abort(t->path, t->id) != 0)
     {
         fprintf(stderr, "回滚：ABORT 日志写入失败（重启后将自动撤销）\n");
         rc = -1;
     }
-    (void)wal_checkpoint(t->path);
+    (void)redo_checkpoint(t->path);
 
     undo_clear(t);
     free(t->undo);

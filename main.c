@@ -6,7 +6,7 @@
 #include "import.h"
 #include "index.h"
 #include "serve.h"
-#include "wal.h"
+#include "redo.h"
 
 static void usage(const char *prog)
 {
@@ -41,9 +41,9 @@ int main(int argc, char *argv[])
             fprintf(stderr, "端口非法: %s\n", argv[3]);
             return 2;
         }
-        if (wal_recover(argv[1]) != 0)
+        if (redo_recover(argv[1]) != 0)
         {
-            fprintf(stderr, "WAL 恢复失败，请检查数据文件\n");
+            fprintf(stderr, "Redo 恢复失败，请检查数据文件\n");
             return 1;
         }
         return serve_http(argv[1], (int)port);
@@ -60,10 +60,10 @@ int main(int argc, char *argv[])
                            : import_csv(argv[1], argv[3]);
     }
 
-    /* 读/写 .csdb 前先重放 WAL */
-    if (wal_recover(argv[1]) != 0)
+    /* 读/写 .csdb 前先按 redo/undo 恢复 */
+    if (redo_recover(argv[1]) != 0)
     {
-        fprintf(stderr, "WAL 恢复失败，请检查数据文件\n");
+        fprintf(stderr, "Redo 恢复失败，请检查数据文件\n");
         return 1;
     }
     if (strcmp(argv[2], "index") == 0)

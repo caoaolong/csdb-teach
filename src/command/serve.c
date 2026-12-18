@@ -16,7 +16,7 @@
 #include "sql.h"
 #include "stmt.h"
 #include "txn.h"
-#include "wal.h"
+#include "redo.h"
 
 /* ---- 会话表（v4.6）----------------------------------------------
  * HTTP 请求体可带可选 "session" 字段；不带则落默认会话 ""，行为与旧版一致。
@@ -1066,7 +1066,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
             }
             if (rc != 0)
             {
-                return json_err("开启事务失败（检查 WAL/磁盘权限）");
+                return json_err("开启事务失败（检查 Redo/Undo 日志或磁盘权限）");
             }
             sess->txn = nt;
             return json_ok(&r, "事务已开始");
@@ -1100,7 +1100,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
             }
             if (rc != 0)
             {
-                return json_err("回滚过程中出现 IO 错误，重启后会按 WAL 撤销前像恢复");
+                return json_err("回滚过程中出现 IO 错误，重启后会按 Undo 前像恢复");
             }
             return json_ok(&r, "已回滚");
         }
@@ -1512,6 +1512,10 @@ static char *server_exec_sql(server_t *server, const char *sql,
                 rc = db_table_create_schema(pg, &lib, st.table, &sch, &tbl);
             }
             pager_close(pg);
+            if (rc == 0)
+            {
+                (void)redo_checkpoint(db_path);
+            }
             if (rc == 1)
             {
                 return json_err("表已存在");
@@ -1540,6 +1544,10 @@ static char *server_exec_sql(server_t *server, const char *sql,
             rc = db_table_create(pg, &lib, st.table, &tbl);
         }
         pager_close(pg);
+        if (rc == 0)
+        {
+            (void)redo_checkpoint(db_path);
+        }
         if (rc == 1)
         {
             return json_err("表已存在");
@@ -1568,6 +1576,10 @@ static char *server_exec_sql(server_t *server, const char *sql,
             rc = db_table_drop(pg, &lib, st.table);
         }
         pager_close(pg);
+        if (rc == 0)
+        {
+            (void)redo_checkpoint(db_path);
+        }
         if (rc == 1)
         {
             if (st.if_exists)

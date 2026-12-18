@@ -15,7 +15,7 @@
 #include "record.h"
 #include "stmt.h"
 #include "txn.h"
-#include "wal.h"
+#include "redo.h"
 
 /* 打开库并按表名载入该表元数据（表块 → db_header_t 视图）；pager 绑定事务句柄 */
 static pager_t *open_table(const char *db_path, txn_t *txn, const char *table,
@@ -1124,13 +1124,7 @@ int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
         return 1;
     }
 
-    /* 只改非主键列，索引不受影响：WAL 记被覆盖片段，再写数据页 */
-    if (wal_cell(db_path, txn_get_id(txn), off + (long long)st->assign.off,
-                 st->assign.val, st->assign.size) != 0)
-    {
-        pager_close(pg);
-        return -2;
-    }
+    /* 只改非主键列，索引不受影响；pager_flush 会先写 REDO_PAGE 再落数据页 */
     if (pager_write(pg, off + (long long)st->assign.off, st->assign.val, st->assign.size) != 0 ||
         pager_flush(pg) != 0)
     {
@@ -1140,7 +1134,7 @@ int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
     }
     pager_close(pg);
     /* 事务内不打 checkpoint：COMMIT/ROLLBACK 时统一封口 */
-    if (txn == NULL && wal_checkpoint(db_path) != 0)
+    if (txn == NULL && redo_checkpoint(db_path) != 0)
     {
         return -2;
     }
@@ -1184,22 +1178,6 @@ int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st)
     }
 
     int64_t tomb = TOMBSTONE_ID;
-    int64_t old_head = (int64_t)hdr.free_slot_head;
-    uint32_t wid = txn_get_id(txn);
-    if (wal_cell(db_path, wid, off, &tomb, sizeof(tomb)) != 0 ||
-        wal_cell(db_path, wid, off + FREE_NEXT_OFF, &old_head, sizeof(old_head)) != 0)
-    {
-        pager_close(pg);
-        return -2;
-    }
-    db_header_t post = hdr;
-    post.free_slot_head = (uint64_t)off;
-    if (wal_head(db_path, wid, hdr.meta_page, &post, sizeof(post)) != 0)
-    {
-        pager_close(pg);
-        return -2;
-    }
-
     if (pager_write(pg, off, &tomb, sizeof(tomb)) != 0 ||
         db_free_push(pg, &hdr, off) != 0 ||
         btree_delete(pg, &hdr, st->qid) != 0 ||
@@ -1211,7 +1189,7 @@ int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st)
     }
     pager_close(pg);
     /* 事务内不打 checkpoint：COMMIT/ROLLBACK 时统一封口 */
-    if (txn == NULL && wal_checkpoint(db_path) != 0)
+    if (txn == NULL && redo_checkpoint(db_path) != 0)
     {
         return -2;
     }
@@ -1311,6 +1289,7 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
     {
         post_page.n_slots = (uint16_t)(post_page.n_slots + 1);
     }
+    /* 先准备数据页新页头与表头新计数：真正的页变化由 pager_flush 生成 REDO_PAGE */
     db_header_t post = hdr;
     if (!reused)
     {
@@ -1323,18 +1302,6 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
         else
         {
             post.data_last = page;
-        }
-    }
-
-    /* 先写 WAL：行 + 数据页页头 + 元数据页（索引不入 WAL，可重建） */
-    {
-        uint32_t wid = txn_get_id(txn);
-        if (wal_row(db_path, wid, off, st->row) != 0 ||
-            wal_cell(db_path, wid, (int64_t)page * (int64_t)PAGE_SIZE, &post_page, sizeof(post_page)) != 0 ||
-            wal_head(db_path, wid, hdr.meta_page, &post, sizeof(post)) != 0)
-        {
-            pager_close(pg);
-            return -2;
         }
     }
 
@@ -1371,7 +1338,7 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
     }
     pager_close(pg);
     /* 事务内不打 checkpoint：COMMIT/ROLLBACK 时统一封口 */
-    if (txn == NULL && wal_checkpoint(db_path) != 0)
+    if (txn == NULL && redo_checkpoint(db_path) != 0)
     {
         return -2;
     }

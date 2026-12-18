@@ -9,7 +9,7 @@
  * 页第一次被改前由 pager 钩子把整页前像交给所属事务对象（内存一份 + WAL UNDO_PAGE 一份）。
  *   COMMIT   写 COMMIT 帧并 checkpoint，此前的修改全部生效；
  *   ROLLBACK 用内存前像整页还原、截断新页，再写 ABORT + checkpoint；
- *   进程崩溃在 COMMIT 前：重启 wal_recover 用 UNDO_PAGE 完成同样的回退。
+ *   进程崩溃在 COMMIT 前：重启 redo_recover 按 undo 前像完成同样的回退。
  *
  * 教学版同一时刻仍只允许一个活动事务（txn_begin 会拒绝第二个），
  * 但“哪个会话持有事务”由调用方保存句柄（见 serve_exec.c 的会话表）。
