@@ -90,6 +90,7 @@ try (Connection conn = DriverManager.getConnection("jdbc:csdb://127.0.0.1:18080"
   - `getString / getInt / getLong / getDouble / getBigDecimal / getObject`
   - `ResultSetMetaData` 列名和教学级类型推断。
 - 事务映射：
+  - 每个 JDBC 连接生成独立 `session` id，随 `/sql` 请求发往服务端，连接之间的事务句柄互不串扰。
   - `autoCommit=false` 后，第一条 INSERT/UPDATE/DELETE 前懒发送 `BEGIN`。
   - `commit()` / `rollback()` 映射为服务端 `COMMIT` / `ROLLBACK`。
   - 关闭未提交连接时尽力回滚。

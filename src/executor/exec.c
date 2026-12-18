@@ -17,11 +17,11 @@
 #include "txn.h"
 #include "wal.h"
 
-/* 打开库并按表名载入该表元数据（表块 → db_header_t 视图） */
-static pager_t *open_table(const char *db_path, const char *table, int writable,
-                           db_header_t *hdr)
+/* 打开库并按表名载入该表元数据（表块 → db_header_t 视图）；pager 绑定事务句柄 */
+static pager_t *open_table(const char *db_path, txn_t *txn, const char *table,
+                           int writable, db_header_t *hdr)
 {
-    pager_t *pg = pager_open(db_path, writable);
+    pager_t *pg = pager_open_txn(db_path, writable, txn);
     if (pg == NULL)
     {
         perror("打开数据文件失败");
@@ -49,11 +49,11 @@ static pager_t *open_table(const char *db_path, const char *table, int writable,
 /* 默认表名（语句未给 FROM 表名时使用） */
 #define DEFAULT_TABLE "students"
 
-static pager_t *open_db(const char *db_path, const stmt_t *st, int writable,
-                        db_header_t *hdr)
+static pager_t *open_db(const char *db_path, txn_t *txn, const stmt_t *st,
+                        int writable, db_header_t *hdr)
 {
     const char *table = (st != NULL && st->table[0] != '\0') ? st->table : DEFAULT_TABLE;
-    return open_table(db_path, table, writable, hdr);
+    return open_table(db_path, txn, table, writable, hdr);
 }
 
 /* 点查定位：0 命中；1 未找到；-1 索引缺失/损坏 */
@@ -291,17 +291,17 @@ static double elapsed_ms(const struct timespec *t0)
     return (t1.tv_sec - t0->tv_sec) * 1000.0 + (t1.tv_nsec - t0->tv_nsec) / 1e6;
 }
 
-int exec_query(const char *db_path, const stmt_t *st, struct timespec t0)
+int exec_query(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0)
 {
-    return exec_query_cb(db_path, st, t0, NULL, NULL);
+    return exec_query_cb(db_path, txn, st, t0, NULL, NULL);
 }
 
-int exec_scan(const char *db_path, const stmt_t *st, struct timespec t0)
+int exec_scan(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0)
 {
-    return exec_scan_cb(db_path, st, t0, NULL, NULL);
+    return exec_scan_cb(db_path, txn, st, t0, NULL, NULL);
 }
 
-int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
+int exec_query_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0,
                   exec_row_cb cb, void *ctx)
 {
     /* ORDER BY（非点查）：先全收集再排序限量 */
@@ -312,7 +312,7 @@ int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
         stmt_t inner = *st;
         inner.has_order = 0;
         inner.limit = 0;
-        int rc = exec_query_cb(db_path, &inner, t0, vec_collect, &vec);
+        int rc = exec_query_cb(db_path, txn, &inner, t0, vec_collect, &vec);
         if (rc == 0)
         {
             g_order_idx = st->order_col;
@@ -337,7 +337,7 @@ int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
     /* OR 复合：无索引候选路径，全表双谓词求值 */
     if (st->has_pred2 && st->or_flag)
     {
-        return exec_scan_all_cb(db_path, st, t0, cb, ctx);
+        return exec_scan_all_cb(db_path, txn, st, t0, cb, ctx);
     }
     /* AND 复合：基础路径出候选行，再过第二谓词 */
     if (st->has_pred2)
@@ -348,24 +348,24 @@ int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
         pc.cb = cb;
         pc.ctx = ctx;
         pc.pred = &st->pred2;
-        int rc = exec_query_cb(db_path, &base, t0, pred_collect, &pc);
+        int rc = exec_query_cb(db_path, txn, &base, t0, pred_collect, &pc);
         return (rc == 1) ? 0 : rc;
     }
     if (!st->has_where)
     {
-        return exec_scan_all_cb(db_path, st, t0, cb, ctx);
+        return exec_scan_all_cb(db_path, txn, st, t0, cb, ctx);
     }
     if (st->is_range)
     {
-        return exec_range_cb(db_path, st, t0, cb, ctx);
+        return exec_range_cb(db_path, txn, st, t0, cb, ctx);
     }
     if (st->is_filter)
     {
-        return exec_scan_all_cb(db_path, st, t0, cb, ctx);
+        return exec_scan_all_cb(db_path, txn, st, t0, cb, ctx);
     }
 
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, st, 0, &hdr);
+    pager_t *pg = open_db(db_path, txn, st, 0, &hdr);
     if (pg == NULL)
     {
         return -2;
@@ -397,7 +397,7 @@ int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
         /* 索引与数据不一致：回退全表扫描 */
         pager_close(pg);
         fprintf(stderr, "索引与数据不一致，回退全表扫描，请重建索引\n");
-        return exec_scan_cb(db_path, st, t0, cb, ctx);
+        return exec_scan_cb(db_path, txn, st, t0, cb, ctx);
     }
     emit_row(&r, cb, ctx);
     pager_close(pg);
@@ -406,11 +406,11 @@ int exec_query_cb(const char *db_path, const stmt_t *st, struct timespec t0,
     return 0;
 }
 
-int exec_scan_cb(const char *db_path, const stmt_t *st, struct timespec t0,
+int exec_scan_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0,
                  exec_row_cb cb, void *ctx)
 {
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, st, 0, &hdr);
+    pager_t *pg = open_db(db_path, txn, st, 0, &hdr);
     if (pg == NULL)
     {
         return -2;
@@ -453,11 +453,11 @@ int exec_scan_cb(const char *db_path, const stmt_t *st, struct timespec t0,
     return 0;
 }
 
-int exec_scan_all_cb(const char *db_path, const stmt_t *st, struct timespec t0,
+int exec_scan_all_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0,
                      exec_row_cb cb, void *ctx)
 {
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, st, 0, &hdr);
+    pager_t *pg = open_db(db_path, txn, st, 0, &hdr);
     if (pg == NULL)
     {
         return -2;
@@ -521,11 +521,11 @@ int exec_scan_all_cb(const char *db_path, const stmt_t *st, struct timespec t0,
     return 0;
 }
 
-int exec_range_cb(const char *db_path, const stmt_t *st, struct timespec t0,
+int exec_range_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0,
                   exec_row_cb cb, void *ctx)
 {
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, st, 0, &hdr);
+    pager_t *pg = open_db(db_path, txn, st, 0, &hdr);
     if (pg == NULL)
     {
         return -2;
@@ -924,7 +924,7 @@ static int cmp_group_rec(const void *pa, const void *pb)
     return g_group_desc ? -c : c;
 }
 
-int exec_aggregate_cb(const char *db_path, const stmt_t *st, struct timespec t0,
+int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0,
                       exec_csv_row_cb cb, void *ctx)
 {
     if (st == NULL || (!st->is_aggregate && !st->has_group))
@@ -940,7 +940,7 @@ int exec_aggregate_cb(const char *db_path, const stmt_t *st, struct timespec t0,
     inner.limit = 0;
     inner.nproj = 0;
 
-    int rc = exec_query_cb(db_path, &inner, t0, vec_collect, &vec);
+    int rc = exec_query_cb(db_path, txn, &inner, t0, vec_collect, &vec);
     if (rc == 1)
     {
         rc = 0; /* 点查无命中：按空集处理 */
@@ -1088,10 +1088,10 @@ int exec_aggregate_cb(const char *db_path, const stmt_t *st, struct timespec t0,
     return 0;
 }
 
-int exec_update(const char *db_path, const stmt_t *st)
+int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
 {
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, st, 1, &hdr);
+    pager_t *pg = open_db(db_path, txn, st, 1, &hdr);
     if (pg == NULL)
     {
         return -2;
@@ -1125,7 +1125,8 @@ int exec_update(const char *db_path, const stmt_t *st)
     }
 
     /* 只改非主键列，索引不受影响：WAL 记被覆盖片段，再写数据页 */
-    if (wal_cell(db_path, off + (long long)st->assign.off, st->assign.val, st->assign.size) != 0)
+    if (wal_cell(db_path, txn_get_id(txn), off + (long long)st->assign.off,
+                 st->assign.val, st->assign.size) != 0)
     {
         pager_close(pg);
         return -2;
@@ -1139,17 +1140,17 @@ int exec_update(const char *db_path, const stmt_t *st)
     }
     pager_close(pg);
     /* 事务内不打 checkpoint：COMMIT/ROLLBACK 时统一封口 */
-    if (!txn_active() && wal_checkpoint(db_path) != 0)
+    if (txn == NULL && wal_checkpoint(db_path) != 0)
     {
         return -2;
     }
     return 0;
 }
 
-int exec_delete(const char *db_path, const stmt_t *st)
+int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st)
 {
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, st, 1, &hdr);
+    pager_t *pg = open_db(db_path, txn, st, 1, &hdr);
     if (pg == NULL)
     {
         return -2;
@@ -1184,15 +1185,16 @@ int exec_delete(const char *db_path, const stmt_t *st)
 
     int64_t tomb = TOMBSTONE_ID;
     int64_t old_head = (int64_t)hdr.free_slot_head;
-    if (wal_cell(db_path, off, &tomb, sizeof(tomb)) != 0 ||
-        wal_cell(db_path, off + FREE_NEXT_OFF, &old_head, sizeof(old_head)) != 0)
+    uint32_t wid = txn_get_id(txn);
+    if (wal_cell(db_path, wid, off, &tomb, sizeof(tomb)) != 0 ||
+        wal_cell(db_path, wid, off + FREE_NEXT_OFF, &old_head, sizeof(old_head)) != 0)
     {
         pager_close(pg);
         return -2;
     }
     db_header_t post = hdr;
     post.free_slot_head = (uint64_t)off;
-    if (wal_head(db_path, hdr.meta_page, &post, sizeof(post)) != 0)
+    if (wal_head(db_path, wid, hdr.meta_page, &post, sizeof(post)) != 0)
     {
         pager_close(pg);
         return -2;
@@ -1209,17 +1211,17 @@ int exec_delete(const char *db_path, const stmt_t *st)
     }
     pager_close(pg);
     /* 事务内不打 checkpoint：COMMIT/ROLLBACK 时统一封口 */
-    if (!txn_active() && wal_checkpoint(db_path) != 0)
+    if (txn == NULL && wal_checkpoint(db_path) != 0)
     {
         return -2;
     }
     return 0;
 }
 
-int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
+int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_out_t *out)
 {
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, st, 1, &hdr);
+    pager_t *pg = open_db(db_path, txn, st, 1, &hdr);
     if (pg == NULL)
     {
         return -2;
@@ -1325,12 +1327,15 @@ int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
     }
 
     /* 先写 WAL：行 + 数据页页头 + 元数据页（索引不入 WAL，可重建） */
-    if (wal_row(db_path, off, st->row) != 0 ||
-        wal_cell(db_path, (int64_t)page * (int64_t)PAGE_SIZE, &post_page, sizeof(post_page)) != 0 ||
-        wal_head(db_path, hdr.meta_page, &post, sizeof(post)) != 0)
     {
-        pager_close(pg);
-        return -2;
+        uint32_t wid = txn_get_id(txn);
+        if (wal_row(db_path, wid, off, st->row) != 0 ||
+            wal_cell(db_path, wid, (int64_t)page * (int64_t)PAGE_SIZE, &post_page, sizeof(post_page)) != 0 ||
+            wal_head(db_path, wid, hdr.meta_page, &post, sizeof(post)) != 0)
+        {
+            pager_close(pg);
+            return -2;
+        }
     }
 
     if (pager_write(pg, off, st->row, sizeof(student_t)) != 0)
@@ -1366,7 +1371,7 @@ int exec_insert(const char *db_path, const stmt_t *st, exec_insert_out_t *out)
     }
     pager_close(pg);
     /* 事务内不打 checkpoint：COMMIT/ROLLBACK 时统一封口 */
-    if (!txn_active() && wal_checkpoint(db_path) != 0)
+    if (txn == NULL && wal_checkpoint(db_path) != 0)
     {
         return -2;
     }

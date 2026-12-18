@@ -10,9 +10,14 @@
 #define PAGER_CACHE_CAP 16
 
 typedef struct pager pager_t;
+typedef struct txn txn_t;
 
 /* 打开已有库：writable=0 只读，1 可读写。失败返回 NULL。 */
 pager_t *pager_open(const char *path, int writable);
+
+/* 同上，并把 pager 绑定到所属事务：页第一次标脏时由它捕获撤销前像。
+ * txn 可为 NULL（自动提交/只读路径）。 */
+pager_t *pager_open_txn(const char *path, int writable, txn_t *txn);
 
 /* 创建/截断为新库（可写），至少 1 页。失败返回 NULL。 */
 pager_t *pager_create(const char *path);

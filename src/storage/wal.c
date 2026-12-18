@@ -35,14 +35,6 @@ typedef enum
     WAL_UNDO_PAGE = 8
 } wal_type_t;
 
-/* 当前进程内活动事务 id：普通数据帧的 reserved 自动带上；0=自动提交 */
-static uint32_t g_wal_txn_id = 0;
-
-void wal_attach_txn(uint32_t txn_id)
-{
-    g_wal_txn_id = txn_id;
-}
-
 typedef struct
 {
     char magic[WAL_MAGIC_LEN];
@@ -114,20 +106,22 @@ static int wal_append(const char *db_path, uint32_t type, int64_t off,
     return 0;
 }
 
-int wal_cell(const char *db_path, int64_t off, const void *data, unsigned long len)
+int wal_cell(const char *db_path, uint32_t txn_id, int64_t off,
+             const void *data, unsigned long len)
 {
-    return wal_append(db_path, WAL_CELL, off, data, (uint32_t)len, g_wal_txn_id);
+    return wal_append(db_path, WAL_CELL, off, data, (uint32_t)len, txn_id);
 }
 
-int wal_head(const char *db_path, uint32_t meta_page, const void *hdr, unsigned long len)
+int wal_head(const char *db_path, uint32_t txn_id, uint32_t meta_page,
+             const void *hdr, unsigned long len)
 {
     int64_t off = (int64_t)meta_page * (int64_t)PAGE_SIZE + PAGE_BODY_OFF;
-    return wal_append(db_path, WAL_HEAD, off, hdr, (uint32_t)len, g_wal_txn_id);
+    return wal_append(db_path, WAL_HEAD, off, hdr, (uint32_t)len, txn_id);
 }
 
-int wal_row(const char *db_path, int64_t off, const void *row)
+int wal_row(const char *db_path, uint32_t txn_id, int64_t off, const void *row)
 {
-    return wal_append(db_path, WAL_ROW, off, row, 280, g_wal_txn_id);
+    return wal_append(db_path, WAL_ROW, off, row, 280, txn_id);
 }
 
 int wal_checkpoint(const char *db_path)

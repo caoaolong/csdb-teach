@@ -200,6 +200,21 @@ static void fn(struct mg_connection *c, int ev, void *ev_data)
                              : "{\"ok\":0,\"error\":\"missing sql\"}");
         return;
     }
+    /* 可选会话 id：不带则落默认会话（行为与旧版一致） */
+    char session[64];
+    int has_session = (extract_json_str(hm->body.buf, hm->body.len, "session",
+                                        session, sizeof(session)) == 0 &&
+                       session[0] != '\0');
+    const char *session_arg = has_session ? session : NULL;
+    if (has_session && strlen(session) >= sizeof(session) - 1)
+    {
+        mg_http_reply(c, 400,
+                      "Content-Type: application/json\r\n"
+                      "Access-Control-Allow-Origin: *\r\n",
+                      is_gql ? "{\"errors\":[{\"message\":\"session too long\"}]}"
+                             : "{\"ok\":0,\"error\":\"session too long\"}");
+        return;
+    }
     char vars[2048];
     const char *vars_arg = NULL;
     if (is_gql)
@@ -219,8 +234,8 @@ static void fn(struct mg_connection *c, int ev, void *ev_data)
             vars_arg = vars;
         }
     }
-    char *resp = is_gql ? graphql_exec_json(ctx->db_path, sql, vars_arg)
-                        : sql_exec_json(ctx->db_path, sql);
+    char *resp = is_gql ? graphql_exec_json(ctx->db_path, sql, vars_arg, session_arg)
+                        : sql_exec_json(ctx->db_path, sql, session_arg);
     if (resp == NULL)
     {
         mg_http_reply(c, 500,

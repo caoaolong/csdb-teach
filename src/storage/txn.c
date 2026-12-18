@@ -18,22 +18,53 @@ typedef struct
     unsigned char *img; /* PAGE_SIZE 字节修改前镜像 */
 } undo_entry_t;
 
-static int g_active = 0;
-static uint32_t g_txn_id = 0;
-static uint32_t g_init_npage = 0;
-static char g_path[PATH_CAP];
-
-static undo_entry_t *g_undo = NULL;
-static size_t g_n = 0;
-static size_t g_cap = 0;
-
-static void undo_clear(void)
+/* 事务对象：所有状态挂在句柄上，调用方（会话）持有握手心 */
+struct txn
 {
-    for (size_t i = 0; i < g_n; i++)
+    int active;
+    uint32_t id;
+    uint32_t init_npage;
+    char path[PATH_CAP];
+    undo_entry_t *undo;
+    size_t n;
+    size_t cap;
+};
+
+/* 活动事务登记（教学版只允许一个，登记用于拒绝并发第二个事务） */
+#define TXN_REG_MAX 8
+static txn_t *g_reg[TXN_REG_MAX];
+static size_t g_reg_n = 0;
+
+static int reg_add(txn_t *t)
+{
+    if (g_reg_n >= TXN_REG_MAX)
     {
-        free(g_undo[i].img);
+        return -1;
     }
-    g_n = 0;
+    g_reg[g_reg_n++] = t;
+    return 0;
+}
+
+static void reg_remove(txn_t *t)
+{
+    for (size_t i = 0; i < g_reg_n; i++)
+    {
+        if (g_reg[i] == t)
+        {
+            g_reg[i] = g_reg[g_reg_n - 1];
+            g_reg_n--;
+            return;
+        }
+    }
+}
+
+static void undo_clear(txn_t *t)
+{
+    for (size_t i = 0; i < t->n; i++)
+    {
+        free(t->undo[i].img);
+    }
+    t->n = 0;
     /* 保留容量缓冲，避免每个事务重新分配 */
 }
 
@@ -58,25 +89,29 @@ static uint32_t count_pages(const char *path)
     return (uint32_t)(sz / (long long)PAGE_SIZE);
 }
 
-int txn_active(void)
+int txn_is_active(const txn_t *t)
 {
-    return g_active;
+    return (t != NULL && t->active) ? 1 : 0;
 }
 
-uint32_t txn_id(void)
+uint32_t txn_get_id(const txn_t *t)
 {
-    return g_txn_id;
+    return (t != NULL && t->active) ? t->id : 0;
 }
 
-int txn_begin(const char *db_path)
+int txn_begin(const char *db_path, txn_t **out)
 {
-    if (db_path == NULL || db_path[0] == '\0')
+    if (out != NULL)
+    {
+        *out = NULL;
+    }
+    if (db_path == NULL || db_path[0] == '\0' || out == NULL)
     {
         return -1;
     }
-    if (g_active)
+    if (g_reg_n > 0)
     {
-        return 1;
+        return 1; /* 已有活动事务 */
     }
     uint32_t npage = count_pages(db_path);
     if (npage == 0)
@@ -94,31 +129,44 @@ int txn_begin(const char *db_path)
     {
         return -1;
     }
-    wal_attach_txn(id);
 
-    snprintf(g_path, sizeof(g_path), "%s", db_path);
-    g_txn_id = id;
-    g_init_npage = npage;
-    g_active = 1;
-    undo_clear();
+    txn_t *t = (txn_t *)calloc(1, sizeof(*t));
+    if (t == NULL)
+    {
+        (void)wal_abort(db_path, id);
+        (void)wal_checkpoint(db_path);
+        return -1;
+    }
+    snprintf(t->path, sizeof(t->path), "%s", db_path);
+    t->id = id;
+    t->init_npage = npage;
+    t->active = 1;
+    if (reg_add(t) != 0)
+    {
+        free(t);
+        (void)wal_abort(db_path, id);
+        (void)wal_checkpoint(db_path);
+        return 1;
+    }
+    *out = t;
     return 0;
 }
 
-int txn_capture_page(const char *db_path, uint32_t page_no,
+int txn_capture_page(txn_t *t, const char *db_path, uint32_t page_no,
                      const unsigned char *before)
 {
-    if (!g_active || before == NULL)
+    if (t == NULL || !t->active || before == NULL)
     {
         return 0;
     }
-    if (db_path != NULL && g_path[0] != '\0' &&
-        strcmp(db_path, g_path) != 0)
+    if (db_path != NULL && t->path[0] != '\0' &&
+        strcmp(db_path, t->path) != 0)
     {
         return 0; /* 别的库文件：本教学版服务进程只开一个库，忽略 */
     }
-    for (size_t i = 0; i < g_n; i++)
+    for (size_t i = 0; i < t->n; i++)
     {
-        if (g_undo[i].page_no == page_no)
+        if (t->undo[i].page_no == page_no)
         {
             return 0; /* 本事务已捕获过该页的最初镜像 */
         }
@@ -132,66 +180,64 @@ int txn_capture_page(const char *db_path, uint32_t page_no,
     memcpy(img, before, PAGE_SIZE);
 
     /* 先持久化撤销前像（fsync），再允许后续修改帧落盘 */
-    if (wal_undo_page(g_path, g_txn_id, page_no, img) != 0)
+    if (wal_undo_page(t->path, t->id, page_no, img) != 0)
     {
         free(img);
         return -1;
     }
 
-    if (g_n == g_cap)
+    if (t->n == t->cap)
     {
-        size_t ncap = g_cap == 0 ? 32 : g_cap * 2;
-        undo_entry_t *g = (undo_entry_t *)realloc(g_undo, ncap * sizeof(*g));
+        size_t ncap = t->cap == 0 ? 32 : t->cap * 2;
+        undo_entry_t *g = (undo_entry_t *)realloc(t->undo, ncap * sizeof(*g));
         if (g == NULL)
         {
             free(img);
             return -1;
         }
-        g_undo = g;
-        g_cap = ncap;
+        t->undo = g;
+        t->cap = ncap;
     }
-    g_undo[g_n].page_no = page_no;
-    g_undo[g_n].img = img;
-    g_n++;
+    t->undo[t->n].page_no = page_no;
+    t->undo[t->n].img = img;
+    t->n++;
     return 0;
 }
 
-int txn_commit(const char *db_path)
+int txn_commit(txn_t *t)
 {
-    if (!g_active)
+    if (t == NULL || !t->active)
     {
         return 1;
     }
-    const char *path = (db_path != NULL && db_path[0] != '\0') ? db_path : g_path;
 
     /* 各语句的数据页已 pager_flush + fsync；COMMIT 帧是提交点 */
-    if (wal_commit(path, g_txn_id) != 0)
+    if (wal_commit(t->path, t->id) != 0)
     {
         fprintf(stderr, "COMMIT 日志写入失败，事务仍处于活动状态\n");
         return -1;
     }
-    (void)wal_checkpoint(path);
+    (void)wal_checkpoint(t->path);
 
-    undo_clear();
-    wal_attach_txn(0);
-    g_active = 0;
-    g_txn_id = 0;
-    g_init_npage = 0;
-    g_path[0] = '\0';
+    undo_clear(t);
+    free(t->undo);
+    reg_remove(t);
+    t->active = 0;
+    free(t);
     return 0;
 }
 
-int txn_rollback(const char *db_path)
+int txn_rollback(txn_t *t)
 {
-    if (!g_active)
+    if (t == NULL || !t->active)
     {
         return 1;
     }
-    const char *path = (db_path != NULL && db_path[0] != '\0') ? db_path : g_path;
     int rc = 0;
 
-    /* 1. 整页还原事务内改过的既有页（新页交给截断） */
-    pager_t *pg = pager_open(path, 1);
+    /* 1. 整页还原事务内改过的既有页（新页交给截断）。
+     *    回滚用的 pager 不绑定事务：还原动作本身不需要再捕获前像。 */
+    pager_t *pg = pager_open(t->path, 1);
     if (pg == NULL)
     {
         fprintf(stderr, "回滚：打开数据文件失败\n");
@@ -199,15 +245,15 @@ int txn_rollback(const char *db_path)
     }
     else
     {
-        for (size_t i = 0; i < g_n; i++)
+        for (size_t i = 0; i < t->n; i++)
         {
-            if (g_undo[i].page_no >= g_init_npage)
+            if (t->undo[i].page_no >= t->init_npage)
             {
                 continue; /* 事务中新分配的页：截断回收 */
             }
-            if (pager_restore_page(pg, g_undo[i].page_no, g_undo[i].img) != 0)
+            if (pager_restore_page(pg, t->undo[i].page_no, t->undo[i].img) != 0)
             {
-                fprintf(stderr, "回滚：还原第 %u 页失败\n", g_undo[i].page_no);
+                fprintf(stderr, "回滚：还原第 %u 页失败\n", t->undo[i].page_no);
                 rc = -1;
                 break;
             }
@@ -221,24 +267,23 @@ int txn_rollback(const char *db_path)
     }
 
     /* 2. 截断事务期间增长的文件（即使上面失败也尝试，尽量回到原页数） */
-    if (wal_truncate_db(path, g_init_npage) != 0)
+    if (wal_truncate_db(t->path, t->init_npage) != 0)
     {
         rc = -1;
     }
 
     /* 3. ABORT + CHECKPOINT 封口；若 ABORT 没写成，崩溃恢复会按 UNDO_PAGE 重做撤销 */
-    if (wal_abort(path, g_txn_id) != 0)
+    if (wal_abort(t->path, t->id) != 0)
     {
         fprintf(stderr, "回滚：ABORT 日志写入失败（重启后将自动撤销）\n");
         rc = -1;
     }
-    (void)wal_checkpoint(path);
+    (void)wal_checkpoint(t->path);
 
-    undo_clear();
-    wal_attach_txn(0);
-    g_active = 0;
-    g_txn_id = 0;
-    g_init_npage = 0;
-    g_path[0] = '\0';
+    undo_clear(t);
+    free(t->undo);
+    reg_remove(t);
+    t->active = 0;
+    free(t);
     return rc;
 }

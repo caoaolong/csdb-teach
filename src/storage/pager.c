@@ -23,6 +23,7 @@ struct pager
 {
     FILE *fp;
     int writable;
+    txn_t *txn; /* 所属事务（可 NULL）：标脏时交给它捕获撤销前像 */
     uint32_t npage;
     int cursor; /* 轮转淘汰游标（CLOCK 简化） */
     char path[PATH_CAP];
@@ -132,6 +133,11 @@ static pager_frame_t *evict_slot(pager_t *pg)
 
 pager_t *pager_open(const char *path, int writable)
 {
+    return pager_open_txn(path, writable, NULL);
+}
+
+pager_t *pager_open_txn(const char *path, int writable, txn_t *txn)
+{
     pager_t *pg = (pager_t *)calloc(1, sizeof(*pg));
     if (pg == NULL)
     {
@@ -144,6 +150,7 @@ pager_t *pager_open(const char *path, int writable)
         return NULL;
     }
     pg->writable = writable ? 1 : 0;
+    pg->txn = txn;
     snprintf(pg->path, sizeof(pg->path), "%s", path);
     frames_init(pg);
     if (refresh_npage(pg) != 0 || pg->npage < 1)
@@ -336,7 +343,7 @@ int pager_mark_dirty(pager_t *pg, uint32_t page_no)
         h->frag_bytes = (uint16_t)((IDX_REC_CAP - h->n_slots) * IDX_REC_SIZE);
     }
     /* 事务内第一次改这页：把载入时的干净镜像交给 undo 日志（模块内去重） */
-    if (txn_capture_page(pg->path, page_no, fr->clean) != 0)
+    if (pg->txn != NULL && txn_capture_page(pg->txn, pg->path, page_no, fr->clean) != 0)
     {
         fprintf(stderr, "写撤销日志失败（事务将中止）\n");
         return -1;

@@ -14,6 +14,8 @@ final class CsdbConnectionHandler implements InvocationHandler {
 
     final CsdbHttpClient client;
     private final String url;
+    /** 每个 JDBC 连接一个会话 id：服务端按它挂事务句柄，连接间事务互不串。 */
+    private final String sessionId = "jdbc-" + java.util.UUID.randomUUID();
     private Connection self;
 
     private boolean closed;
@@ -44,14 +46,14 @@ final class CsdbConnectionHandler implements InvocationHandler {
         String keyword = firstKeyword(sql);
         try {
             if (!autoCommit && isDml(keyword) && !txnActive) {
-                SqlResponse begin = client.postSql("BEGIN");
+                SqlResponse begin = client.postSql("BEGIN", sessionId);
                 if (!begin.ok) {
                     throw new SQLException("开启事务失败：" + begin.error);
                 }
                 txnActive = true;
             }
 
-            SqlResponse response = client.postSql(sql);
+            SqlResponse response = client.postSql(sql, sessionId);
             if (!response.ok) {
                 if (response.error != null && response.error.contains("事务已回滚")) {
                     txnActive = false;
@@ -92,7 +94,7 @@ final class CsdbConnectionHandler implements InvocationHandler {
             return;
         }
         try {
-            SqlResponse r = client.postSql("ROLLBACK");
+            SqlResponse r = client.postSql("ROLLBACK", sessionId);
             if (!r.ok) {
                 throw new SQLException("ROLLBACK 失败：" + r.error);
             }

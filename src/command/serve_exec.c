@@ -16,6 +16,50 @@
 #include "txn.h"
 #include "wal.h"
 
+/* ---- 会话表（v4.6）----------------------------------------------
+ * HTTP 请求体可带可选 "session" 字段；不带则落默认会话 ""，行为与旧版一致。
+ * 每个会话持有自己的事务句柄（txn_t*），BEGIN 后只有同会话的
+ * COMMIT/ROLLBACK/写语句能看到它。教学版同一时刻仍只允许一个活动事务。 */
+#define SESS_MAX 64
+#define SESS_ID_MAX 64
+
+typedef struct
+{
+    char id[SESS_ID_MAX];
+    txn_t *txn;
+    unsigned long last_used;
+} session_slot_t;
+
+static session_slot_t g_sessions[SESS_MAX];
+static size_t g_session_n = 0;
+static unsigned long g_session_tick = 0;
+
+/* 取或建会话；id 为 NULL 按默认会话 ""；会话表满返回 NULL */
+static session_slot_t *session_get(const char *id)
+{
+    if (id == NULL)
+    {
+        id = "";
+    }
+    for (size_t i = 0; i < g_session_n; i++)
+    {
+        if (strcmp(g_sessions[i].id, id) == 0)
+        {
+            g_sessions[i].last_used = ++g_session_tick;
+            return &g_sessions[i];
+        }
+    }
+    if (g_session_n >= SESS_MAX)
+    {
+        return NULL;
+    }
+    session_slot_t *s = &g_sessions[g_session_n++];
+    memset(s, 0, sizeof(*s));
+    snprintf(s->id, sizeof(s->id), "%s", id);
+    s->last_used = ++g_session_tick;
+    return s;
+}
+
 typedef struct
 {
     char *buf;
@@ -546,9 +590,14 @@ static char *json_err(const char *msg)
     return out;
 }
 
-char *sql_exec_json(const char *db_path, const char *sql)
+char *sql_exec_json(const char *db_path, const char *sql, const char *session_id)
 {
     /* 恢复只在进程启动（main）做一次；请求中重放会打断活动事务 */
+    session_slot_t *sess = session_get(session_id);
+    if (sess == NULL)
+    {
+        return json_err("会话数已达上限，请复用已有会话或重启服务");
+    }
     stmt_t st;
     memset(&st, 0, sizeof(st));
     if (sql_parse(sql, &st) != 0)
@@ -556,14 +605,15 @@ char *sql_exec_json(const char *db_path, const char *sql)
         return json_err("SQL 解析失败（支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/DESCRIBE/BEGIN/COMMIT/ROLLBACK）");
     }
 
-    /* 事务控制语句 */
+    /* 事务控制语句：句柄保存在当前会话槽里 */
     if (st.type == STMT_BEGIN || st.type == STMT_COMMIT || st.type == STMT_ROLLBACK)
     {
         rows_t r;
         memset(&r, 0, sizeof(r));
         if (st.type == STMT_BEGIN)
         {
-            int rc = txn_begin(db_path);
+            txn_t *nt = NULL;
+            int rc = txn_begin(db_path, &nt);
             if (rc == 1)
             {
                 return json_err("已有活动事务，请先 COMMIT 或 ROLLBACK");
@@ -572,35 +622,48 @@ char *sql_exec_json(const char *db_path, const char *sql)
             {
                 return json_err("开启事务失败（检查 WAL/磁盘权限）");
             }
+            sess->txn = nt;
             return json_ok(&r, "事务已开始");
+        }
+        if (sess->txn == NULL)
+        {
+            return json_err("没有活动事务");
         }
         if (st.type == STMT_COMMIT)
         {
-            int rc = txn_commit(db_path);
+            int rc = txn_commit(sess->txn);
+            if (rc == 1)
+            {
+                sess->txn = NULL;
+                return json_err("没有活动事务");
+            }
+            if (rc != 0)
+            {
+                /* 提交失败时事务仍活动，句柄保留供 ROLLBACK */
+                return json_err("提交失败（COMMIT 日志未写成功，事务仍可 ROLLBACK）");
+            }
+            sess->txn = NULL;
+            return json_ok(&r, "已提交");
+        }
+        {
+            int rc = txn_rollback(sess->txn);
+            sess->txn = NULL; /* txn_rollback 无论成败都释放句柄 */
             if (rc == 1)
             {
                 return json_err("没有活动事务");
             }
             if (rc != 0)
             {
-                return json_err("提交失败（COMMIT 日志未写成功，事务仍可 ROLLBACK）");
+                return json_err("回滚过程中出现 IO 错误，重启后会按 WAL 撤销前像恢复");
             }
-            return json_ok(&r, "已提交");
+            return json_ok(&r, "已回滚");
         }
-        int rc = txn_rollback(db_path);
-        if (rc == 1)
-        {
-            return json_err("没有活动事务");
-        }
-        if (rc != 0)
-        {
-            return json_err("回滚过程中出现 IO 错误，重启后会按 WAL 撤销前像恢复");
-        }
-        return json_ok(&r, "已回滚");
     }
 
+    txn_t *txn = sess->txn;
+
     /* DDL 涉及目录页/文件增长，教学版不允许混在 DML 事务里 */
-    if (txn_active() &&
+    if (txn_is_active(txn) &&
         (st.type == STMT_CREATE_TABLE || st.type == STMT_DROP_TABLE))
     {
         return json_err("事务内不支持 CREATE/DROP TABLE，请先 COMMIT 或 ROLLBACK");
@@ -632,7 +695,7 @@ char *sql_exec_json(const char *db_path, const char *sql)
         {
             rows_t ar;
             memset(&ar, 0, sizeof(ar));
-            int arc = exec_aggregate_cb(db_path, &st, t0, agg_csv_push, &ar);
+            int arc = exec_aggregate_cb(db_path, txn, &st, t0, agg_csv_push, &ar);
             clock_gettime(CLOCK_MONOTONIC, &t1);
             ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
                  (t1.tv_nsec - t0.tv_nsec) / 1e6;
@@ -664,7 +727,7 @@ char *sql_exec_json(const char *db_path, const char *sql)
             /* 原始行 LIMIT 会让去重后数量不足；排序/扫描全部候选，去重时再截断 */
             distinct_scan.limit = 0;
         }
-        int rc = exec_query_cb(db_path, &distinct_scan, t0, sql_collect_row, &sc);
+        int rc = exec_query_cb(db_path, txn, &distinct_scan, t0, sql_collect_row, &sc);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
         if (rc == 1 && st.has_where)
@@ -706,16 +769,17 @@ char *sql_exec_json(const char *db_path, const char *sql)
     }
     if (st.type == STMT_UPDATE)
     {
-        int rc = exec_update(db_path, &st);
+        int rc = exec_update(db_path, txn, &st);
         if (rc == 1)
         {
             return json_err("未找到该 ID 的行");
         }
         if (rc != 0)
         {
-            if (txn_active())
+            if (txn_is_active(txn))
             {
-                txn_rollback(db_path);
+                (void)txn_rollback(txn);
+                sess->txn = NULL;
                 return json_err("更新失败，事务已回滚");
             }
             return json_err("更新失败");
@@ -726,16 +790,17 @@ char *sql_exec_json(const char *db_path, const char *sql)
     }
     if (st.type == STMT_DELETE)
     {
-        int rc = exec_delete(db_path, &st);
+        int rc = exec_delete(db_path, txn, &st);
         if (rc == 1)
         {
             return json_err("未找到该 ID 的行（或已被删除）");
         }
         if (rc != 0)
         {
-            if (txn_active())
+            if (txn_is_active(txn))
             {
-                txn_rollback(db_path);
+                (void)txn_rollback(txn);
+                sess->txn = NULL;
                 return json_err("删除失败，事务已回滚");
             }
             return json_err("删除失败");
@@ -748,16 +813,17 @@ char *sql_exec_json(const char *db_path, const char *sql)
     {
         exec_insert_out_t o;
         memset(&o, 0, sizeof(o));
-        int rc = exec_insert(db_path, &st, &o);
+        int rc = exec_insert(db_path, txn, &st, &o);
         if (rc == 1)
         {
             return json_err("ID 已存在");
         }
         if (rc != 0)
         {
-            if (txn_active())
+            if (txn_is_active(txn))
             {
-                txn_rollback(db_path);
+                (void)txn_rollback(txn);
+                sess->txn = NULL;
                 return json_err("插入失败，事务已回滚");
             }
             return json_err("插入失败");
@@ -1168,9 +1234,17 @@ static void apply_table(stmt_t *st, const gql_req_t *req)
              req->table[0] != '\0' ? req->table : "students");
 }
 
-char *graphql_exec_json(const char *db_path, const char *query, const char *vars_json)
+char *graphql_exec_json(const char *db_path, const char *query, const char *vars_json,
+                        const char *session_id)
 {
     /* 恢复只在进程启动（main）做一次；请求中重放会打断活动事务 */
+    session_slot_t *sess = session_get(session_id);
+    if (sess == NULL)
+    {
+        return gql_error("会话数已达上限，请复用已有会话或重启服务");
+    }
+    txn_t *txn = sess->txn;
+
     gql_pair_t vars[16];
     int nvars = 0;
     if (gql_parse_vars_json(vars_json, vars, &nvars) != 0)
@@ -1224,7 +1298,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
                 return gql_error("非法 id");
             }
             apply_table(&st, &req);
-            rc = exec_query_cb(db_path, &st, t0, gql_collect, &g);
+            rc = exec_query_cb(db_path, txn, &st, t0, gql_collect, &g);
             if (rc == 1)
             {
                 free(sb.buf);
@@ -1245,7 +1319,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
                 return gql_error("查询参数非法");
             }
             apply_table(&st, &req);
-            rc = exec_query_cb(db_path, &st, t0, gql_collect, &g);
+            rc = exec_query_cb(db_path, txn, &st, t0, gql_collect, &g);
         }
         else
         {
@@ -1256,7 +1330,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
             }
             apply_table(&st, &req);
             st.limit = g.limit;
-            rc = exec_scan_all_cb(db_path, &st, t0, gql_collect, &g);
+            rc = exec_scan_all_cb(db_path, txn, &st, t0, gql_collect, &g);
         }
         if (rc != 0)
         {
@@ -1296,7 +1370,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
         g.sb = &sb;
         g.req = &req;
         g.limit = 1;
-        int rc = exec_query_cb(db_path, &st, t0, gql_collect, &g);
+        int rc = exec_query_cb(db_path, txn, &st, t0, gql_collect, &g);
         free(sb.buf);
         if (rc == 1)
         {
@@ -1326,7 +1400,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
         apply_table(&ins, &req);
         exec_insert_out_t o;
         memset(&o, 0, sizeof(o));
-        int rc = exec_insert(db_path, &ins, &o);
+        int rc = exec_insert(db_path, txn, &ins, &o);
         if (rc == 1)
         {
             return gql_error("ID 已存在");
@@ -1361,7 +1435,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
                 return gql_error("更新失败：列或值非法");
             }
             apply_table(&st, &req);
-            int rc = exec_update(db_path, &st);
+            int rc = exec_update(db_path, txn, &st);
             if (rc == 1)
             {
                 return gql_error("未找到该 ID 的行");
@@ -1384,7 +1458,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
         g.sb = &sb;
         g.req = &req;
         g.limit = 1;
-        int rc = exec_query_cb(db_path, &st, t0, gql_collect, &g);
+        int rc = exec_query_cb(db_path, txn, &st, t0, gql_collect, &g);
         free(sb.buf);
         if (rc != 0 || !g.has_snap)
         {
@@ -1416,7 +1490,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
         g.sb = &sb;
         g.req = &req;
         g.limit = 1;
-        int rc = exec_query_cb(db_path, &st, t0, gql_collect, &g);
+        int rc = exec_query_cb(db_path, txn, &st, t0, gql_collect, &g);
         free(sb.buf);
         if (rc == 1)
         {
@@ -1428,7 +1502,7 @@ char *graphql_exec_json(const char *db_path, const char *query, const char *vars
         }
         stmt_t del = req.stmt;
         apply_table(&del, &req);
-        rc = exec_delete(db_path, &del);
+        rc = exec_delete(db_path, txn, &del);
         if (rc == 1)
         {
             return gql_error("未找到该 ID 的行（或已被删除）");

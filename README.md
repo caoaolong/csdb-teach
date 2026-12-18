@@ -97,6 +97,8 @@ node tools/csdb-fm/dist/cli.js --lookup 500 build/students.csdb  # B+ 树下探�
 | POST | `/sql` | `{"sql":"SELECT * FROM students WHERE id = 1"}` |
 | POST | `/graphql` | `{"query":"...","variables":{...}}` |
 
+`/sql` 与 `/graphql` 的请求体都可带可选 `"session"` 字段（最长 63 字节）：事务句柄按会话保存，不带则落默认会话，行为与旧版一致。
+
 ```bash
 curl -s http://127.0.0.1:18080/health
 curl -s -X POST http://127.0.0.1:18080/sql \
@@ -106,12 +108,12 @@ curl -s -X POST http://127.0.0.1:18080/sql \
 
 `/sql` 返回 `{"ok":1,"columns":[...],"rows":["1,张三,95", ...],"count":n}`；失败返回 `{"ok":0,"error":"..."}`。
 
-事务示例（同一服务进程内跨 HTTP 请求保持）：
+事务示例（同一会话跨 HTTP 请求保持；同一时刻服务端仍只允许一个活动事务）：
 
 ```bash
-curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -d '{"sql":"BEGIN"}'
-curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -d '{"sql":"UPDATE students SET score = 60 WHERE id = 1"}'
-curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -d '{"sql":"ROLLBACK"}'   # 或 COMMIT
+curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -d '{"sql":"BEGIN","session":"c1"}'
+curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -d '{"sql":"UPDATE students SET score = 60 WHERE id = 1","session":"c1"}'
+curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -d '{"sql":"ROLLBACK","session":"c1"}'   # 或 COMMIT
 ```
 
 ## SQL 能力边界
@@ -171,7 +173,7 @@ page 0        32B 页头 + 40B 库头（CSDBD004 / version=4 / 表数 / 目录�
 - 页头 32B：页号、类型、层、条目数、prev/next、整页 FNV-1a 校验和（读页校验，校验失败整页拒绝）。
 - 删除行打墓碑（`id <= 0`），槽位进空闲槽链；`insert` 优先复用空闲槽，再考虑新页。
 - WAL：`<库>.csdb-wal`，物理日志，写完 `fsync`。帧类型包括重做数据（CELL/HEAD/ROW）、CHECKPOINT、事务标记（BEGIN/COMMIT/ABORT）和页级撤销前像（UNDO_PAGE）。
-- 事务模型：单活动事务。事务内每条语句仍即时刷数据页，但不打 CHECKPOINT；页第一次被改前把整页前像写入 UNDO_PAGE。`ROLLBACK` 用前像整页还原并截断事务新页；进程崩溃在 COMMIT 前时，重启恢复自动撤销未提交事务，COMMIT 后的修改重做生效。
+- 事务模型：同一时刻只有一个活动事务。事务状态收在 `txn_t` 对象里，由调用方（服务端会话表）持有句柄；事务内每条语句仍即时刷数据页，但不打 CHECKPOINT；页第一次被改前把整页前像写入 UNDO_PAGE。`ROLLBACK` 用前像整页还原并截断事务新页；进程崩溃在 COMMIT 前时，重启恢复自动撤销未提交事务，COMMIT 后的修改重做生效。
 
 ## 测试
 
@@ -198,7 +200,7 @@ powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 
 ## 已知限制（教学定位）
 
-- **事务是单版本、单事务的**：同一时刻只允许一个活动事务，没有锁和并发控制；mongoose 单线程串行处理请求，多连接同时写会收到“已有活动事务”错误。没有隔离级别、保存点和语句级回滚——事务内某条写语句发生 IO/索引硬错误时，整个事务自动回滚（“未找到 id”“id 重复”这类业务错误不会改动数据，事务保留）。
+- **事务是单版本、单事务的**：同一时刻只允许一个活动事务，没有锁和并发控制；mongoose 单线程串行处理请求，多连接同时写会收到“已有活动事务”错误。事务句柄按 HTTP `session`（或 JDBC 连接）隔离，但没有隔离级别、保存点和语句级回滚——事务内某条写语句发生 IO/索引硬错误时，整个事务自动回滚（“未找到 id”“id 重复”这类业务错误不会改动数据，事务保留）。
 - **DDL 不支持事务**：`CREATE/DROP TABLE` 必须在事务外执行；`CREATE TABLE` 只建表名，所有表共用 280B/11 列结构。
 - **没有并发控制**：没有页锁/行锁/MVCC，多客户端并发写没有隔离保证。
 - **只索引主键**：非 id 列过滤走全表扫描；没有二级索引、JOIN、子查询。聚合支持 `GROUP BY` 单列、`HAVING` 聚合谓词，以及按分组键或 SELECT 聚合值排序；暂不支持多列分组、`GROUP BY` 表达式、`ROLLUP`、`DISTINCT` 与聚合/GROUP BY 混用，也不能按未出现在 SELECT 中的聚合排序。`LIKE` 不支持 `ESCAPE` 和字符集排序规则；`AVG` 保留两位小数，整数 `SUM` 可能溢出。
@@ -213,7 +215,8 @@ powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 
 ## 版本
 
-- **v4.5-jdbc**（当前）：新增 `tools/csdb-jdbc` 最小 JDBC 驱动，通过 HTTP `/sql` 适配查询、更新、结果集元数据和事务提交/回滚；提供 `scripts/jdbc-smoke.ps1` 冒烟验证。
+- **v4.6-session**（当前）：事务上下文对象化——`txn_t` 句柄替代 `txn.c` / `wal.c` 的进程级全局状态，pager 绑定所属事务捕获前像；HTTP `/sql`、`/graphql` 支持可选 `session` 字段按会话保存事务句柄，JDBC 驱动为每个连接生成 session id。
+- **v4.5-jdbc**：新增 `tools/csdb-jdbc` 最小 JDBC 驱动，通过 HTTP `/sql` 适配查询、更新、结果集元数据和事务提交/回滚；提供 `scripts/jdbc-smoke.ps1` 冒烟验证。
 - **v4.4**：查询表达力补全——文本列 `LIKE`（`%`/`_`，UTF-8 字符级通配）、`SELECT DISTINCT` 投影去重（含与 `ORDER BY/LIMIT` 组合的正确截断顺序）、分组结果按 SELECT 中的聚合表达式排序；`EXPLAIN` 展示对应节点；回归 142 例。
 - **v4.3**：`GROUP BY` 单列分组与 `HAVING` 聚合过滤，分组列/聚合可按任意顺序出现在 SELECT，支持分组键排序与 `LIMIT`；`EXPLAIN` 展示分组与 HAVING；回归 129 例。
 - **v4.2**：`EXPLAIN` 执行计划与无分组聚合 `COUNT/SUM/AVG/MIN/MAX`；聚合可复用现有 WHERE/范围/AND-OR 扫描路径，空集返回 `0/NULL`；回归 106 例。

@@ -21,12 +21,17 @@ final class CsdbHttpClient {
                 .build();
     }
 
-    SqlResponse postSql(String sql) throws IOException, InterruptedException {
-        String body = "{\"sql\":" + JsonCodec.quoteJsonString(sql) + "}";
+    SqlResponse postSql(String sql, String sessionId) throws IOException, InterruptedException {
+        StringBuilder body = new StringBuilder("{\"sql\":")
+                .append(JsonCodec.quoteJsonString(sql));
+        if (sessionId != null && !sessionId.isEmpty()) {
+            body.append(",\"session\":").append(JsonCodec.quoteJsonString(sessionId));
+        }
+        body.append("}");
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/sql"))
                 .timeout(Duration.ofSeconds(30))
                 .header("Content-Type", "application/json; charset=utf-8")
-                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+                .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
                 .build();
 
         HttpResponse<String> response = http.send(request,
