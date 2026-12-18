@@ -182,7 +182,7 @@ page 0        40B 页头 + 40B 库头（CSDBD004 / version=4 / 表数 / 目录�
 ## 测试
 
 ```powershell
-# 全链路回归：构建 + 小库导入 + 起服务 + SQL/GraphQL + fm 校验（142 例）
+# 全链路回归：构建 + 小库导入 + 起服务 + SQL/GraphQL + fm 校验（172 例）
 powershell -ExecutionPolicy Bypass -File scripts\regress.ps1 -Port 18093
 ```
 

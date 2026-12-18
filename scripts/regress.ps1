@@ -30,6 +30,38 @@ function Write-Case([string]$name, [string]$body) {
     return $p
 }
 
+function Read-U64LE([string]$path, [int64]$offset) {
+    $fs = [IO.File]::OpenRead($path)
+    try {
+        $fs.Seek($offset, [IO.SeekOrigin]::Begin) | Out-Null
+        $buf = New-Object byte[] 8
+        if ($fs.Read($buf, 0, 8) -ne 8) { throw "读取 $path 偏移 $offset 失败" }
+        return [BitConverter]::ToUInt64($buf, 0)
+    }
+    finally { $fs.Close() }
+}
+
+function Log-Len([string]$path) {
+    if (Test-Path -LiteralPath $path) { return (Get-Item -LiteralPath $path).Length }
+    return -1
+}
+
+function Start-HealthyServe([string]$dbPath) {
+    if ($script:proc -and -not $script:proc.HasExited) {
+        Stop-Process -Id $script:proc.Id -Force -ErrorAction SilentlyContinue
+        Wait-Process -Id $script:proc.Id -Timeout 5 -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 500
+    $script:proc = Start-Process -FilePath $exe -ArgumentList "`"$dbPath`" --serve $Port" `
+        -RedirectStandardOutput $slog -RedirectStandardError $serr -PassThru
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 500
+        $h = curl.exe -s "http://127.0.0.1:$Port/health" 2>$null
+        if ($h -like '*"ok":1*') { return }
+    }
+    throw "v5 恢复服务未就绪: $dbPath"
+}
+
 try {
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
 
@@ -540,6 +572,111 @@ try {
     }
     if (-not $healthy) { throw 'corrupt2 服务未就绪' }
     Assert-Case 'checksum-corrupt' (Post-Json '/sql' $f) '"ok":0'
+
+    # ================= v5 Redo/Undo/LSN/Checkpoint 针对性测试 =================
+    # 独立小库，避免干扰前面用例的数据状态
+    $v5db = Join-Path $tmp 'v5log.csdb'
+    & $exe $csv import $v5db | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'v5 导入失败' }
+    $v5redo = "$v5db-redo"
+    $v5undo = "$v5db-undo"
+
+    # import 原子替换后日志被重置为 32B 文件头
+    Assert-Case 'v5-import-redo-header-only' "len=$(Log-Len $v5redo)|" 'len=32|'
+    Assert-Case 'v5-import-undo-header-only' "len=$(Log-Len $v5undo)|" 'len=32|'
+
+    Start-HealthyServe $v5db
+    # 启动恢复会先做一次封口 checkpoint，base_lsn 以启动后的值为基准
+    $v5base0 = Read-U64LE $v5redo 16
+
+    # (1) 事务内写页：redo/undo 增长；另一会话自动提交触发 checkpoint 时不压缩
+    $f = Write-Case 'v5-b1.json' '{"sql":"BEGIN","session":"v5a"}'
+    Assert-Case 'v5-begin-a' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'v5-u1.json' '{"sql":"UPDATE students SET score = 95 WHERE id = 1","session":"v5a"}'
+    Assert-Case 'v5-update-a' (Post-Json '/sql' $f) '"ok":1'
+    $len = Log-Len $v5redo
+    Assert-Case 'v5-active-redo-appended' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
+    $len = Log-Len $v5undo
+    Assert-Case 'v5-active-undo-written' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
+    $f = Write-Case 'v5-b-u2.json' '{"sql":"UPDATE students SET score = 81 WHERE id = 2","session":"v5b"}'
+    Assert-Case 'v5-other-session-autocommit' (Post-Json '/sql' $f) '"ok":1'
+    $len = Log-Len $v5redo
+    Assert-Case 'v5-checkpoint-active-redo-kept' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
+    $len = Log-Len $v5undo
+    Assert-Case 'v5-checkpoint-active-undo-kept' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
+    Assert-Case 'v5-checkpoint-active-base-unchanged' ("base=$(Read-U64LE $v5redo 16)|") "base=$v5base0|"
+
+    # (2) COMMIT：日志压缩回 32B，下一次 base_lsn 单调递增
+    $f = Write-Case 'v5-c1.json' '{"sql":"COMMIT","session":"v5a"}'
+    Assert-Case 'v5-commit-a' (Post-Json '/sql' $f) '"ok":1'
+    Assert-Case 'v5-commit-redo-header-only' "len=$(Log-Len $v5redo)|" 'len=32|'
+    Assert-Case 'v5-commit-undo-header-only' "len=$(Log-Len $v5undo)|" 'len=32|'
+    $v5base1 = Read-U64LE $v5redo 16
+    Assert-Case 'v5-commit-base-monotonic' ("gt=" + ($v5base1 -gt $v5base0) + "|") 'gt=True|'
+    $f = Write-Case 'v5-q1.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'v5-commit-visible' (Post-Json '/sql' $f) '"rows":["1,95"]'
+
+    # (3) ROLLBACK：undo 还原并截断，日志同样压缩且 base_lsn 继续递增
+    $f = Write-Case 'v5-b2.json' '{"sql":"BEGIN","session":"v5a"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v5-u3.json' '{"sql":"UPDATE students SET score = 66 WHERE id = 1","session":"v5a"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v5-rb1.json' '{"sql":"ROLLBACK","session":"v5a"}'
+    Assert-Case 'v5-rollback-a' (Post-Json '/sql' $f) '"ok":1'
+    Assert-Case 'v5-rollback-redo-header-only' "len=$(Log-Len $v5redo)|" 'len=32|'
+    Assert-Case 'v5-rollback-undo-header-only' "len=$(Log-Len $v5undo)|" 'len=32|'
+    $v5base2 = Read-U64LE $v5redo 16
+    Assert-Case 'v5-rollback-base-monotonic' ("gt=" + ($v5base2 -gt $v5base1) + "|") 'gt=True|'
+    $f = Write-Case 'v5-q2.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'v5-rollback-value-restored' (Post-Json '/sql' $f) '"rows":["1,95"]'
+
+    # (4) 已提交事务的 redo 重放：
+    #     把 redo 的压缩临时路径占成目录，让 COMMIT 后的 checkpoint 压缩失败（COMMIT 仍成功），
+    #     再强杀服务并把数据页回退成事务前镜像（模拟页丢失/撕裂），重启应靠 redo 差异段恢复出 58。
+    $snapDb = Join-Path $tmp 'v5-before-txn.csdb'
+    Copy-Item -LiteralPath $v5db -Destination $snapDb -Force
+    $redoBlock = "$v5redo.tmp"
+    New-Item -ItemType Directory -Path $redoBlock -Force | Out-Null
+    $f = Write-Case 'v5-b3.json' '{"sql":"BEGIN","session":"v5a"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v5-u4.json' '{"sql":"UPDATE students SET score = 58 WHERE id = 1","session":"v5a"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v5-c2.json' '{"sql":"COMMIT","session":"v5a"}'
+    Assert-Case 'v5-commit-with-broken-checkpoint' (Post-Json '/sql' $f) '"ok":1'
+    $len = Log-Len $v5redo
+    Assert-Case 'v5-uncheckpointed-redo-kept' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
+    $len = Log-Len $v5undo
+    Assert-Case 'v5-uncheckpointed-undo-not-cleared' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
+    Stop-Process -Id $proc.Id -Force
+    Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
+    $proc = $null
+    Remove-Item -LiteralPath $redoBlock -Recurse -Force
+    Copy-Item -LiteralPath $snapDb -Destination $v5db -Force
+    Start-HealthyServe $v5db
+    $f = Write-Case 'v5-q3.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'v5-redo-replay-committed' (Post-Json '/sql' $f) '"rows":["1,58"]'
+    Assert-Case 'v5-recover-redo-header-only' "len=$(Log-Len $v5redo)|" 'len=32|'
+    Assert-Case 'v5-recover-undo-header-only' "len=$(Log-Len $v5undo)|" 'len=32|'
+    $v5base3 = Read-U64LE $v5redo 16
+    Assert-Case 'v5-recover-base-monotonic' ("gt=" + ($v5base3 -gt $v5base2) + "|") 'gt=True|'
+
+    # (5) 恢复重入：未提交事务已落盘页变更 + undo 前像齐全，但数据页先被还原（模拟恢复在
+    #     还原/截断完成后、补 ABORT 前再次崩溃）；重启后仍应回滚到 58，并封口清空日志。
+    $snapOld = Join-Path $tmp 'v5-committed.csdb'
+    Copy-Item -LiteralPath $v5db -Destination $snapOld -Force
+    $f = Write-Case 'v5-b4.json' '{"sql":"BEGIN","session":"v5a"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v5-u5.json' '{"sql":"UPDATE students SET score = 44 WHERE id = 1","session":"v5a"}'
+    Post-Json '/sql' $f | Out-Null
+    Stop-Process -Id $proc.Id -Force
+    Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
+    $proc = $null
+    Copy-Item -LiteralPath $snapOld -Destination $v5db -Force
+    Start-HealthyServe $v5db
+    $f = Write-Case 'v5-q4.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'v5-recover-reentry-undone' (Post-Json '/sql' $f) '"rows":["1,58"]'
+    Assert-Case 'v5-reentry-redo-header-only' "len=$(Log-Len $v5redo)|" 'len=32|'
+    Assert-Case 'v5-reentry-undo-header-only' "len=$(Log-Len $v5undo)|" 'len=32|'
 
     Write-Host ""
     Write-Host "REGRESS PASS ($passed cases)"
