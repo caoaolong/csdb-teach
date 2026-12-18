@@ -81,6 +81,7 @@ program
   .option('-w, --web <n>', 'GraphQL 网页端口', '18083')
   .option('--no-open', 'GraphQL 模式不打开浏览器')
   .option('-e, --execute <sql>', 'SQL 模式执行后退出（可多条，以 ; 分隔）')
+  .option('-f, --file <path>', 'SQL 模式执行文件中的全部语句后退出（按 ; 拆分）')
   .action(
     async (opts: {
       host: string;
@@ -89,6 +90,7 @@ program
       web: string;
       open: boolean;
       execute?: string;
+      file?: string;
     }) => {
       const mode = opts.mode;
       if (mode !== 'sql' && mode !== 'graphql') {
@@ -134,6 +136,18 @@ program
 
     if (opts.execute !== undefined) {
       const ok = await runSqlBatch(client, opts.execute);
+      process.exit(ok ? 0 : 1);
+    }
+
+    if (opts.file !== undefined) {
+      let text: string;
+      try {
+        text = (await readFile(opts.file, 'utf8')).replace(/^\uFEFF/, '');
+      } catch (e) {
+        console.error(`错误: 无法读取 SQL 文件 ${opts.file}: ${e instanceof Error ? e.message : String(e)}`);
+        process.exit(1);
+      }
+      const ok = await runSqlBatch(client, text);
       process.exit(ok ? 0 : 1);
     }
 

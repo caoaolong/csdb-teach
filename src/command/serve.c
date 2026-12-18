@@ -11,6 +11,7 @@
 #include "graphql.h"
 #include "mongoose.h"
 #include "record.h"
+#include "schema.h"
 #include "serve.h"
 #include "sql.h"
 #include "stmt.h"
@@ -59,6 +60,31 @@ static session_slot_t *session_get(const char *id)
     snprintf(s->id, sizeof(s->id), "%s", id);
     s->last_used = ++g_session_tick;
     return s;
+}
+
+/* 旧式学生表 SQL INSERT：把解析器收集的原始值列表还原成 CSV，再走原有校验 */
+static int legacy_insert_from_vals(const stmt_t *st, stmt_t *out)
+{
+    char csv[GEN_MAX_COLS * 140];
+    size_t pos = 0;
+    csv[0] = '\0';
+    for (int i = 0; i < st->nins; i++)
+    {
+        const char *v = (st->ins_null & (1u << i)) ? "NULL" : st->ins_vals[i];
+        int n = snprintf(csv + pos, sizeof(csv) - pos, "%s%s", i > 0 ? "," : "", v);
+        if (n < 0 || (size_t)n >= sizeof(csv) - pos)
+        {
+            return 1;
+        }
+        pos += (size_t)n;
+    }
+    memset(out, 0, sizeof(*out));
+    if (stmt_parse_insert(csv, out) != 0)
+    {
+        return 1;
+    }
+    snprintf(out->table, sizeof(out->table), "%s", st->table);
+    return 0;
 }
 
 /* HTTP 服务器对象 */
@@ -1095,6 +1121,60 @@ static char *server_exec_sql(server_t *server, const char *sql,
 
     if (st.type == STMT_QUERY)
     {
+        /* 通用表（v4.7 自定义列）的 SELECT *：按表 schema 解码扫描（支持 LIMIT）。
+         * 其它查询形态（投影/过滤/聚合/排序）仍走固定 11 列学生表执行器。 */
+        if (!st.explain && !st.is_aggregate && !st.has_group && st.nproj == 0 &&
+            !st.has_where && !st.has_pred2 && !st.distinct && !st.has_order)
+        {
+            const char *gname = (st.table[0] != '\0') ? st.table : "students";
+            pager_t *gpg = pager_open_txn(db_path, 0, txn);
+            db_lib_t glib;
+            db_table_t gtbl;
+            if (gpg != NULL && db_lib_load(gpg, &glib) == 0 &&
+                db_table_lookup(gpg, &glib, gname, &gtbl) == 0 &&
+                gtbl.hdr.version == DB_TABLE_VERSION_SCHEMA)
+            {
+                table_schema_t gsch;
+                rows_t gr;
+                memset(&gr, 0, sizeof(gr));
+                if (schema_load(gpg, gtbl.hdr.meta_page, &gsch) != 0 ||
+                    genrow_scan_csv(gpg, &gtbl.hdr, &gsch, st.limit, agg_csv_push, &gr) != 0)
+                {
+                    pager_close(gpg);
+                    free(gr.buf);
+                    return json_err("通用表查询失败（schema 损坏 / IO 错误）");
+                }
+                pager_close(gpg);
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+                char cols[768];
+                size_t pos = 0;
+                int cn = snprintf(cols, sizeof(cols), "[");
+                pos += (size_t)cn;
+                for (int i = 0; i < (int)gsch.ncols; i++)
+                {
+                    cn = snprintf(cols + pos, sizeof(cols) - pos, "%s\"%s\"",
+                                  i > 0 ? "," : "", gsch.cols[i].name);
+                    if (cn < 0 || (size_t)cn >= sizeof(cols) - pos)
+                    {
+                        free(gr.buf);
+                        return json_err("内存不足");
+                    }
+                    pos += (size_t)cn;
+                }
+                snprintf(cols + pos, sizeof(cols) - pos, "]");
+                char extra[80];
+                snprintf(extra, sizeof(extra), "查询用时 %.3f ms", ms);
+                char *gout = json_ok_cols(&gr, extra, cols);
+                free(gr.buf);
+                return (gout != NULL) ? gout : json_err("内存不足");
+            }
+            if (gpg != NULL)
+            {
+                pager_close(gpg);
+            }
+        }
+
         /* EXPLAIN：只生成计划，不执行 */
         if (st.explain)
         {
@@ -1231,9 +1311,90 @@ static char *server_exec_sql(server_t *server, const char *sql,
     }
     if (st.type == STMT_INSERT)
     {
+        stmt_t legacy_st;
+        const stmt_t *use = &st;
+        if (st.nins > 0)
+        {
+            /* SQL INSERT：先看目标表是通用 schema 表还是旧式学生表 */
+            const char *iname = (st.table[0] != '\0') ? st.table : "students";
+            pager_t *ipg = pager_open_txn(db_path, 1, txn);
+            if (ipg == NULL)
+            {
+                return json_err("打开数据文件失败");
+            }
+            db_lib_t ilib;
+            db_table_t itbl;
+            int trc = db_lib_load(ipg, &ilib);
+            if (trc == 0)
+            {
+                trc = db_table_lookup(ipg, &ilib, iname, &itbl);
+            }
+            if (trc == 1)
+            {
+                pager_close(ipg);
+                return json_err("表不存在");
+            }
+            if (trc != 0)
+            {
+                pager_close(ipg);
+                return json_err("插入失败（读取表元数据错误）");
+            }
+            if (itbl.hdr.version == DB_TABLE_VERSION_SCHEMA)
+            {
+                table_schema_t isch;
+                if (schema_load(ipg, itbl.hdr.meta_page, &isch) != 0)
+                {
+                    pager_close(ipg);
+                    return json_err("表结构定义损坏");
+                }
+                const char *vals[GEN_MAX_COLS];
+                memset(vals, 0, sizeof(vals));
+                for (int i = 0; i < st.nins && i < GEN_MAX_COLS; i++)
+                {
+                    vals[i] = st.ins_vals[i];
+                }
+                char errmsg[192];
+                errmsg[0] = '\0';
+                gen_insert_out_t go;
+                memset(&go, 0, sizeof(go));
+                int irc = genrow_insert(db_path, txn_get_id(txn), ipg, &itbl.hdr, &isch,
+                                        vals, st.ins_null, st.nins, &go, errmsg,
+                                        sizeof(errmsg));
+                pager_close(ipg);
+                if (irc == 1)
+                {
+                    char em[256];
+                    snprintf(em, sizeof(em), "插入失败：%s", errmsg);
+                    return json_err(em);
+                }
+                if (irc != 0)
+                {
+                    if (txn_is_active(txn))
+                    {
+                        (void)txn_rollback(txn);
+                        sess->txn = NULL;
+                        return json_err("插入失败，事务已回滚");
+                    }
+                    return json_err("插入失败");
+                }
+                rows_t r;
+                memset(&r, 0, sizeof(r));
+                char extra[128];
+                snprintf(extra, sizeof(extra), "%s",
+                         go.reused ? "已插入 1 行（复用空闲槽）" : "已插入 1 行（追加）");
+                return json_ok(&r, extra);
+            }
+            pager_close(ipg);
+            /* 旧式学生表：还原成 CSV 走原有 11 列校验与索引插入 */
+            if (legacy_insert_from_vals(&st, &legacy_st) != 0)
+            {
+                return json_err("插入失败：列值不合法（固定 11 列学生表需要 11 个合法值）");
+            }
+            use = &legacy_st;
+        }
         exec_insert_out_t o;
         memset(&o, 0, sizeof(o));
-        int rc = exec_insert(db_path, txn, &st, &o);
+        int rc = exec_insert(db_path, txn, use, &o);
         if (rc == 1)
         {
             return json_err("ID 已存在");
@@ -1253,11 +1414,11 @@ static char *server_exec_sql(server_t *server, const char *sql,
         char extra[128];
         if (o.reused)
         {
-            snprintf(extra, sizeof(extra), "已插入 ID=%lld（复用空闲槽）", (long long)st.qid);
+            snprintf(extra, sizeof(extra), "已插入 ID=%lld（复用空闲槽）", (long long)use->qid);
         }
         else
         {
-            snprintf(extra, sizeof(extra), "已插入 ID=%lld（追加）", (long long)st.qid);
+            snprintf(extra, sizeof(extra), "已插入 ID=%lld（追加）", (long long)use->qid);
         }
         return json_ok(&r, extra);
     }
@@ -1326,6 +1487,46 @@ static char *server_exec_sql(server_t *server, const char *sql,
     }
     if (st.type == STMT_CREATE_TABLE)
     {
+        if (st.ncoldefs > 0)
+        {
+            /* v4.7：带列定义 → 通用表（schema 存表元数据页） */
+            table_schema_t sch;
+            char errmsg[160];
+            errmsg[0] = '\0';
+            if (schema_from_coldefs(&sch, st.coldefs, st.ncoldefs, errmsg, sizeof(errmsg)) != 0)
+            {
+                char em[256];
+                snprintf(em, sizeof(em), "建表失败：%s", errmsg);
+                return json_err(em);
+            }
+            pager_t *pg = pager_open(db_path, 1);
+            if (pg == NULL)
+            {
+                return json_err("打开数据文件失败");
+            }
+            db_lib_t lib;
+            db_table_t tbl;
+            int rc = db_lib_load(pg, &lib);
+            if (rc == 0)
+            {
+                rc = db_table_create_schema(pg, &lib, st.table, &sch, &tbl);
+            }
+            pager_close(pg);
+            if (rc == 1)
+            {
+                return json_err("表已存在");
+            }
+            if (rc != 0)
+            {
+                return json_err("建表失败");
+            }
+            char extra[160];
+            snprintf(extra, sizeof(extra), "已创建表 %s（%u 列，行宽 %u 字节，空表）",
+                     st.table, (unsigned)sch.ncols, (unsigned)sch.row_size);
+            rows_t r;
+            memset(&r, 0, sizeof(r));
+            return json_ok(&r, extra);
+        }
         pager_t *pg = pager_open(db_path, 1);
         if (pg == NULL)
         {
@@ -1369,6 +1570,14 @@ static char *server_exec_sql(server_t *server, const char *sql,
         pager_close(pg);
         if (rc == 1)
         {
+            if (st.if_exists)
+            {
+                char extra[128];
+                snprintf(extra, sizeof(extra), "表 %s 不存在，IF EXISTS 跳过", st.table);
+                rows_t r;
+                memset(&r, 0, sizeof(r));
+                return json_ok(&r, extra);
+            }
             return json_err("表不存在");
         }
         if (rc != 0)
@@ -1391,14 +1600,55 @@ static char *server_exec_sql(server_t *server, const char *sql,
         db_lib_t lib;
         db_table_t tbl;
         int found = 0;
+        int is_schema = 0;
+        table_schema_t dsch;
+        memset(&dsch, 0, sizeof(dsch));
         if (db_lib_load(pg, &lib) == 0)
         {
             found = (db_table_lookup(pg, &lib, st.table, &tbl) == 0);
+            if (found && tbl.hdr.version == DB_TABLE_VERSION_SCHEMA)
+            {
+                is_schema = (schema_load(pg, tbl.hdr.meta_page, &dsch) == 0);
+            }
         }
         pager_close(pg);
         if (!found)
         {
             return json_err("表不存在");
+        }
+        if (tbl.hdr.version == DB_TABLE_VERSION_SCHEMA)
+        {
+            if (!is_schema)
+            {
+                return json_err("表结构定义损坏");
+            }
+            rows_t r;
+            memset(&r, 0, sizeof(r));
+            for (int i = 0; i < (int)dsch.ncols; i++)
+            {
+                char tname[32];
+                char line[128];
+                schema_type_name(&dsch.cols[i], tname, sizeof(tname));
+                if (dsch.cols[i].not_null)
+                {
+                    snprintf(line, sizeof(line), "%s,%s,NO", dsch.cols[i].name, tname);
+                }
+                else
+                {
+                    snprintf(line, sizeof(line), "%s,%s,YES", dsch.cols[i].name, tname);
+                }
+                if (rows_push(&r, line) != 0)
+                {
+                    free(r.buf);
+                    return json_err("内存不足");
+                }
+            }
+            char extra[160];
+            snprintf(extra, sizeof(extra), "表 %s：%llu 行（含墓碑）", st.table,
+                     (unsigned long long)tbl.hdr.row_count);
+            char *out = json_ok_cols(&r, extra, "[\"Column\",\"Type\",\"Null\"]");
+            free(r.buf);
+            return (out != NULL) ? out : json_err("内存不足");
         }
         static const char *const COLS_DDL[11] = {
             "id", "student_no", "name", "gender", "age", "major",

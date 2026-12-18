@@ -11,7 +11,8 @@
 #define DB_MAGIC_LEN 8
 /* 表元数据块魔数与版本 */
 #define TBL_MAGIC "CSDBTBL1"
-#define DB_TABLE_VERSION 1u
+#define DB_TABLE_VERSION 1u        /* 固定 11 列学生结构（行宽 280） */
+#define DB_TABLE_VERSION_SCHEMA 2u /* 通用表结构：列定义存 meta 页页体 TABLE_SCHEMA_OFF 处 */
 
 /* 删除行标志哨兵：id <= 0 的行视为已删除（真实 id 从 1 开始） */
 #define TOMBSTONE_ID ((int64_t)-1)

@@ -1148,50 +1148,58 @@ static int parse_insert(sql_parser_t *parser)
         return 1;
     }
     lex_next(lx);
-    /* 拼回 CSV 行：文本原样，逗号分隔 */
-    char csv[1024];
-    size_t pos = 0;
-    csv[0] = '\0';
-    for (int i = 0; i < 11; i++)
+    /* v4.7：不再在解析期限定 11 列，按任意列数原样收集值（NULL 记位图）；
+     * 真正列数/类型校验由执行器按目标表 schema 完成。 */
+    int n = 0;
+    unsigned short null_mask = 0;
+    for (;;)
     {
-        if (lx->kind != T_NUM && lx->kind != T_STR && lx->kind != T_IDENT)
+        if (n >= GEN_MAX_COLS)
         {
-            fprintf(stderr, "SQL 错误：VALUES 需要 11 列（第 %d 列缺失）\n", i + 1);
+            fprintf(stderr, "SQL 错误：VALUES 最多 %d 列\n", GEN_MAX_COLS);
             return 1;
         }
-        int n = snprintf(csv + pos, sizeof(csv) - pos, "%s%s", lx->text, i < 10 ? "," : "");
-        if (n < 0 || (size_t)n >= sizeof(csv) - pos)
+        if (lx->kind == T_NUM || lx->kind == T_STR || lx->kind == T_IDENT)
         {
-            fprintf(stderr, "SQL 错误：VALUES 过长\n");
-            return 1;
-        }
-        pos += (size_t)n;
-        lex_next(lx);
-        if (i < 10)
-        {
-            if (lx->kind != T_COMMA)
+            if (lx->kind == T_IDENT && kw_is(lx->text, "null"))
             {
-                fprintf(stderr, "SQL 错误：VALUES 列之间需要逗号\n");
-                return 1;
+                null_mask |= (unsigned short)(1u << n);
+                out->ins_vals[n][0] = '\0';
+            }
+            else
+            {
+                snprintf(out->ins_vals[n], sizeof(out->ins_vals[n]), "%.127s", lx->text);
             }
             lex_next(lx);
         }
-    }
-    if (lx->kind != T_RPAREN)
-    {
-        fprintf(stderr, "SQL 错误：VALUES 需要 11 列并以 ) 结束\n");
+        else
+        {
+            fprintf(stderr, "SQL 错误：VALUES 第 %d 列缺失或不是常量值\n", n + 1);
+            return 1;
+        }
+        n++;
+        if (lx->kind == T_COMMA)
+        {
+            lex_next(lx);
+            continue;
+        }
+        if (lx->kind == T_RPAREN)
+        {
+            lex_next(lx);
+            break;
+        }
+        fprintf(stderr, "SQL 错误：VALUES 列之间需要逗号\n");
         return 1;
     }
-    lex_next(lx);
-    if (stmt_parse_insert(csv, out) != 0)
-    {
-        return 1;
-    }
+    out->type = STMT_INSERT;
+    out->nins = n;
+    out->ins_null = null_mask;
     snprintf(out->table, sizeof(out->table), "%s", tbl_name);
     return 0;
 }
 
-/* CREATE TABLE <表> */
+/* CREATE TABLE <表> [ ( <列定义>, ... ) ]
+ * 不带列定义时沿用旧式 11 列学生结构；带列定义时建通用表（v4.7）。 */
 static int parse_create(sql_parser_t *parser)
 {
     lexer_t *lx = &parser->lexer;
@@ -1215,8 +1223,158 @@ static int parse_create(sql_parser_t *parser)
         return 1;
     }
     out->type = STMT_CREATE_TABLE;
+    out->ncoldefs = 0;
     snprintf(out->table, sizeof(out->table), "%.31s", lx->text);
     lex_next(lx);
+    if (lx->kind != T_LPAREN)
+    {
+        return 0; /* 旧式：CREATE TABLE <表>（固定学生结构） */
+    }
+    lex_next(lx);
+    int ncols = 0;
+    for (;;)
+    {
+        if (lx->kind != T_IDENT)
+        {
+            fprintf(stderr, "SQL 错误：列定义需要列名\n");
+            return 1;
+        }
+        if (ncols >= GEN_MAX_COLS)
+        {
+            fprintf(stderr, "SQL 错误：列数不能超过 %d\n", GEN_MAX_COLS);
+            return 1;
+        }
+        gcol_def_t c;
+        memset(&c, 0, sizeof(c));
+        snprintf(c.name, sizeof(c.name), "%.31s", lx->text);
+        lex_next(lx);
+        if (lx->kind != T_IDENT)
+        {
+            fprintf(stderr, "SQL 错误：列 %s 缺少数据类型\n", c.name);
+            return 1;
+        }
+        if (kw_is(lx->text, "decimal") || kw_is(lx->text, "numeric"))
+        {
+            c.type = GCOL_DECIMAL;
+        }
+        else if (kw_is(lx->text, "int") || kw_is(lx->text, "integer"))
+        {
+            c.type = GCOL_INT;
+        }
+        else if (kw_is(lx->text, "varchar"))
+        {
+            c.type = GCOL_VARCHAR;
+        }
+        else if (kw_is(lx->text, "char"))
+        {
+            c.type = GCOL_CHAR;
+        }
+        else if (kw_is(lx->text, "date"))
+        {
+            c.type = GCOL_DATE;
+        }
+        else
+        {
+            fprintf(stderr, "SQL 错误：列 %s 的数据类型不支持: %s\n", c.name, lx->text);
+            return 1;
+        }
+        lex_next(lx);
+        if (lx->kind == T_LPAREN)
+        {
+            lex_next(lx);
+            int64_t a1 = 0;
+            int64_t a2 = 0;
+            if (parse_num_val(lx, &a1) != 0)
+            {
+                return 1;
+            }
+            if (lx->kind == T_COMMA)
+            {
+                lex_next(lx);
+                if (parse_num_val(lx, &a2) != 0)
+                {
+                    return 1;
+                }
+            }
+            if (lx->kind != T_RPAREN)
+            {
+                fprintf(stderr, "SQL 错误：列 %s 的类型参数缺少 )\n", c.name);
+                return 1;
+            }
+            lex_next(lx);
+            if (a1 < 0 || a1 > 65535 || a2 < 0 || a2 > 65535)
+            {
+                fprintf(stderr, "SQL 错误：列 %s 的类型参数越界\n", c.name);
+                return 1;
+            }
+            c.arg1 = (uint16_t)a1;
+            c.arg2 = (uint16_t)a2;
+        }
+        /* 列约束：NULL / NOT NULL / DEFAULT <常量|NULL> / PRIMARY KEY / UNIQUE 等 */
+        while (lx->kind == T_IDENT)
+        {
+            if (kw_is(lx->text, "not"))
+            {
+                lex_next(lx);
+                if (lx->kind != T_IDENT || !kw_is(lx->text, "null"))
+                {
+                    fprintf(stderr, "SQL 错误：列 %s 的 NOT 后需要 NULL\n", c.name);
+                    return 1;
+                }
+                lex_next(lx);
+                c.not_null = 1;
+            }
+            else if (kw_is(lx->text, "null"))
+            {
+                lex_next(lx);
+            }
+            else if (kw_is(lx->text, "default"))
+            {
+                lex_next(lx);
+                if (lx->kind == T_NUM || lx->kind == T_STR)
+                {
+                    snprintf(c.dflt, sizeof(c.dflt), "%.31s", lx->text);
+                    c.has_default = 1;
+                    lex_next(lx);
+                }
+                else if (lx->kind == T_IDENT && kw_is(lx->text, "null"))
+                {
+                    c.has_default = 0;
+                    lex_next(lx);
+                }
+                else
+                {
+                    fprintf(stderr, "SQL 错误：列 %s 的 DEFAULT 值非法\n", c.name);
+                    return 1;
+                }
+            }
+            else if (kw_is(lx->text, "primary") || kw_is(lx->text, "key") ||
+                     kw_is(lx->text, "unique") || kw_is(lx->text, "unsigned") ||
+                     kw_is(lx->text, "auto_increment"))
+            {
+                lex_next(lx);
+            }
+            else
+            {
+                fprintf(stderr, "SQL 错误：列 %s 的约束不支持: %s\n", c.name, lx->text);
+                return 1;
+            }
+        }
+        out->coldefs[ncols++] = c;
+        if (lx->kind == T_COMMA)
+        {
+            lex_next(lx);
+            continue;
+        }
+        if (lx->kind == T_RPAREN)
+        {
+            lex_next(lx);
+            break;
+        }
+        fprintf(stderr, "SQL 错误：列定义之间需要逗号或 )\n");
+        return 1;
+    }
+    out->ncoldefs = ncols;
     return 0;
 }
 
@@ -1233,6 +1391,18 @@ static int parse_drop(sql_parser_t *parser)
         return 1;
     }
     lex_next(lx);
+    out->if_exists = 0;
+    if (lx->kind == T_IDENT && kw_is(lx->text, "if"))
+    {
+        lex_next(lx);
+        if (lx->kind != T_IDENT || !kw_is(lx->text, "exists"))
+        {
+            fprintf(stderr, "SQL 错误：IF 后需要 EXISTS\n");
+            return 1;
+        }
+        out->if_exists = 1;
+        lex_next(lx);
+    }
     if (lx->kind != T_IDENT)
     {
         fprintf(stderr, "SQL 错误：TABLE 后需要表名\n");

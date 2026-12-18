@@ -7,6 +7,7 @@
 #include "page.h"
 #include "pager.h"
 #include "record.h"
+#include "schema.h"
 
 static int name_eq(const char *a, const char *b)
 {
@@ -231,6 +232,68 @@ int db_table_create(pager_t *pg, db_lib_t *lib, const char *name, db_table_t *ou
     t.hdr.version = DB_TABLE_VERSION;
     t.hdr.row_size = (uint32_t)sizeof(student_t);
     if (db_table_store(pg, &t) != 0)
+    {
+        return -1;
+    }
+    if (catalog_slot_new(pg, lib, name, meta) != 0)
+    {
+        return -1;
+    }
+    lib->table_count++;
+    if (db_lib_store(pg, lib) != 0)
+    {
+        return -1;
+    }
+    *out = t;
+    return 0;
+}
+
+int db_table_create_schema(pager_t *pg, db_lib_t *lib, const char *name,
+                           const table_schema_t *schema, db_table_t *out)
+{
+    if (!db_table_name_ok(name))
+    {
+        fprintf(stderr, "表名非法: %s（字母数字下划线，1..31 字符）\n", name ? name : "");
+        return -1;
+    }
+    if (schema == NULL || schema->magic != TABLE_SCHEMA_MAGIC || schema->ncols == 0 ||
+        schema->row_size < 16 || schema->row_size > PAGE_BODY_SIZE)
+    {
+        fprintf(stderr, "表结构定义非法\n");
+        return -1;
+    }
+    if (lib->table_count >= DB_TABLE_MAX)
+    {
+        fprintf(stderr, "表数量已达上限 %d\n", DB_TABLE_MAX);
+        return -1;
+    }
+    db_table_t exist;
+    int rc = db_table_lookup(pg, lib, name, &exist);
+    if (rc == 0)
+    {
+        return 1;
+    }
+    if (rc < 0)
+    {
+        return -1;
+    }
+    uint32_t meta = 0;
+    if (pager_grow(pg, &meta) != 0 || pager_init_page(pg, meta, PT_META, 0) != 0)
+    {
+        return -1;
+    }
+    db_table_t t;
+    memset(&t, 0, sizeof(t));
+    snprintf(t.name, sizeof(t.name), "%.31s", name);
+    t.hdr.meta_page = meta;
+    memcpy(t.hdr.magic, TBL_MAGIC, DB_MAGIC_LEN);
+    t.hdr.version = DB_TABLE_VERSION_SCHEMA;
+    t.hdr.row_size = schema->row_size;
+    if (db_table_store(pg, &t) != 0)
+    {
+        return -1;
+    }
+    if (schema_store(pg, meta, schema) != 0)
     {
         return -1;
     }

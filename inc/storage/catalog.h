@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "record.h"
+#include "schema.h"
 
 /* 多表目录（v4）：元数据页只留库级信息，每个表一份表元数据块，
  * 块里再挂该表的页链、索引根与空闲链。 */
@@ -62,6 +63,12 @@ int db_table_lookup(pager_t *pg, db_lib_t *lib, const char *name, db_table_t *ou
 
 /* 建表：分配表元数据页并登记目录（同名已存在返回 1） */
 int db_table_create(pager_t *pg, db_lib_t *lib, const char *name, db_table_t *out);
+
+/* 通用表建表（v4.7）：带列定义，hdr.version=2、row_size=schema->row_size，
+ * 并把 schema 存到该表 meta 页页体 TABLE_SCHEMA_OFF 处。
+ * 0 成功；1 同名已存在；-1 错误（含 schema 落盘失败）。 */
+int db_table_create_schema(pager_t *pg, db_lib_t *lib, const char *name,
+                           const table_schema_t *schema, db_table_t *out);
 
 /* 删表：表的数据页/索引页/元数据页全部进空闲页链，目录槽清空。
  * 0 成功；1 无此表；-1 错误 */

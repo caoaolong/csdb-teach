@@ -75,6 +75,7 @@ cd tools/csdb-client
 
 node dist/cli.js -P 18080                          # 交互 REPL（类 mysql）
 node dist/cli.js -P 18080 -e "SHOW TABLES;"        # 一次性执行
+node dist/cli.js -P 18080 -f tests/test.sql        # 执行 SQL 文件（按 ; 拆条，任一失败退出码 1）
 node dist/cli.js --mode graphql -P 18080           # 起本地 GraphiQL 网页并打开浏览器
 node dist/cli.js --mode graphql --no-open -w 18083 # 指定网页端口，不自动开浏览器
 ```
@@ -123,15 +124,17 @@ curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -
 | `SELECT` | `SELECT [DISTINCT] 列清单\|* FROM 表 [WHERE …] [ORDER BY 列 [DESC]] [LIMIT n]`；`WHERE` 支持 `id = / BETWEEN / >= > <= <`，非 id 列支持 `= >= > <= <` 与文本列 `LIKE`（`%` 匹配任意串、`_` 匹配单个 UTF-8 字符，均走扫描，不支持 `BETWEEN`）；最多两个谓词，用 `AND` / `OR` 连接。`DISTINCT` 按最终投影行去重，可与普通 `ORDER BY/LIMIT` 组合，不支持与聚合/GROUP BY 同用 |
 | 聚合 | `SELECT COUNT(*\|列)、SUM/AVG(数值列)、MIN/MAX(任意列) …`，可多个并列，可带上述 `WHERE`；配合 `GROUP BY 单列` 时每组一行，选择列只能是分组列或聚合，可用 `HAVING 聚合 比较符 值` 过滤分组；分组结果可按分组键或 SELECT 中出现的聚合表达式 `ORDER BY`，排序完成后再 `LIMIT`；无 `GROUP BY` 时结果固定单行，空集 `COUNT=0`、其余为 `NULL`（空字段） |
 | `EXPLAIN` | `EXPLAIN SELECT …` 返回计划行：访问路径（主键点查/范围、过滤扫描、全表扫描）、`AND/OR` 谓词、`GROUP BY/HAVING`、`DISTINCT`、投影/聚合、排序与 `LIMIT`；不真正执行查询 |
-| `INSERT` | `INSERT INTO 表 VALUES (11 个值)`，必须给全 11 列 |
-| `UPDATE` | `UPDATE 表 SET 单列 = 值 WHERE id = N`（一次只能改一列） |
-| `DELETE` | `DELETE FROM 表 WHERE id = N`（按 id 删除，槽位回收进空闲链） |
+| `INSERT` | `INSERT INTO 表 VALUES (...)`，按目标表列数给值，常量可带引号，支持 `NULL` |
+| `UPDATE` | `UPDATE 表 SET 单列 = 值 WHERE id = N`（一次只能改一列，固定 11 列学生表） |
+| `DELETE` | `DELETE FROM 表 WHERE id = N`（按 id 删除，槽位回收进空闲链，固定 11 列学生表） |
 | `SHOW` | `SHOW DATABASES`（当前文件即一个库）、`SHOW TABLES` |
-| `CREATE / DROP` | `CREATE TABLE 表名`、`DROP TABLE 表名`；表名限字母数字下划线、1–31 字符，单库最多 32 张表 |
-| `DESCRIBE` | `DESCRIBE 表`，返回固定 11 列的类型 |
+| `CREATE / DROP` | `CREATE TABLE 表名 [(列 类型 [约束], ...)]`、`DROP TABLE [IF EXISTS] 表名`；类型支持 `decimal(p,s)`、`int`、`varchar(n)`、`char(n)`、`date`，约束支持 `NOT NULL / NULL / DEFAULT`。表名限字母数字下划线、1–31 字符，单库最多 32 张表，单表最多 16 列 |
+| `DESCRIBE` | `DESCRIBE 表`：固定学生表返回 11 列定义；通用表返回各自列名 / 类型 / 可空性 |
 | 事务 | `BEGIN`（或 `START TRANSACTION`）、`COMMIT`、`ROLLBACK`；事务内支持 INSERT/UPDATE/DELETE，DDL 需在事务外执行 |
 
-**所有表共用同一套行结构**：280B 定长、11 列学生表字段（`id` 为 bigint 主键）。`CREATE TABLE` 只建表名不建列，这是刻意的教学简化。
+**两种表结构并存**：`CREATE TABLE 表名`（不带列定义）建的是旧的固定 11 列学生结构（280B 行）；`CREATE TABLE 表名 (列定义...)` 建通用表（v4.7），列定义与行宽存本表元数据页，行按 schema 定长编码（`float`/`decimal` 按定点文本规范化，NULL 用位图）。通用表支持 `SELECT * FROM 表 [LIMIT n]` 与 `DESCRIBE`，以及 INSERT（含 NULL、空闲槽复用、WAL 记录）；投影/过滤/聚合/UPDATE/DELETE 目前仍只支持学生表。
+
+仓库自带 `tests/test.sql`（Oracle 经典 emp/dept 建表与插数脚本），可直接 `node dist/cli.js -P 18080 -f ../../tests/test.sql` 执行。
 
 ## GraphQL 能力边界
 
@@ -201,10 +204,11 @@ powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 ## 已知限制（教学定位）
 
 - **事务是单版本、单事务的**：同一时刻只允许一个活动事务，没有锁和并发控制；mongoose 单线程串行处理请求，多连接同时写会收到“已有活动事务”错误。事务句柄按 HTTP `session`（或 JDBC 连接）隔离，但没有隔离级别、保存点和语句级回滚——事务内某条写语句发生 IO/索引硬错误时，整个事务自动回滚（“未找到 id”“id 重复”这类业务错误不会改动数据，事务保留）。
-- **DDL 不支持事务**：`CREATE/DROP TABLE` 必须在事务外执行；`CREATE TABLE` 只建表名，所有表共用 280B/11 列结构。
+- **DDL 不支持事务**：`CREATE/DROP TABLE` 必须在事务外执行；不带列定义的 `CREATE TABLE` 仍只建表名，沿用 280B/11 列学生结构。
+- **通用表查询能力有限**：自定义列的表目前只支持 `SELECT *`（可带 `LIMIT`）、`DESCRIBE` 和 `INSERT`；列投影/WHERE/聚合/ORDER BY/UPDATE/DELETE/GraphQL 仍面向固定 11 列学生表，通用表上的 `INSERT` 按列数位置取值（不支持部分列名清单）。
 - **没有并发控制**：没有页锁/行锁/MVCC，多客户端并发写没有隔离保证。
 - **只索引主键**：非 id 列过滤走全表扫描；没有二级索引、JOIN、子查询。聚合支持 `GROUP BY` 单列、`HAVING` 聚合谓词，以及按分组键或 SELECT 聚合值排序；暂不支持多列分组、`GROUP BY` 表达式、`ROLLUP`、`DISTINCT` 与聚合/GROUP BY 混用，也不能按未出现在 SELECT 中的聚合排序。`LIKE` 不支持 `ESCAPE` 和字符集排序规则；`AVG` 保留两位小数，整数 `SUM` 可能溢出。
-- **表结构固定**：行宽 280B、11 列；文本列定长，超长截断。
+- **固定学生表结构不变**：不带列定义创建的仍是 280B 行宽、11 列；文本列定长，超长截断。
 - **单文件单库**：一个 `.csdb` 就是一个库，最多 32 张表，没有用户/权限/鉴权。
 - 磁盘格式按小端写死；换大端机器需要 C 端和 csdb-fm 一起改。
 
@@ -215,7 +219,8 @@ powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 
 ## 版本
 
-- **v4.6-session**（当前）：事务上下文对象化——`txn_t` 句柄替代 `txn.c` / `wal.c` 的进程级全局状态，pager 绑定所属事务捕获前像；HTTP `/sql`、`/graphql` 支持可选 `session` 字段按会话保存事务句柄，JDBC 驱动为每个连接生成 session id。
+- **v4.7-schema**（当前）：支持带列定义的 `CREATE TABLE`（decimal/varchar/char/int/date、NOT NULL、DEFAULT）、`DROP TABLE IF EXISTS`、任意列数 `INSERT` 与 `NULL`（通用表按 schema 定长编码，另加 `SELECT *`/`DESCRIBE`/空闲槽复用/WAL 记录）；可正确执行 `tests/test.sql`；客户端新增 `-f/--file` 执行 SQL 文件。
+- **v4.6-session**：事务上下文对象化——`txn_t` 句柄替代 `txn.c` / `wal.c` 的进程级全局状态，pager 绑定所属事务捕获前像；HTTP `/sql`、`/graphql` 支持可选 `session` 字段按会话保存事务句柄，JDBC 驱动为每个连接生成 session id。
 - **v4.5-jdbc**：新增 `tools/csdb-jdbc` 最小 JDBC 驱动，通过 HTTP `/sql` 适配查询、更新、结果集元数据和事务提交/回滚；提供 `scripts/jdbc-smoke.ps1` 冒烟验证。
 - **v4.4**：查询表达力补全——文本列 `LIKE`（`%`/`_`，UTF-8 字符级通配）、`SELECT DISTINCT` 投影去重（含与 `ORDER BY/LIMIT` 组合的正确截断顺序）、分组结果按 SELECT 中的聚合表达式排序；`EXPLAIN` 展示对应节点；回归 142 例。
 - **v4.3**：`GROUP BY` 单列分组与 `HAVING` 聚合过滤，分组列/聚合可按任意顺序出现在 SELECT，支持分组键排序与 `LIMIT`；`EXPLAIN` 展示分组与 HAVING；回归 129 例。

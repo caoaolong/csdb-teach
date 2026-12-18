@@ -72,7 +72,23 @@ int db_header_load(pager_t *pg, db_header_t *out)
     {
         return -1;
     }
-    if (out->row_size != sizeof(student_t) || out->version != DB_TABLE_VERSION)
+    if (out->version == DB_TABLE_VERSION)
+    {
+        if (out->row_size != sizeof(student_t))
+        {
+            fprintf(stderr, "表元数据损坏或版本不支持: 页 %u\n", out->meta_page);
+            return -1;
+        }
+    }
+    else if (out->version == DB_TABLE_VERSION_SCHEMA)
+    {
+        if (out->row_size < 16 || out->row_size > PAGE_BODY_SIZE)
+        {
+            fprintf(stderr, "表元数据损坏（通用表行宽非法）: 页 %u\n", out->meta_page);
+            return -1;
+        }
+    }
+    else
     {
         fprintf(stderr, "表元数据损坏或版本不支持: 页 %u\n", out->meta_page);
         return -1;

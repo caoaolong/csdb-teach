@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "schema.h"
+
 /* 语句类型 */
 typedef enum
 {
@@ -111,8 +113,16 @@ typedef struct
     int or_flag;              /* 第二谓词连接词：1=OR，0=AND */
     stmt_pred_t pred2;
     stmt_assign_t assign;     /* update 用 */
-    unsigned char row[280];   /* insert 用：整行 */
+    unsigned char row[280];   /* insert 用：整行（固定学生表路径/GraphQL） */
     int has_row;
+
+    /* ---- v4.7 通用表扩展 ---- */
+    int if_exists;                          /* DROP TABLE IF EXISTS */
+    gcol_def_t coldefs[GEN_MAX_COLS];       /* CREATE TABLE 列定义（ncoldefs=0 表示旧式 11 列学生表） */
+    int ncoldefs;
+    char ins_vals[GEN_MAX_COLS][128];       /* SQL INSERT 原始值（已去引号；NULL 见 ins_null） */
+    unsigned short ins_null;                /* bit i = 1 表示第 i 个值为 NULL */
+    int nins;                               /* SQL INSERT 值个数；0=非 SQL 解析器路径（has_row） */
 } stmt_t;
 
 /* 字符串解析成语句（不碰文件；列名/值校验在这里） */
