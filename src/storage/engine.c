@@ -16,6 +16,7 @@
 #include <unistd.h>
 #endif
 
+#include "bufpool.h"
 #include "engine.h"
 #include "page.h"
 
@@ -210,6 +211,12 @@ int file_replace(const char *tmp_path, const char *dst_path)
     {
         return -1;
     }
+    /* 文件已被整体替换：丢弃新旧路径在缓冲池中的页帧 */
+    {
+        bufpool_t *pool = bufpool_default();
+        pool->invalidate(pool, tmp_path, 0, 0);
+        pool->invalidate(pool, dst_path, 0, 0);
+    }
     return 0;
 }
 
@@ -266,5 +273,10 @@ int db_truncate_pages(const char *db_path, uint32_t npage)
     }
     fclose(fp);
 #endif
+    /* 文件变小：丢弃被截掉的页在缓冲池中的页帧 */
+    {
+        bufpool_t *pool = bufpool_default();
+        pool->invalidate(pool, db_path, npage, 1);
+    }
     return 0;
 }

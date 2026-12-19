@@ -627,7 +627,7 @@ int genrow_insert(const char *db_path, uint32_t txn_id, pager_t *pg, db_header_t
         return -1;
     }
     *hdr = post;
-    if (db_header_store(pg, hdr) != 0 || pg->flush(pg) != 0)
+    if (db_header_store(pg, hdr) != 0 || pg->log_dirty(pg) != 0)
     {
         return -1;
     }

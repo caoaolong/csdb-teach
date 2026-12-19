@@ -6,8 +6,10 @@
 #include <string.h>
 #include <sys/types.h>
 
+#include "bufpool.h"
 #include "engine.h"
 #include "pager.h"
+#include "page.h"
 #include "redo.h"
 #include "txn.h"
 
@@ -18,6 +20,7 @@ static void pager_bind_ops(pager_t *pg)
     pg->get = pager_get;
     pg->mark_dirty = pager_mark_dirty;
     pg->flush = pager_flush;
+    pg->log_dirty = pager_log_dirty;
     pg->ensure = pager_ensure;
     pg->grow = pager_grow;
     pg->init_page = pager_init_page;
@@ -25,15 +28,6 @@ static void pager_bind_ops(pager_t *pg)
     pg->get_npage = pager_npage;
     pg->read = pager_read;
     pg->write = pager_write;
-}
-
-static void frames_init(pager_t *pg)
-{
-    for (int i = 0; i < PAGER_CACHE_CAP; i++)
-    {
-        pg->frames[i].page_no = -1;
-        pg->frames[i].dirty = 0;
-    }
 }
 
 static int refresh_npage(pager_t *pg)
@@ -56,7 +50,7 @@ static int refresh_npage(pager_t *pg)
     return 0;
 }
 
-/* 整页 FNV-1a 32，checksum 字段本身按 0 计 */
+/* 整页 FNV-1a 32，checksum 字段本身按 0 计（与 redo.c / bufpool.c 一致） */
 static uint32_t page_checksum(const unsigned char *p)
 {
     uint32_t h = 2166136261u;
@@ -68,81 +62,6 @@ static uint32_t page_checksum(const unsigned char *p)
         h *= 16777619u;
     }
     return h;
-}
-
-static int flush_frame(pager_t *pg, pager_frame_t *fr)
-{
-    if (!fr->dirty || fr->page_no < 0)
-    {
-        return 0;
-    }
-    if (!pg->writable)
-    {
-        return -1;
-    }
-    /* 写入协议：数据页落盘前先追加 REDO_PAGE 并 fsync，记录里只取差异字节段 */
-    if (!pg->no_redo)
-    {
-        uint32_t tid = (pg->txn != NULL && pg->txn->is_active(pg->txn))
-                           ? pg->txn->get_id(pg->txn)
-                           : 0;
-        uint64_t lsn = 0;
-        if (redo_append_page(pg->path, tid, (uint32_t)fr->page_no, fr->clean,
-                             fr->data, &lsn) != 0)
-        {
-            fprintf(stderr, "写 redo 日志失败（页 %lld）\n", (long long)fr->page_no);
-            return -1;
-        }
-        page_hdr(fr->data)->page_lsn = lsn;
-    }
-    page_hdr(fr->data)->checksum = page_checksum(fr->data);
-    if (fseeko(pg->fp, fr->page_no * (off_t)PAGE_SIZE, SEEK_SET) != 0)
-    {
-        return -1;
-    }
-    if (fwrite(fr->data, PAGE_SIZE, 1, pg->fp) != 1)
-    {
-        return -1;
-    }
-    fr->dirty = 0;
-    /* 已落盘内容成为下一次差异记录与撤销捕获的基准干净镜像 */
-    memcpy(fr->clean, fr->data, PAGE_SIZE);
-    return 0;
-}
-
-static pager_frame_t *find_frame(pager_t *pg, uint32_t page_no)
-{
-    for (int i = 0; i < PAGER_CACHE_CAP; i++)
-    {
-        if (pg->frames[i].page_no == (int64_t)page_no)
-        {
-            return &pg->frames[i];
-        }
-    }
-    return NULL;
-}
-
-static pager_frame_t *evict_slot(pager_t *pg)
-{
-    /* 轮转淘汰：优先空槽；全满时淘汰游标所指帧（先刷脏）。
-     * 早先版本恒踢 0 号帧，而 0 号页正是元数据页，等于每次都把最热的页踢掉。 */
-    for (int n = 0; n < PAGER_CACHE_CAP; n++)
-    {
-        int i = (pg->cursor + n) % PAGER_CACHE_CAP;
-        if (pg->frames[i].page_no < 0)
-        {
-            pg->cursor = (i + 1) % PAGER_CACHE_CAP;
-            return &pg->frames[i];
-        }
-    }
-    int i = pg->cursor;
-    if (flush_frame(pg, &pg->frames[i]) != 0)
-    {
-        return NULL;
-    }
-    pg->frames[i].page_no = -1;
-    pg->cursor = (i + 1) % PAGER_CACHE_CAP;
-    return &pg->frames[i];
 }
 
 pager_t *pager_open(const char *path, int writable)
@@ -163,10 +82,12 @@ pager_t *pager_open_txn(const char *path, int writable, txn_t *txn)
         free(pg);
         return NULL;
     }
+    /* 共享缓冲池的页刷盘可能走另一条 FILE* 句柄；关闭 stdio 缓冲避免读到旧页数据 */
+    setvbuf(pg->fp, NULL, _IONBF, 0);
     pg->writable = writable ? 1 : 0;
     pg->txn = txn;
+    pg->pool = bufpool_default();
     snprintf(pg->path, sizeof(pg->path), "%s", path);
-    frames_init(pg);
     if (refresh_npage(pg) != 0 || pg->npage < 1)
     {
         fclose(pg->fp);
@@ -179,6 +100,8 @@ pager_t *pager_open_txn(const char *path, int writable, txn_t *txn)
 
 pager_t *pager_create(const char *path)
 {
+    /* 重建同名文件：先丢弃旧文件在缓冲池中的页帧（不刷盘） */
+    bufpool_default()->invalidate(bufpool_default(), path, 0, 0);
     pager_t *pg = (pager_t *)calloc(1, sizeof(*pg));
     if (pg == NULL)
     {
@@ -190,9 +113,10 @@ pager_t *pager_create(const char *path)
         free(pg);
         return NULL;
     }
+    setvbuf(pg->fp, NULL, _IONBF, 0);
     pg->writable = 1;
+    pg->pool = bufpool_default();
     snprintf(pg->path, sizeof(pg->path), "%s", path);
-    frames_init(pg);
     unsigned char zero[PAGE_SIZE];
     memset(zero, 0, sizeof(zero));
     if (fwrite(zero, PAGE_SIZE, 1, pg->fp) != 1)
@@ -220,10 +144,7 @@ void pager_close(pager_t *pg)
     {
         return;
     }
-    if (pg->writable)
-    {
-        (void)pg->flush(pg);
-    }
+    /* 只释放句柄：脏页留在共享缓冲池中，由淘汰 / CHECKPOINT / 显式 flush 刷盘 */
     fclose(pg->fp);
     free(pg);
 }
@@ -317,10 +238,11 @@ int pager_get(pager_t *pg, uint32_t page_no, unsigned char **page_out)
         fprintf(stderr, "页号越界: %u (npage=%u)\n", page_no, pg->npage);
         return -1;
     }
-    pager_frame_t *fr = find_frame(pg, page_no);
+    bufpool_t *pool = pg->pool;
+    bufpool_frame_t *fr = pool->find(pool, pg->path, page_no);
     if (fr == NULL)
     {
-        fr = evict_slot(pg);
+        fr = pool->acquire(pool, pg->path, page_no);
         if (fr == NULL)
         {
             return -1;
@@ -329,6 +251,9 @@ int pager_get(pager_t *pg, uint32_t page_no, unsigned char **page_out)
             fread(fr->data, PAGE_SIZE, 1, pg->fp) != 1)
         {
             perror("读页失败");
+            memset(fr, 0, sizeof(*fr));
+            fr->page_no = -1;
+            fr->in_use = 0;
             return -1;
         }
         /* 页校验：存量 0 跳过（旧文件/扩零页） */
@@ -338,11 +263,15 @@ int pager_get(pager_t *pg, uint32_t page_no, unsigned char **page_out)
             {
                 fprintf(stderr, "页校验失败: 页 %u checksum %u != %u\n", page_no,
                         h->checksum, page_checksum(fr->data));
+                memset(fr, 0, sizeof(*fr));
+                fr->page_no = -1;
+                fr->in_use = 0;
                 return -1;
             }
         }
-        fr->page_no = (int64_t)page_no;
         fr->dirty = 0;
+        fr->no_redo = 0;
+        fr->txn_id = 0;
         memcpy(fr->clean, fr->data, PAGE_SIZE);
     }
     *page_out = fr->data;
@@ -355,7 +284,8 @@ int pager_mark_dirty(pager_t *pg, uint32_t page_no)
     {
         return -1;
     }
-    pager_frame_t *fr = find_frame(pg, page_no);
+    bufpool_t *pool = pg->pool;
+    bufpool_frame_t *fr = pool->find(pool, pg->path, page_no);
     if (fr == NULL)
     {
         return -1;
@@ -366,13 +296,17 @@ int pager_mark_dirty(pager_t *pg, uint32_t page_no)
     {
         h->frag_bytes = (uint16_t)((IDX_REC_CAP - h->n_slots) * IDX_REC_SIZE);
     }
-    /* 事务内第一次改这页：把载入时的干净镜像交给 undo 日志（模块内去重） */
+    /* 事务内第一次改这页：把载入/上次日志后的干净镜像交给 undo 日志（模块内去重） */
     if (pg->txn != NULL && pg->txn->capture_page(pg->txn, pg->path, page_no, fr->clean) != 0)
     {
         fprintf(stderr, "写撤销日志失败（事务将中止）\n");
         return -1;
     }
     fr->dirty = 1;
+    fr->txn_id = (pg->txn != NULL && pg->txn->is_active(pg->txn))
+                     ? pg->txn->get_id(pg->txn)
+                     : 0;
+    fr->no_redo = pg->no_redo;
     return 0;
 }
 
@@ -388,7 +322,7 @@ int pager_restore_page(pager_t *pg, uint32_t page_no, const unsigned char *image
         return -1;
     }
     memcpy(page, image, PAGE_SIZE);
-    /* 还原页自带旧 checksum；flush_frame 会按当前内容重算，这里仅标脏 */
+    /* 还原页自带旧 checksum；写盘/写 redo 前会按当前内容重算，这里仅标脏 */
     return pg->mark_dirty(pg, page_no);
 }
 
@@ -398,22 +332,44 @@ int pager_flush(pager_t *pg)
     {
         return -1;
     }
-    for (int i = 0; i < PAGER_CACHE_CAP; i++)
+    if (!pg->writable)
     {
-        if (flush_frame(pg, &pg->frames[i]) != 0)
-        {
-            return -1;
-        }
+        return 0;
     }
-    if (fflush(pg->fp) != 0)
-    {
-        return -1;
-    }
-    if (pg->writable && file_fsync(pg->fp) != 0)
+    return pg->pool->flush_path(pg->pool, pg->path);
+}
+
+int pager_log_dirty(pager_t *pg)
+{
+    if (pg == NULL)
     {
         return -1;
     }
-    return 0;
+    if (!pg->writable || pg->no_redo)
+    {
+        return 0;
+    }
+    return pg->pool->log_path(pg->pool, pg->path);
+}
+
+int pager_log_path(const char *db_path)
+{
+    if (db_path == NULL || db_path[0] == '\0')
+    {
+        return -1;
+    }
+    bufpool_t *pool = bufpool_default();
+    return pool->log_path(pool, db_path);
+}
+
+int pager_flush_path(const char *db_path)
+{
+    if (db_path == NULL || db_path[0] == '\0')
+    {
+        return -1;
+    }
+    bufpool_t *pool = bufpool_default();
+    return pool->flush_path(pool, db_path);
 }
 
 int pager_read(pager_t *pg, int64_t off, void *buf, size_t len)

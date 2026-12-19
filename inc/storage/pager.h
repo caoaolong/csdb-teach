@@ -3,24 +3,13 @@
 
 #include <stdint.h>
 
+#include "bufpool.h"
 #include "engine.h"
 #include "page.h"
 
-/* 缓存帧数：B+ 树一次下探最多同时用到 root/内部/叶/数据 4 页，
- * 16 帧足够覆盖一条查找路径 */
-#define PAGER_CACHE_CAP 16
-
 typedef struct pager pager_t;
 typedef struct txn txn_t;
-
-typedef struct pager_frame
-{
-    int64_t page_no; /* -1 = 空槽 */
-    int dirty;
-    unsigned char data[PAGE_SIZE];
-    /* 首次载入时的干净镜像：事务第一次标脏时取它做撤销前像 */
-    unsigned char clean[PAGE_SIZE];
-} pager_frame_t;
+typedef bufpool_frame_t pager_frame_t;
 
 /* 页管理器对象（方法指针在 pager_open_txn / pager_create 中绑定，可按 pg->get(pg, ...) 方式调用） */
 struct pager
@@ -30,15 +19,17 @@ struct pager
     txn_t *txn; /* 所属事务（可 NULL）：标脏时交给它捕获撤销前像 */
     int no_redo; /* 1 = 不写 redo（import 重建临时库时用，完成后原子替换/重置日志） */
     uint32_t npage;
-    int cursor; /* 轮转淘汰游标（CLOCK 简化） */
+    int cursor; /* 兼容字段（缓存淘汰游标已迁到全局缓冲池） */
     char path[PATH_CAP];
-    pager_frame_t frames[PAGER_CACHE_CAP];
+    bufpool_t *pool; /* 进程级共享缓冲池 */
 
     void (*close)(struct pager *pg);
     void (*disable_redo)(struct pager *pg);
     int (*get)(struct pager *pg, uint32_t page_no, unsigned char **page_out);
     int (*mark_dirty)(struct pager *pg, uint32_t page_no);
     int (*flush)(struct pager *pg);
+    /* 只为脏页写 REDO_PAGE（fsync），不把数据页写回磁盘；用于语句结束/提交前 */
+    int (*log_dirty)(struct pager *pg);
     int (*ensure)(struct pager *pg, uint32_t page_count);
     int (*grow)(struct pager *pg, uint32_t *page_out);
     int (*init_page)(struct pager *pg, uint32_t page_no, uint16_t type, uint16_t level);
@@ -69,8 +60,15 @@ int pager_get(pager_t *pg, uint32_t page_no, unsigned char **page_out);
 
 int pager_mark_dirty(pager_t *pg, uint32_t page_no);
 
-/* 刷脏页并 fsync */
+/* 刷脏页并 fsync（日志写 REDO_PAGE 后写数据页） */
 int pager_flush(pager_t *pg);
+
+/* 只为脏页写 REDO_PAGE（fsync），不把数据页写回磁盘（语句结束/提交前用） */
+int pager_log_dirty(pager_t *pg);
+
+/* 路径级操作：供 CHECKPOINT / 事务提交与截断使用（不依赖 pager 句柄） */
+int pager_log_path(const char *db_path);   /* 脏页写 REDO_PAGE，不写数据页 */
+int pager_flush_path(const char *db_path); /* 脏页写 REDO_PAGE + 写数据页并 fsync */
 
 /* 确保文件至少有 page_count 页（不足则扩零页） */
 int pager_ensure(pager_t *pg, uint32_t page_count);

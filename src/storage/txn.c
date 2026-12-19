@@ -471,7 +471,12 @@ int txn_commit(txn_t *t)
         return 1;
     }
 
-    /* 各语句的数据页已按协议先写 REDO_PAGE 再落盘；COMMIT 记录是提交点 */
+    /* 各语句结束时已写页级 REDO_PAGE；提交前再确保脏页日志齐全，再写提交点 */
+    if (pager_log_path(t->path) != 0)
+    {
+        fprintf(stderr, "COMMIT 前写 REDO 日志失败，事务仍处于活动状态\n");
+        return -1;
+    }
     if (redo_txn_commit(t->path, t->id) != 0)
     {
         fprintf(stderr, "COMMIT 日志写入失败，事务仍处于活动状态\n");

@@ -765,6 +765,96 @@ try {
     $f = Write-Case 'spg-q900.json' '{"sql":"SELECT * FROM students WHERE id = 900"}'
     Assert-Case 'spg-new-rows-gone' (Post-Json '/sql' $f) '"ok":0'
 
+    # (7) Buffer Pool 与脏页管理：
+    #     - 事务内写页只进缓冲池并写 redo，数据页不立即落盘
+    #     - 同进程其它 pager 句柄读到缓冲池中的最新脏页
+    #     - COMMIT/CHECKPOINT 先刷脏页再压缩日志
+    #     - 未提交脏页在缓冲池中崩溃，重启按 redo/undo 恢复
+    $bpdb = Join-Path $tmp 'bufpool.csdb'
+    & $exe $csv import $bpdb | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'bufpool 导入失败' }
+    $bpredo = "$bpdb-redo"
+    $bpundo = "$bpdb-undo"
+    Start-HealthyServe $bpdb
+    $f = Write-Case 'bp-begin.json' '{"sql":"BEGIN","session":"bp1"}'
+    Post-Json '/sql' $f | Out-Null
+    $bpHash0 = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
+    $f = Write-Case 'bp-u77.json' '{"sql":"UPDATE students SET score = 77 WHERE id = 1","session":"bp1"}'
+    Assert-Case 'bp-update-in-txn' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'bp-q77.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'bp-dirty-hit-in-pool' (Post-Json '/sql' $f) '"rows":["1,77"]'
+    $bpHash1 = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
+    Assert-Case 'bp-dirty-not-written-yet' ("same=" + ($bpHash1 -eq $bpHash0) + "|") 'same=True|'
+    $len = Log-Len $bpredo
+    Assert-Case 'bp-redo-logged' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
+    $len = Log-Len $bpundo
+    Assert-Case 'bp-undo-written' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
+    $f = Write-Case 'bp-rb.json' '{"sql":"ROLLBACK","session":"bp1"}'
+    Assert-Case 'bp-rollback' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'bp-q90.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'bp-rollback-restores-buffer' (Post-Json '/sql' $f) '"rows":["1,90"]'
+    Assert-Case 'bp-rollback-redo-header' "len=$(Log-Len $bpredo)|" 'len=32|'
+    # 再次事务修改并提交：提交前数据页仍不落盘，提交后 CHECKPOINT 刷脏页并压缩日志
+    $bpHashRb = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
+    $f = Write-Case 'bp-b2.json' '{"sql":"BEGIN","session":"bp1"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'bp-u88.json' '{"sql":"UPDATE students SET score = 88 WHERE id = 1","session":"bp1"}'
+    Post-Json '/sql' $f | Out-Null
+    $bpHashDirty = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
+    Assert-Case 'bp-commit-not-yet-flushed' ("same=" + ($bpHashDirty -eq $bpHashRb) + "|") 'same=True|'
+    $f = Write-Case 'bp-c.json' '{"sql":"COMMIT","session":"bp1"}'
+    Assert-Case 'bp-commit' (Post-Json '/sql' $f) '"ok":1'
+    $bpHashCommitted = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
+    Assert-Case 'bp-commit-flushes-page' ("changed=" + ($bpHashCommitted -ne $bpHashDirty) + "|") 'changed=True|'
+    Assert-Case 'bp-commit-redo-header' "len=$(Log-Len $bpredo)|" 'len=32|'
+    Assert-Case 'bp-commit-undo-header' "len=$(Log-Len $bpundo)|" 'len=32|'
+    $f = Write-Case 'bp-q88.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'bp-commit-visible' (Post-Json '/sql' $f) '"rows":["1,88"]'
+    # 脏页尚未落盘时强杀：重启后未提交事务按 redo/undo 回滚到已提交的 88
+    $f = Write-Case 'bp-b3.json' '{"sql":"BEGIN","session":"bp1"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'bp-u11.json' '{"sql":"UPDATE students SET score = 11 WHERE id = 1","session":"bp1"}'
+    Post-Json '/sql' $f | Out-Null
+    $bpHashCrash = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
+    Assert-Case 'bp-uncommitted-dirty-in-pool' ("same=" + ($bpHashCrash -eq $bpHashCommitted) + "|") 'same=True|'
+    Stop-Process -Id $proc.Id -Force
+    Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
+    $proc = $null
+    Start-HealthyServe $bpdb
+    $f = Write-Case 'bp-q88b.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'bp-crash-dirty-undone' (Post-Json '/sql' $f) '"rows":["1,88"]'
+    Assert-Case 'bp-recover-redo-header' "len=$(Log-Len $bpredo)|" 'len=32|'
+    Assert-Case 'bp-recover-undo-header' "len=$(Log-Len $bpundo)|" 'len=32|'
+
+    # (8) 缓冲池淘汰：事务内修改超过 64 个不同页，触发 CLOCK 淘汰脏页（按 WAL 先写 redo 再写数据页）；
+    #     回滚后仍应读到全部原数据
+    $evcsv = Join-Path $tmp 'evict.csv'
+    $evlines = New-Object System.Collections.Generic.List[string]
+    $evlines.Add('id,student_no,name,gender,age,major,grade,course,score,email,phone')
+    for ($id = 1; $id -le 1000; $id++) {
+        $evlines.Add("$id,S$id,n$id,1,20,m,g,c,60,e$id@x.com,13800000000")
+    }
+    Set-Content -Path $evcsv -Value $evlines -Encoding Ascii
+    $evdb = Join-Path $tmp 'evict.csdb'
+    & $exe $evcsv import $evdb | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'evict 导入失败' }
+    Start-HealthyServe $evdb
+    $f = Write-Case 'ev-begin.json' '{"sql":"BEGIN","session":"ev1"}'
+    Post-Json '/sql' $f | Out-Null
+    for ($id = 1; $id -le 967; $id += 14) {
+        $f = Write-Case "ev-del-$id.json" ('{"sql":"DELETE FROM students WHERE id = ' + $id + '","session":"ev1"}')
+        $r = Post-Json '/sql' $f
+        if ($r -notlike '*"ok":1*') { throw "evict delete id=$id 失败: $r" }
+    }
+    $f = Write-Case 'ev-count-after.json' '{"sql":"SELECT COUNT(*) FROM students"}'
+    Assert-Case 'bp-evict-dirty-pages-count' (Post-Json '/sql' $f) '"rows":["930"]'
+    $f = Write-Case 'ev-rb.json' '{"sql":"ROLLBACK","session":"ev1"}'
+    Assert-Case 'bp-evict-rollback' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'ev-count-restored.json' '{"sql":"SELECT COUNT(*) FROM students"}'
+    Assert-Case 'bp-evict-rollback-restored' (Post-Json '/sql' $f) '"rows":["1000"]'
+    $f = Write-Case 'ev-q1.json' '{"sql":"SELECT id FROM students WHERE id = 1"}'
+    Assert-Case 'bp-evict-row1-back' (Post-Json '/sql' $f) '"rows":["1"]'
+
     Write-Host ""
     Write-Host "REGRESS PASS ($passed cases)"
 }

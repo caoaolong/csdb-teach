@@ -1124,9 +1124,9 @@ int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
         return 1;
     }
 
-    /* 只改非主键列，索引不受影响；pager_flush 会先写 REDO_PAGE 再落数据页 */
+    /* 只改非主键列，索引不受影响；脏页留缓冲池，先写 REDO_PAGE，CHECKPOINT 时再落盘 */
     if (pg->write(pg, off + (long long)st->assign.off, st->assign.val, st->assign.size) != 0 ||
-        pg->flush(pg) != 0)
+        pg->log_dirty(pg) != 0)
     {
         perror("更新失败");
         pg->close(pg);
@@ -1181,7 +1181,7 @@ int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st)
     if (pg->write(pg, off, &tomb, sizeof(tomb)) != 0 ||
         db_free_push(pg, &hdr, off) != 0 ||
         btree_delete(pg, &hdr, st->qid) != 0 ||
-        pg->flush(pg) != 0)
+        pg->log_dirty(pg) != 0)
     {
         fprintf(stderr, "删除失败\n");
         pg->close(pg);
@@ -1289,7 +1289,7 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
     {
         post_page.n_slots = (uint16_t)(post_page.n_slots + 1);
     }
-    /* 先准备数据页新页头与表头新计数：真正的页变化由 pager_flush 生成 REDO_PAGE */
+    /* 先准备数据页新页头与表头新计数：脏页保留在缓冲池，先写 REDO_PAGE */
     db_header_t post = hdr;
     if (!reused)
     {
@@ -1330,7 +1330,7 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
     row_loc_t loc;
     loc.page = page;
     loc.slot = slot;
-    if (btree_insert(pg, &hdr, st->qid, loc) != 0 || pg->flush(pg) != 0)
+    if (btree_insert(pg, &hdr, st->qid, loc) != 0 || pg->log_dirty(pg) != 0)
     {
         fprintf(stderr, "插入成功但索引更新失败，请重建索引\n");
         pg->close(pg);

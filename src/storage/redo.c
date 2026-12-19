@@ -8,6 +8,7 @@
 
 #include "engine.h"
 #include "page.h"
+#include "pager.h"
 #include "redo.h"
 #include "undo.h"
 
@@ -391,6 +392,12 @@ static int scan_active_txn(const char *path, int *active_out)
 int redo_checkpoint(const char *db_path)
 {
     if (db_path == NULL || db_path[0] == '\0')
+    {
+        return 1;
+    }
+    /* CHECKPOINT 前先刷出该库全部脏页（WAL：先 REDO_PAGE 再写数据页），
+     * 否则压缩并截断 redo 会丢掉尚未落盘页的差异记录。 */
+    if (pager_flush_path(db_path) != 0)
     {
         return 1;
     }
