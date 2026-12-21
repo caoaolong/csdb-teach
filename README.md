@@ -175,19 +175,19 @@ page 0        40B 页头 + 40B 库头（CSDBD004 / version=4 / 表数 / 目录�
 
 - 页头 40B：页号、类型、层、条目数、prev/next、整页 FNV-1a 校验和、页级 `page_lsn`（最后一次写入该页的 redo LSN）。
 - 删除行打墓碑（`id <= 0`），槽位进空闲槽链；`insert` 优先复用空闲槽，再考虑新页。
-- 缓冲池（`bufpool.c`）：进程级共享 64 帧 CLOCK 缓存，所有 `pager` 句柄复用；页帧记录 `data / clean / dirty / txn_id / no_redo`。事务内单条语句只改缓存并写 `REDO_PAGE`（`pg->log_dirty`），不立即写数据页；脏页在淘汰、显式 `flush`、CHECKPOINT 或进程退出 `atexit` 时刷盘，写盘前保证对应 redo 已 `fsync`（WAL）。COMMIT 先补齐尚未写日志的脏页 redo，再写提交点；CHECKPOINT 先刷该库全部脏页再压缩日志；截断/原子替换文件时失效对应页帧。`pager` 的 `FILE*` 关闭 stdio 缓冲，避免与缓冲池刷盘句柄读到旧页。
-- Redo：`<库>.csdb-redo`，只记页级物理差异字节段（REDO_PAGE）与 TXN_BEGIN/COMMIT/ABORT、CHECKPOINT。数据页落盘前必须先追加 REDO_PAGE 并 `fsync`；LSN 是记录结束处的逻辑字节位置。CHECKPOINT 在无活动事务时压缩日志（重置 `base_lsn` 并截断到 32B 文件头）。
-- Undo：`<库>.csdb-undo`，只保存未提交事务的整页前像（同事务同页只记一次），页被修改前先落盘并 `fsync`；提交/回滚/检查点后清空，只保留 32B 文件头。
-- 事务模型：同一时刻只有一个活动事务。事务状态收在 `txn_t` 对象里，由调用方（服务端会话表）持有句柄；事务内每条语句只写脏页 redo 并留脏页在缓冲池，不逐语句刷数据页、也不打 CHECKPOINT；COMMIT/ROLLBACK 时统一刷盘并封口。`ROLLBACK` 用 undo 前像整页还原并截断事务新页；进程崩溃后启动时 `redo_recover` 重放已提交页变化、按 undo 还原未提交事务并补 ABORT/CHECKPOINT。
+- 缓冲池（`bufpool.c`）：进程级共享 64 帧 CLOCK 缓存，所有 `pager` 句柄复用；页帧记录 `data / clean / dirty / txn_id / no_redo`。事务内单条语句只改缓存并写 `REDO_PAGE`（`pg->log_dirty`），不立即写数据页；脏页在淘汰、显式 `flush`、CHECKPOINT 或进程退出 `atexit` 时刷盘，写盘前保证对应 redo 已 `fsync`（WAL）。截断/原子替换文件时失效对应页帧。`pager` 的 `FILE*` 关闭 stdio 缓冲，避免与缓冲池刷盘句柄读到旧页。
+- Redo：`<库>.csdb-redo`，只记页级物理差异字节段（REDO_PAGE）与 TXN_BEGIN/COMMIT/ABORT、CHECKPOINT。数据页落盘前必须先追加 REDO_PAGE 并 `fsync`；LSN 是记录结束处的逻辑字节位置。CHECKPOINT（`redo_checkpoint`）按每批 16 页分批刷该库全部脏页，追加 CHECKPOINT 记录；仅当全部脏页刷完、无活动事务时才压缩日志（重置 `base_lsn` 并截断到 32B 文件头）并清空 undo。`redo_maybe_checkpoint` 在脏页 ≥ 48 或 redo ≥ 1MB 且当前无活动事务时自动触发 CHECKPOINT。
+- Undo：`<库>.csdb-undo`，只保存未提交事务的整页前像（同事务同页只记一次），页被修改前先落盘并 `fsync`；提交/回滚/完整检查点后清空，只保留 32B 文件头。
+- 事务模型：同一时刻只有一个活动事务。事务状态收在 `txn_t` 对象里，由调用方（服务端会话表）持有句柄；事务内每条语句只写脏页 redo 并留脏页在缓冲池，不逐语句刷数据页、也不打 CHECKPOINT。COMMIT 只保证 redo 提交点落盘：先补齐尚未写日志的脏页 redo，再写 TXN_COMMIT，随后清空 undo（不再需要前像），数据页留待后续淘汰或 CHECKPOINT 刷盘；自动提交语句同样只写 redo，按阈值触发 `redo_maybe_checkpoint`。`ROLLBACK` 用 undo 前像整页还原、截断事务新页并做一次完整 CHECKPOINT；`CHECKPOINT` 需在事务外显式执行（`STMT_CHECKPOINT`）。进程崩溃后启动时 `redo_recover` 重放已提交页变化、按 undo 还原未提交事务并补 ABORT/CHECKPOINT。
 
 ## 测试
 
 ```powershell
-# 全链路回归：构建 + 小库导入 + 起服务 + SQL/GraphQL + fm 校验（215 例）
+# 全链路回归：构建 + 小库导入 + 起服务 + SQL/GraphQL + fm 校验（233 例）
 powershell -ExecutionPolicy Bypass -File scripts\regress.ps1 -Port 18093
 ```
 
-覆盖：范围查询与比较符、`LIKE`、`DISTINCT`、投影/排序/LIMIT、`AND/OR` 组合、聚合/GROUP BY/HAVING/聚合排序、事务保存点、缓冲池脏页延迟落盘与淘汰回滚、崩溃恢复、DDL（建表/删表/隔离/DESCRIBE）、CRUD、GraphQL 单表与多表、fm 元数据与下探、B+ 树借条与合并、页校验和损坏拒绝。
+覆盖：范围查询与比较符、`LIKE`、`DISTINCT`、投影/排序/LIMIT、`AND/OR` 组合、聚合/GROUP BY/HAVING/聚合排序、事务保存点、缓冲池脏页延迟落盘与淘汰回滚、COMMIT 不刷页（redo 重放/崩溃恢复）、自动提交延迟落盘与显式 `CHECKPOINT`、DDL（建表/删表/隔离/DESCRIBE）、CRUD、GraphQL 单表与多表、fm 元数据与下探、B+ 树借条与合并、页校验和损坏拒绝。
 
 工具自带单元测试：
 
@@ -221,7 +221,8 @@ powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 
 ## 版本
 
-- **v5.2-bufpool**（当前）：新增进程级缓冲池 `bufpool.c`（64 帧 CLOCK 缓存、页级 `data/clean/dirty`、按事务记录脏页归属），`pager_t` 句柄改为共享缓冲池视图；语句结束用 `log_dirty` 只写 `REDO_PAGE` 不刷数据页，脏页在淘汰/显式 flush/CHECKPOINT/退出时按 WAL（先 redo fsync 再写页）刷盘；回滚/保存点回滚同步还原缓存页，文件截断/替换失效页帧。补齐脏页延迟落盘、提交刷盘、缓冲池崩溃恢复与超过 64 页淘汰回滚测试，回归 193 → 215 例。
+- **v5.3-checkpoint-decouple**（当前）：COMMIT 与 CHECKPOINT 解耦。缓冲池新增 `dirty_count` / `flush_batch`（每批最多 16 页，先保 redo 再写页并 fsync），分页器暴露 `pager_dirty_count` / `pager_flush_path_batch`；`redo_checkpoint` 分批刷完所有脏页后仅在无活动事务且无剩余脏页时压缩 redo 并清空 undo，新增 `redo_maybe_checkpoint`（脏页 ≥ 48 或 redo ≥ 1MB 且无活动事务时自动触发）；`txn_commit` 只补齐 redo 并写提交点、清空 undo，不再强制刷数据页或压缩日志，自动提交语句（exec/schema）改走 `redo_maybe_checkpoint`；新增 SQL `CHECKPOINT` 语句（事务内拒绝）。回归 215 → 233 例。
+- **v5.2-bufpool**：新增进程级缓冲池 `bufpool.c`（64 帧 CLOCK 缓存、页级 `data/clean/dirty`、按事务记录脏页归属），`pager_t` 句柄改为共享缓冲池视图；语句结束用 `log_dirty` 只写 `REDO_PAGE` 不刷数据页，脏页在淘汰/显式 flush/CHECKPOINT/退出时按 WAL（先 redo fsync 再写页）刷盘；回滚/保存点回滚同步还原缓存页，文件截断/替换失效页帧。补齐脏页延迟落盘、提交刷盘、缓冲池崩溃恢复与超过 64 页淘汰回滚测试，回归 193 → 215 例。
 - **v5.1-savepoint**：事务对象 `txn_t` 增加 `savepoint / rollback_to / release_savepoint` 方法；`SAVEPOINT` 记录当时文件页数，此后首次改页时按保存点分别保存该页内存前像，`ROLLBACK TO` 整页还原并截断保存点后新增页；`RELEASE SAVEPOINT` 级联释放；提交/回滚/恢复时清理。回归 172 → 193 例。
 - **v5.0-redo-undo**：对齐 InnoDB 的 Redo/Undo 分离、页级 LSN、Checkpoint——页头扩为 40B 并加入 `page_lsn`；`redo.c` 记录页差异字节段，数据页落盘前先写 redo 并 fsync，无活动事务时 checkpoint 压缩日志；`undo.c` 只保存未提交事务整页前像；恢复时重放已提交 redo、按 undo 回滚未提交事务并截断新页；删除旧 `wal.c`。
 - **v4.7-schema**：支持带列定义的 `CREATE TABLE`（decimal/varchar/char/int/date、NOT NULL、DEFAULT）、`DROP TABLE IF EXISTS`、任意列数 `INSERT` 与 `NULL`（通用表按 schema 定长编码，另加 `SELECT *`/`DESCRIBE`/空闲槽复用/WAL 记录）；可正确执行 `tests/test.sql`；客户端新增 `-f/--file` 执行 SQL 文件。

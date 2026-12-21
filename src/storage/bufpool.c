@@ -253,6 +253,85 @@ static int pool_flush_path(bufpool_t *pool, const char *path)
     return rc;
 }
 
+static int pool_dirty_count(bufpool_t *pool, const char *path)
+{
+    if (pool == NULL || path == NULL)
+    {
+        return -1;
+    }
+    int n = 0;
+    for (int i = 0; i < BUFPOOL_FRAMES; i++)
+    {
+        bufpool_frame_t *fr = &pool->frames[i];
+        if (fr->in_use && fr->dirty && path_equal(fr->path, path))
+        {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* 分批刷出脏页：本次最多刷 max_pages 页，写前保证 REDO_PAGE 已落盘（WAL）。 */
+static int pool_flush_batch(bufpool_t *pool, const char *path, int max_pages,
+                            int *remaining_out)
+{
+    if (pool == NULL || path == NULL)
+    {
+        return -1;
+    }
+    if (max_pages <= 0)
+    {
+        max_pages = 1;
+    }
+    int total = pool_dirty_count(pool, path);
+    if (remaining_out != NULL)
+    {
+        *remaining_out = total;
+    }
+    if (total <= 0)
+    {
+        return 0;
+    }
+    FILE *fp = fopen(path, "r+b");
+    if (fp == NULL)
+    {
+        fprintf(stderr, "刷出数据页时打开文件失败: %s\n", path);
+        return -1;
+    }
+    int rc = 0;
+    int written = 0;
+    int remaining = total;
+    for (int i = 0; i < BUFPOOL_FRAMES && written < max_pages; i++)
+    {
+        bufpool_frame_t *fr = &pool->frames[i];
+        if (!fr->in_use || !fr->dirty || !path_equal(fr->path, path))
+        {
+            continue;
+        }
+        if (frame_log(pool, fr) != 0 || frame_write(fr, fp) != 0)
+        {
+            rc = -1;
+            break;
+        }
+        written++;
+        remaining--;
+    }
+    if (rc == 0 && written > 0 && (fflush(fp) != 0 || file_fsync(fp) != 0))
+    {
+        rc = -1;
+    }
+    fclose(fp);
+    if (rc == 0)
+    {
+        remaining = pool_dirty_count(pool, path);
+    }
+    if (remaining_out != NULL)
+    {
+        *remaining_out = remaining;
+    }
+    return rc;
+}
+
 static int pool_flush_all(bufpool_t *pool)
 {
     if (pool == NULL)
@@ -322,6 +401,8 @@ bufpool_t *bufpool_default(void)
         g_pool.log_frame = frame_log;
         g_pool.log_path = pool_log_path;
         g_pool.flush_path = pool_flush_path;
+        g_pool.dirty_count = pool_dirty_count;
+        g_pool.flush_batch = pool_flush_batch;
         g_pool.flush_all = pool_flush_all;
         g_pool.invalidate = pool_invalidate;
         g_pool.ready = 1;

@@ -38,6 +38,9 @@ typedef struct bufpool
     int (*log_frame)(struct bufpool *pool, bufpool_frame_t *fr);
     int (*log_path)(struct bufpool *pool, const char *path);
     int (*flush_path)(struct bufpool *pool, const char *path);
+    int (*dirty_count)(struct bufpool *pool, const char *path);
+    int (*flush_batch)(struct bufpool *pool, const char *path, int max_pages,
+                       int *remaining_out);
     int (*flush_all)(struct bufpool *pool);
     void (*invalidate)(struct bufpool *pool, const char *path, uint32_t keep_npage,
                        int truncate_only);

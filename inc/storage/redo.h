@@ -40,9 +40,14 @@ int redo_txn_begin(const char *db_path, uint32_t txn_id, uint32_t init_npage);
 int redo_txn_commit(const char *db_path, uint32_t txn_id);
 int redo_txn_abort(const char *db_path, uint32_t txn_id);
 
-/* 检查点：追加 CHECKPOINT 记录；无活动事务时压缩 redo（base_lsn=检查点 LSN，
- * 截断日志）并清空 undo 文件。调用方须保证此前数据页已刷盘 fsync。 */
+/* 检查点：分批刷出该库全部脏页（每批有限页数并按 WAL 先写 redo），
+ * 追加 CHECKPOINT 记录；无活动事务且无剩余脏页时压缩 redo
+ * （base_lsn=检查点 LSN，截断日志）并清空 undo 文件。 */
 int redo_checkpoint(const char *db_path);
+
+/* 阈值触发 checkpoint：脏页数或 redo 日志大小超过阈值且当前无活动事务时执行；
+ * COMMIT / 自动提交语句结束后调用，平时不刷数据页。成功/无需触发返回 0，失败 1。 */
+int redo_maybe_checkpoint(const char *db_path);
 
 /* 重建数据文件后重置两条日志（import 原子替换成功后调用） */
 int redo_reset_db(const char *db_path);

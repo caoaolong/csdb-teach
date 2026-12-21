@@ -1133,10 +1133,10 @@ int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
         return -2;
     }
     pg->close(pg);
-    /* 事务内不打 checkpoint：COMMIT/ROLLBACK 时统一封口 */
-    if (txn == NULL && redo_checkpoint(db_path) != 0)
+    /* 事务内不打 checkpoint；自动提交仅按阈值触发独立 checkpoint */
+    if (txn == NULL)
     {
-        return -2;
+        (void)redo_maybe_checkpoint(db_path);
     }
     return 0;
 }
@@ -1188,10 +1188,10 @@ int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st)
         return -2;
     }
     pg->close(pg);
-    /* 事务内不打 checkpoint：COMMIT/ROLLBACK 时统一封口 */
-    if (txn == NULL && redo_checkpoint(db_path) != 0)
+    /* 事务内不打 checkpoint；自动提交仅按阈值触发独立 checkpoint */
+    if (txn == NULL)
     {
-        return -2;
+        (void)redo_maybe_checkpoint(db_path);
     }
     return 0;
 }
@@ -1337,10 +1337,10 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
         return -2;
     }
     pg->close(pg);
-    /* 事务内不打 checkpoint：COMMIT/ROLLBACK 时统一封口 */
-    if (txn == NULL && redo_checkpoint(db_path) != 0)
+    /* 事务内不打 checkpoint；自动提交仅按阈值触发独立 checkpoint */
+    if (txn == NULL)
     {
-        return -2;
+        (void)redo_maybe_checkpoint(db_path);
     }
 
     if (out != NULL)

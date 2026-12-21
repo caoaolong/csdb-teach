@@ -69,6 +69,9 @@ int pager_log_dirty(pager_t *pg);
 /* 路径级操作：供 CHECKPOINT / 事务提交与截断使用（不依赖 pager 句柄） */
 int pager_log_path(const char *db_path);   /* 脏页写 REDO_PAGE，不写数据页 */
 int pager_flush_path(const char *db_path); /* 脏页写 REDO_PAGE + 写数据页并 fsync */
+int pager_dirty_count(const char *db_path);
+/* 每批最多刷 max_pages 个脏页；*remaining_out 返回剩余脏页数 */
+int pager_flush_path_batch(const char *db_path, int max_pages, int *remaining_out);
 
 /* 确保文件至少有 page_count 页（不足则扩零页） */
 int pager_ensure(pager_t *pg, uint32_t page_count);

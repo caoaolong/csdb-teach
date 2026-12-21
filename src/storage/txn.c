@@ -482,8 +482,11 @@ int txn_commit(txn_t *t)
         fprintf(stderr, "COMMIT 日志写入失败，事务仍处于活动状态\n");
         return -1;
     }
-    /* 无活动事务：写 CHECKPOINT、压缩 redo 并清空 undo */
-    (void)redo_checkpoint(t->path);
+    /* COMMIT 只保证 redo 提交点持久化，不强制刷数据页；
+     * 已提交事务不再需要 undo，先清空 undo 文件（崩溃恢复只回滚未提交事务）。 */
+    (void)undo_reset(t->path);
+    /* 脏页数 / redo 日志超过阈值时才触发独立 checkpoint（否则脏页留在缓冲池） */
+    (void)redo_maybe_checkpoint(t->path);
 
     savepoints_clear(t);
     undo_clear(t);

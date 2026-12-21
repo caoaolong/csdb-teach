@@ -23,7 +23,8 @@ typedef enum
     STMT_ROLLBACK,
     STMT_SAVEPOINT,
     STMT_ROLLBACK_TO,
-    STMT_RELEASE_SAVEPOINT
+    STMT_RELEASE_SAVEPOINT,
+    STMT_CHECKPOINT
 } stmt_type_t;
 
 /* 过滤比较符（非 id 列 WHERE 用） */

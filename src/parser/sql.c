@@ -1502,12 +1502,18 @@ static int sql_parser_parse(sql_parser_t *parser)
     /* 事务/保存点相关 */
     else if (kw_is(lx->text, "begin") || kw_is(lx->text, "commit") ||
              kw_is(lx->text, "rollback") || kw_is(lx->text, "start") ||
-             kw_is(lx->text, "savepoint") || kw_is(lx->text, "release"))
+             kw_is(lx->text, "savepoint") || kw_is(lx->text, "release") ||
+             kw_is(lx->text, "checkpoint"))
     {
         char first[16];
         snprintf(first, sizeof(first), "%.15s", lx->text);
         lex_next(lx);
-        if (kw_is(first, "savepoint"))
+        if (kw_is(first, "checkpoint"))
+        {
+            out->type = STMT_CHECKPOINT;
+            rc = 0;
+        }
+        else if (kw_is(first, "savepoint"))
         {
             if (lx->kind != T_IDENT)
             {
@@ -1589,7 +1595,7 @@ static int sql_parser_parse(sql_parser_t *parser)
     }
     else
     {
-        fprintf(stderr, "SQL 错误：只支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/DESCRIBE/BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE\n");
+        fprintf(stderr, "SQL 错误：只支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/DESCRIBE/BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE/CHECKPOINT\n");
         return 1;
     }
     if (rc != 0)

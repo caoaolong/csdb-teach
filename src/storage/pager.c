@@ -372,6 +372,27 @@ int pager_flush_path(const char *db_path)
     return pool->flush_path(pool, db_path);
 }
 
+int pager_dirty_count(const char *db_path)
+{
+    if (db_path == NULL || db_path[0] == '\0')
+    {
+        return 0;
+    }
+    bufpool_t *pool = bufpool_default();
+    int n = pool->dirty_count(pool, db_path);
+    return n > 0 ? n : 0;
+}
+
+int pager_flush_path_batch(const char *db_path, int max_pages, int *remaining_out)
+{
+    if (db_path == NULL || db_path[0] == '\0')
+    {
+        return -1;
+    }
+    bufpool_t *pool = bufpool_default();
+    return pool->flush_batch(pool, db_path, max_pages, remaining_out);
+}
+
 int pager_read(pager_t *pg, int64_t off, void *buf, size_t len)
 {
     if (pg == NULL || buf == NULL || len == 0 || off < 0)

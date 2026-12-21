@@ -1050,7 +1050,23 @@ static char *server_exec_sql(server_t *server, const char *sql,
     memset(&st, 0, sizeof(st));
     if (sql_parse(sql, &st) != 0)
     {
-        return json_err("SQL 解析失败（支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/DESCRIBE/BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE）");
+        return json_err("SQL 解析失败（支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/DESCRIBE/BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE/CHECKPOINT）");
+    }
+
+    /* 显式 CHECKPOINT：刷脏页、写检查点并在无活动事务时压缩 redo */
+    if (st.type == STMT_CHECKPOINT)
+    {
+        if (sess->txn != NULL)
+        {
+            return json_err("事务内不支持 CHECKPOINT，请先 COMMIT 或 ROLLBACK");
+        }
+        rows_t r;
+        memset(&r, 0, sizeof(r));
+        if (redo_checkpoint(db_path) != 0)
+        {
+            return json_err("检查点失败（刷脏页或压缩 redo 日志出错）");
+        }
+        return json_ok(&r, "检查点已完成");
     }
 
     /* 事务控制语句：句柄保存在当前会话槽里 */

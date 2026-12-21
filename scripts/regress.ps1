@@ -463,6 +463,8 @@ try {
     Assert-Case 'gql-mt-drop' (Post-Json '/sql' $f) '"ok":1'
 
     # fm 只读复核（元数据 + 下探命中）
+    $f = Write-Case 'small-ckpt.json' '{"sql":"CHECKPOINT"}'
+    Post-Json '/sql' $f | Out-Null
     $meta = node (Join-Path $root 'tools\csdb-fm\dist\cli.js') --meta $db | Out-String
     Assert-Case 'fm-meta' $meta 'CSDBTBL1'
     $lookup = node (Join-Path $root 'tools\csdb-fm\dist\cli.js') --lookup 2 $db | Out-String
@@ -500,6 +502,8 @@ try {
     Assert-Case 'borrow-deleted-gone' (Post-Json '/sql' $f) '"ok":0'
     $f = Write-Case 'b257.json' '{"sql":"SELECT * FROM students WHERE id = 257"}'
     Assert-Case 'borrow-borrowed-row' (Post-Json '/sql' $f) '"count":1'
+    $f = Write-Case 'mid-ckpt.json' '{"sql":"CHECKPOINT"}'
+    Assert-Case 'borrow-checkpoint' (Post-Json '/sql' $f) '"ok":1'
     $midMeta = node (Join-Path $root 'tools\csdb-fm\dist\cli.js') --meta $midDb | Out-String
     Assert-Case 'borrow-leaf-count' $midMeta 'index-leaf=3'
 
@@ -535,6 +539,8 @@ try {
     Assert-Case 'merge-survivor' (Post-Json '/sql' $f) '"count":1'
     $f = Write-Case 'm255.json' '{"sql":"SELECT * FROM students WHERE id = 255"}'
     Assert-Case 'merge-deleted-gone' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'big-ckpt.json' '{"sql":"CHECKPOINT"}'
+    Assert-Case 'merge-checkpoint' (Post-Json '/sql' $f) '"ok":1'
     $bigMeta = node (Join-Path $root 'tools\csdb-fm\dist\cli.js') --meta $bigDb | Out-String
     Assert-Case 'merge-leaf-count' $bigMeta 'index-leaf=1'
     $bigLookup = node (Join-Path $root 'tools\csdb-fm\dist\cli.js') --lookup 300 $bigDb | Out-String
@@ -606,15 +612,23 @@ try {
     Assert-Case 'v5-checkpoint-active-undo-kept' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
     Assert-Case 'v5-checkpoint-active-base-unchanged' ("base=$(Read-U64LE $v5redo 16)|") "base=$v5base0|"
 
-    # (2) COMMIT：日志压缩回 32B，下一次 base_lsn 单调递增
+    # (2) COMMIT：只落 redo 提交点（不刷数据页，不压缩 redo），undo 清空；
+    #     显式 CHECKPOINT 后才刷脏页、压缩 redo 并推进 base_lsn
     $f = Write-Case 'v5-c1.json' '{"sql":"COMMIT","session":"v5a"}'
     Assert-Case 'v5-commit-a' (Post-Json '/sql' $f) '"ok":1'
-    Assert-Case 'v5-commit-redo-header-only' "len=$(Log-Len $v5redo)|" 'len=32|'
+    $len = Log-Len $v5redo
+    Assert-Case 'v5-commit-redo-kept' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
     Assert-Case 'v5-commit-undo-header-only' "len=$(Log-Len $v5undo)|" 'len=32|'
     $v5base1 = Read-U64LE $v5redo 16
-    Assert-Case 'v5-commit-base-monotonic' ("gt=" + ($v5base1 -gt $v5base0) + "|") 'gt=True|'
+    Assert-Case 'v5-commit-base-waits-checkpoint' ("eq=" + ($v5base1 -eq $v5base0) + "|") 'eq=True|'
     $f = Write-Case 'v5-q1.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
     Assert-Case 'v5-commit-visible' (Post-Json '/sql' $f) '"rows":["1,95"]'
+    $f = Write-Case 'v5-ckpt.json' '{"sql":"CHECKPOINT"}'
+    Assert-Case 'v5-explicit-checkpoint' (Post-Json '/sql' $f) '"ok":1'
+    Assert-Case 'v5-checkpoint-redo-header-only' "len=$(Log-Len $v5redo)|" 'len=32|'
+    Assert-Case 'v5-checkpoint-undo-header-only' "len=$(Log-Len $v5undo)|" 'len=32|'
+    $v5base2 = Read-U64LE $v5redo 16
+    Assert-Case 'v5-checkpoint-base-monotonic' ("gt=" + ($v5base2 -gt $v5base1) + "|") 'gt=True|'
 
     # (3) ROLLBACK：undo 还原并截断，日志同样压缩且 base_lsn 继续递增
     $f = Write-Case 'v5-b2.json' '{"sql":"BEGIN","session":"v5a"}'
@@ -625,40 +639,36 @@ try {
     Assert-Case 'v5-rollback-a' (Post-Json '/sql' $f) '"ok":1'
     Assert-Case 'v5-rollback-redo-header-only' "len=$(Log-Len $v5redo)|" 'len=32|'
     Assert-Case 'v5-rollback-undo-header-only' "len=$(Log-Len $v5undo)|" 'len=32|'
-    $v5base2 = Read-U64LE $v5redo 16
-    Assert-Case 'v5-rollback-base-monotonic' ("gt=" + ($v5base2 -gt $v5base1) + "|") 'gt=True|'
+    $v5base3 = Read-U64LE $v5redo 16
+    Assert-Case 'v5-rollback-base-monotonic' ("gt=" + ($v5base3 -gt $v5base2) + "|") 'gt=True|'
     $f = Write-Case 'v5-q2.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
     Assert-Case 'v5-rollback-value-restored' (Post-Json '/sql' $f) '"rows":["1,95"]'
 
     # (4) 已提交事务的 redo 重放：
-    #     把 redo 的压缩临时路径占成目录，让 COMMIT 后的 checkpoint 压缩失败（COMMIT 仍成功），
-    #     再强杀服务并把数据页回退成事务前镜像（模拟页丢失/撕裂），重启应靠 redo 差异段恢复出 58。
+    #     COMMIT 不刷数据页也不压缩 redo；强杀服务并把数据页回退成事务前镜像（模拟页丢失/撕裂），
+    #     重启应靠 redo 差异段恢复出 58。
     $snapDb = Join-Path $tmp 'v5-before-txn.csdb'
     Copy-Item -LiteralPath $v5db -Destination $snapDb -Force
-    $redoBlock = "$v5redo.tmp"
-    New-Item -ItemType Directory -Path $redoBlock -Force | Out-Null
     $f = Write-Case 'v5-b3.json' '{"sql":"BEGIN","session":"v5a"}'
     Post-Json '/sql' $f | Out-Null
     $f = Write-Case 'v5-u4.json' '{"sql":"UPDATE students SET score = 58 WHERE id = 1","session":"v5a"}'
     Post-Json '/sql' $f | Out-Null
     $f = Write-Case 'v5-c2.json' '{"sql":"COMMIT","session":"v5a"}'
-    Assert-Case 'v5-commit-with-broken-checkpoint' (Post-Json '/sql' $f) '"ok":1'
+    Assert-Case 'v5-commit-dirty-ok' (Post-Json '/sql' $f) '"ok":1'
     $len = Log-Len $v5redo
     Assert-Case 'v5-uncheckpointed-redo-kept' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
-    $len = Log-Len $v5undo
-    Assert-Case 'v5-uncheckpointed-undo-not-cleared' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
+    Assert-Case 'v5-commit-undo-cleared' "len=$(Log-Len $v5undo)|" 'len=32|'
     Stop-Process -Id $proc.Id -Force
     Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
     $proc = $null
-    Remove-Item -LiteralPath $redoBlock -Recurse -Force
     Copy-Item -LiteralPath $snapDb -Destination $v5db -Force
     Start-HealthyServe $v5db
     $f = Write-Case 'v5-q3.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
     Assert-Case 'v5-redo-replay-committed' (Post-Json '/sql' $f) '"rows":["1,58"]'
     Assert-Case 'v5-recover-redo-header-only' "len=$(Log-Len $v5redo)|" 'len=32|'
     Assert-Case 'v5-recover-undo-header-only' "len=$(Log-Len $v5undo)|" 'len=32|'
-    $v5base3 = Read-U64LE $v5redo 16
-    Assert-Case 'v5-recover-base-monotonic' ("gt=" + ($v5base3 -gt $v5base2) + "|") 'gt=True|'
+    $v5base4 = Read-U64LE $v5redo 16
+    Assert-Case 'v5-recover-base-monotonic' ("gt=" + ($v5base4 -gt $v5base3) + "|") 'gt=True|'
 
     # (5) 恢复重入：未提交事务已落盘页变更 + undo 前像齐全，但数据页先被还原（模拟恢复在
     #     还原/截断完成后、补 ABORT 前再次崩溃）；重启后仍应回滚到 58，并封口清空日志。
@@ -794,7 +804,7 @@ try {
     $f = Write-Case 'bp-q90.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
     Assert-Case 'bp-rollback-restores-buffer' (Post-Json '/sql' $f) '"rows":["1,90"]'
     Assert-Case 'bp-rollback-redo-header' "len=$(Log-Len $bpredo)|" 'len=32|'
-    # 再次事务修改并提交：提交前数据页仍不落盘，提交后 CHECKPOINT 刷脏页并压缩日志
+    # 再次事务修改并提交：COMMIT 只落 redo，不刷数据页、不压缩 redo；undo 清空
     $bpHashRb = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
     $f = Write-Case 'bp-b2.json' '{"sql":"BEGIN","session":"bp1"}'
     Post-Json '/sql' $f | Out-Null
@@ -805,26 +815,59 @@ try {
     $f = Write-Case 'bp-c.json' '{"sql":"COMMIT","session":"bp1"}'
     Assert-Case 'bp-commit' (Post-Json '/sql' $f) '"ok":1'
     $bpHashCommitted = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
-    Assert-Case 'bp-commit-flushes-page' ("changed=" + ($bpHashCommitted -ne $bpHashDirty) + "|") 'changed=True|'
-    Assert-Case 'bp-commit-redo-header' "len=$(Log-Len $bpredo)|" 'len=32|'
-    Assert-Case 'bp-commit-undo-header' "len=$(Log-Len $bpundo)|" 'len=32|'
+    Assert-Case 'bp-commit-keeps-dirty-page' ("same=" + ($bpHashCommitted -eq $bpHashDirty) + "|") 'same=True|'
+    $len = Log-Len $bpredo
+    Assert-Case 'bp-commit-redo-kept' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
+    Assert-Case 'bp-commit-undo-cleared' "len=$(Log-Len $bpundo)|" 'len=32|'
     $f = Write-Case 'bp-q88.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
     Assert-Case 'bp-commit-visible' (Post-Json '/sql' $f) '"rows":["1,88"]'
-    # 脏页尚未落盘时强杀：重启后未提交事务按 redo/undo 回滚到已提交的 88
-    $f = Write-Case 'bp-b3.json' '{"sql":"BEGIN","session":"bp1"}'
-    Post-Json '/sql' $f | Out-Null
-    $f = Write-Case 'bp-u11.json' '{"sql":"UPDATE students SET score = 11 WHERE id = 1","session":"bp1"}'
-    Post-Json '/sql' $f | Out-Null
-    $bpHashCrash = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
-    Assert-Case 'bp-uncommitted-dirty-in-pool' ("same=" + ($bpHashCrash -eq $bpHashCommitted) + "|") 'same=True|'
+    # COMMIT 后数据页仍未刷盘即强杀：重启靠 redo 重放已提交差异恢复到 88
     Stop-Process -Id $proc.Id -Force
     Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
     $proc = $null
     Start-HealthyServe $bpdb
     $f = Write-Case 'bp-q88b.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
-    Assert-Case 'bp-crash-dirty-undone' (Post-Json '/sql' $f) '"rows":["1,88"]'
+    Assert-Case 'bp-committed-redo-replayed' (Post-Json '/sql' $f) '"rows":["1,88"]'
+    Assert-Case 'bp-commit-recover-redo-header' "len=$(Log-Len $bpredo)|" 'len=32|'
+    Assert-Case 'bp-commit-recover-undo-header' "len=$(Log-Len $bpundo)|" 'len=32|'
+    # 自动提交语句同样只写 redo 不刷页；显式 CHECKPOINT 才刷脏页并压缩日志
+    $bpHashBeforeAuto = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
+    $f = Write-Case 'bp-autocommit.json' '{"sql":"UPDATE students SET score = 79 WHERE id = 1"}'
+    Assert-Case 'bp-autocommit' (Post-Json '/sql' $f) '"ok":1'
+    $bpHashAfterAuto = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
+    Assert-Case 'bp-autocommit-not-flushed' ("same=" + ($bpHashAfterAuto -eq $bpHashBeforeAuto) + "|") 'same=True|'
+    $len = Log-Len $bpredo
+    Assert-Case 'bp-autocommit-redo-logged' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
+    $f = Write-Case 'bp-q79.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'bp-autocommit-visible' (Post-Json '/sql' $f) '"rows":["1,79"]'
+    $f = Write-Case 'bp-ckpt.json' '{"sql":"CHECKPOINT"}'
+    Assert-Case 'bp-explicit-checkpoint' (Post-Json '/sql' $f) '"ok":1'
+    $bpHashAfterCkpt = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
+    Assert-Case 'bp-checkpoint-flushes-page' ("changed=" + ($bpHashAfterCkpt -ne $bpHashAfterAuto) + "|") 'changed=True|'
+    Assert-Case 'bp-checkpoint-redo-header' "len=$(Log-Len $bpredo)|" 'len=32|'
+    Assert-Case 'bp-checkpoint-undo-header' "len=$(Log-Len $bpundo)|" 'len=32|'
+    # 脏页尚未落盘时强杀：重启后未提交事务按 redo/undo 回滚到已提交并 checkpoint 的 79
+    $f = Write-Case 'bp-b3.json' '{"sql":"BEGIN","session":"bp1"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'bp-u11.json' '{"sql":"UPDATE students SET score = 11 WHERE id = 1","session":"bp1"}'
+    Post-Json '/sql' $f | Out-Null
+    $bpHashCrash = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
+    Assert-Case 'bp-uncommitted-dirty-in-pool' ("same=" + ($bpHashCrash -eq $bpHashAfterCkpt) + "|") 'same=True|'
+    Stop-Process -Id $proc.Id -Force
+    Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
+    $proc = $null
+    Start-HealthyServe $bpdb
+    $f = Write-Case 'bp-q79b.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'bp-crash-dirty-undone' (Post-Json '/sql' $f) '"rows":["1,79"]'
     Assert-Case 'bp-recover-redo-header' "len=$(Log-Len $bpredo)|" 'len=32|'
     Assert-Case 'bp-recover-undo-header' "len=$(Log-Len $bpundo)|" 'len=32|'
+    # 事务内 CHECKPOINT 应被拒绝
+    $f = Write-Case 'bp-b4.json' '{"sql":"BEGIN","session":"bp1"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'bp-ckpt-in-txn.json' '{"sql":"CHECKPOINT","session":"bp1"}'
+    Assert-Case 'bp-checkpoint-in-txn-rejected' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'bp-rb-end.json' '{"sql":"ROLLBACK","session":"bp1"}'
+    Post-Json '/sql' $f | Out-Null
 
     # (8) 缓冲池淘汰：事务内修改超过 64 个不同页，触发 CLOCK 淘汰脏页（按 WAL 先写 redo 再写数据页）；
     #     回滚后仍应读到全部原数据

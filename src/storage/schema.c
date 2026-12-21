@@ -631,9 +631,9 @@ int genrow_insert(const char *db_path, uint32_t txn_id, pager_t *pg, db_header_t
     {
         return -1;
     }
-    if (txn_id == 0 && redo_checkpoint(db_path) != 0)
+    if (txn_id == 0)
     {
-        return -2;
+        (void)redo_maybe_checkpoint(db_path);
     }
 
     if (out != NULL)

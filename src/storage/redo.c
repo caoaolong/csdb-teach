@@ -389,17 +389,44 @@ static int scan_active_txn(const char *path, int *active_out)
     return 0;
 }
 
+#define REDO_CHECKPOINT_BATCH 16
+#define REDO_CHECKPOINT_DIRTY_HIGH 48
+#define REDO_CHECKPOINT_LOG_HIGH (1024LL * 1024LL)
+
+static long long redo_file_size(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL)
+    {
+        return 0;
+    }
+    long long sz = -1;
+    if (fseeko(fp, 0, SEEK_END) == 0)
+    {
+        sz = (long long)ftello(fp);
+    }
+    fclose(fp);
+    return sz < 0 ? 0 : sz;
+}
+
 int redo_checkpoint(const char *db_path)
 {
     if (db_path == NULL || db_path[0] == '\0')
     {
         return 1;
     }
-    /* CHECKPOINT 前先刷出该库全部脏页（WAL：先 REDO_PAGE 再写数据页），
-     * 否则压缩并截断 redo 会丢掉尚未落盘页的差异记录。 */
-    if (pager_flush_path(db_path) != 0)
+    /* 分批刷出该库全部脏页；每批 write_page 前其 REDO_PAGE 已 fsync（WAL） */
+    int remaining = 0;
+    for (;;)
     {
-        return 1;
+        if (pager_flush_path_batch(db_path, REDO_CHECKPOINT_BATCH, &remaining) != 0)
+        {
+            return 1;
+        }
+        if (remaining <= 0)
+        {
+            break;
+        }
     }
     char path[PATH_CAP];
     FILE *fp = NULL;
@@ -443,6 +470,11 @@ int redo_checkpoint(const char *db_path)
         /* 有活动事务：只留检查点记录，不压缩也不清 undo */
         return 0;
     }
+    if (pager_dirty_count(db_path) > 0)
+    {
+        /* 仍有未刷出脏页：保留 redo 差异链，不能截断日志 */
+        return 0;
+    }
 
     /* 压缩：新文件头 base_lsn = 检查点 LSN，截断到 32B；写临时文件原子替换 */
     char tmp[PATH_CAP + 8];
@@ -470,6 +502,28 @@ int redo_checkpoint(const char *db_path)
         return 1;
     }
     return undo_reset(db_path);
+}
+
+int redo_maybe_checkpoint(const char *db_path)
+{
+    if (db_path == NULL || db_path[0] == '\0')
+    {
+        return 1;
+    }
+    int dirty = pager_dirty_count(db_path);
+    char path[PATH_CAP];
+    derive_redo_path(db_path, path, sizeof(path));
+    long long rsz = redo_file_size(path);
+    if (dirty < REDO_CHECKPOINT_DIRTY_HIGH && rsz < REDO_CHECKPOINT_LOG_HIGH)
+    {
+        return 0; /* 未到阈值：COMMIT/自动提交不刷数据页 */
+    }
+    int active = 0;
+    if (scan_active_txn(path, &active) == 0 && active)
+    {
+        return 0; /* 有活动事务时不做会刷全库脏页的 checkpoint */
+    }
+    return redo_checkpoint(db_path);
 }
 
 int redo_reset_db(const char *db_path)
