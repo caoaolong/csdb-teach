@@ -24,6 +24,25 @@ function Post-Json([string]$path, [string]$file) {
     return (curl.exe -s -X POST "http://127.0.0.1:$Port$path" -H "Content-Type: application/json" -d "@$file")
 }
 
+function Start-BgJson([string]$path, [string]$file, [string]$outFile) {
+    $cargs = "-s -o `"$outFile`" -X POST `"http://127.0.0.1:$Port$path`" -H `"Content-Type: application/json`" -d `"@$file`""
+    return (Start-Process -FilePath 'curl.exe' -ArgumentList $cargs -PassThru -WindowStyle Hidden)
+}
+
+function Wait-BgJson($p, [string]$outFile, [int]$timeoutMs = 5000) {
+    if (-not $p.WaitForExit($timeoutMs)) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+        throw "后台请求超时: $outFile"
+    }
+    $seen = $false
+    for ($i = 0; $i -lt 50; $i++) {
+        if (Test-Path -LiteralPath $outFile) { $seen = $true; break }
+        Start-Sleep -Milliseconds 20
+    }
+    if (-not $seen) { return '' }
+    return (Get-Content -LiteralPath $outFile -Raw)
+}
+
 function Write-Case([string]$name, [string]$body) {
     $p = Join-Path $tmp $name
     Set-Content -Path $p -Value $body -Encoding Ascii
@@ -981,6 +1000,82 @@ try {
     Assert-Case 'cc-crash-undoes-active-txn-only' (Post-Json '/sql' $f) '"rows":["150,60"]'
     Assert-Case 'cc-recover-redo-header' "len=$(Log-Len $credo)|" 'len=32|'
     Assert-Case 'cc-recover-undo-header' "len=$(Log-Len $cundo)|" 'len=32|'
+
+    # (10) 多线程并发与真实等锁 / 死锁检测
+    #     - 请求 A 持锁未提交，请求 B 同页写入进入等待；等待期间其它会话查询不被阻塞
+    #     - A COMMIT 释放锁并广播唤醒 B，B 无需重试即成功
+    #     - 两事务按相反顺序锁两页形成等待环：后到者立即被判为死锁牺牲者并回滚，
+    #       先到者的等待随即被唤醒成功
+    $ccsv2 = Join-Path $tmp 'concurrency2.csv'
+    Set-Content -Path $ccsv2 -Value $clines -Encoding Ascii
+    $cdb2 = Join-Path $tmp 'concurrency2.csdb'
+    & $exe $ccsv2 import $cdb2 | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'concurrency2 导入失败' }
+    Start-HealthyServe $cdb2
+    $f = Write-Case 'mt-ba.json' '{"sql":"BEGIN","session":"mtA"}'
+    Assert-Case 'mt-begin-a' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'mt-bb.json' '{"sql":"BEGIN","session":"mtB"}'
+    Assert-Case 'mt-begin-b' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'mt-ua1.json' '{"sql":"UPDATE students SET score = 41 WHERE id = 1","session":"mtA"}'
+    Assert-Case 'mt-a-locks-page' (Post-Json '/sql' $f) '"ok":1'
+    $fb = Write-Case 'mt-ub1.json' '{"sql":"UPDATE students SET score = 42 WHERE id = 1","session":"mtB"}'
+    $outB = Join-Path $tmp 'mt-ub1.resp'
+    $pB = Start-BgJson '/sql' $fb $outB
+    Start-Sleep -Milliseconds 180
+    # B 正在等锁时，另一个会话查询其它页应立即返回，不被 B 的等锁阻塞
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $f = Write-Case 'mt-q-other.json' '{"sql":"SELECT id,score FROM students WHERE id = 150","session":"mtC"}'
+    $ro = Post-Json '/sql' $f
+    $sw.Stop()
+    Assert-Case 'mt-other-session-not-blocked' $ro '"rows":["150,60"]'
+    if ($sw.ElapsedMilliseconds -ge 500) { throw "等待锁期间其它会话查询过慢: $($sw.ElapsedMilliseconds)ms" }
+    $f = Write-Case 'mt-ca.json' '{"sql":"COMMIT","session":"mtA"}'
+    Assert-Case 'mt-commit-a' (Post-Json '/sql' $f) '"ok":1'
+    $rB = Wait-BgJson $pB $outB 3000
+    Assert-Case 'mt-waiter-woken-and-updated' $rB '"ok":1'
+    $f = Write-Case 'mt-cb.json' '{"sql":"COMMIT","session":"mtB"}'
+    Assert-Case 'mt-commit-b' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'mt-q1.json' '{"sql":"SELECT id,score FROM students WHERE id = 1","session":"mtC"}'
+    Assert-Case 'mt-waiter-result-visible' (Post-Json '/sql' $f) '"rows":["1,42"]'
+    # 死锁：dA 持 id1 等 id150；dB 持 id150 再要 id1
+    $f = Write-Case 'dl-ba.json' '{"sql":"BEGIN","session":"dA"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'dl-bb.json' '{"sql":"BEGIN","session":"dB"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'dl-ua1.json' '{"sql":"UPDATE students SET score = 51 WHERE id = 1","session":"dA"}'
+    Assert-Case 'dl-a-locks-id1' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'dl-ub1.json' '{"sql":"UPDATE students SET score = 52 WHERE id = 150","session":"dB"}'
+    Assert-Case 'dl-b-locks-id150' (Post-Json '/sql' $f) '"ok":1'
+    $fa = Write-Case 'dl-ua2.json' '{"sql":"UPDATE students SET score = 53 WHERE id = 150","session":"dA"}'
+    $outA = Join-Path $tmp 'dl-ua2.resp'
+    $pA = Start-BgJson '/sql' $fa $outA
+    Start-Sleep -Milliseconds 180
+    $f = Write-Case 'dl-ub2.json' '{"sql":"UPDATE students SET score = 54 WHERE id = 1","session":"dB"}'
+    $rb = Post-Json '/sql' $f
+    Assert-Case 'dl-deadlock-detected' $rb '检测到死锁'
+    $rA = Wait-BgJson $pA $outA 3000
+    Assert-Case 'dl-waiter-survives-and-succeeds' $rA '"ok":1'
+    $f = Write-Case 'dl-b-commit.json' '{"sql":"COMMIT","session":"dB"}'
+    Assert-Case 'dl-victim-txn-rolled-back' (Post-Json '/sql' $f) '没有活动事务'
+    $f = Write-Case 'dl-a-commit.json' '{"sql":"COMMIT","session":"dA"}'
+    Assert-Case 'dl-winner-commit' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'dl-q1.json' '{"sql":"SELECT id,score FROM students WHERE id = 1","session":"mtC"}'
+    Assert-Case 'dl-id1-restored-by-victim-no-lost' (Post-Json '/sql' $f) '"rows":["1,51"]'
+    $f = Write-Case 'dl-q150.json' '{"sql":"SELECT id,score FROM students WHERE id = 150","session":"mtC"}'
+    Assert-Case 'dl-id150-winner-updated' (Post-Json '/sql' $f) '"rows":["150,53"]'
+    # 超时语义保留：持锁事务不提交时，等待者约 1s 后超时
+    $f = Write-Case 'wt-b1.json' '{"sql":"BEGIN","session":"t1"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'wt-u1.json' '{"sql":"UPDATE students SET score = 61 WHERE id = 1","session":"t1"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'wt-b2.json' '{"sql":"BEGIN","session":"t2"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'wt-u2.json' '{"sql":"UPDATE students SET score = 62 WHERE id = 1","session":"t2"}'
+    Assert-Case 'mt-wait-timeout-still-works' (Post-Json '/sql' $f) '锁等待超时'
+    $f = Write-Case 'wt-c1.json' '{"sql":"COMMIT","session":"t1"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'wt-c2.json' '{"sql":"COMMIT","session":"t2"}'
+    Assert-Case 'mt-timeout-victim-rolled-back' (Post-Json '/sql' $f) '没有活动事务'
 
     Write-Host ""
     Write-Host "REGRESS PASS ($passed cases)"

@@ -88,6 +88,7 @@ pager_t *pager_open_txn(const char *path, int writable, txn_t *txn)
     setvbuf(pg->fp, NULL, _IONBF, 0);
     pg->writable = writable ? 1 : 0;
     pg->txn = txn;
+    pg->lock_owner = lock_mgr_default()->new_owner(lock_mgr_default());
     pg->pool = bufpool_default();
     snprintf(pg->path, sizeof(pg->path), "%s", path);
     if (refresh_npage(pg) != 0 || pg->npage < 1)
@@ -117,6 +118,7 @@ pager_t *pager_create(const char *path)
     }
     setvbuf(pg->fp, NULL, _IONBF, 0);
     pg->writable = 1;
+    pg->lock_owner = lock_mgr_default()->new_owner(lock_mgr_default());
     pg->pool = bufpool_default();
     snprintf(pg->path, sizeof(pg->path), "%s", path);
     unsigned char zero[PAGE_SIZE];
@@ -142,12 +144,16 @@ void pager_disable_redo(pager_t *pg)
 
 static uint32_t pager_lock_owner(const pager_t *pg)
 {
-    if (pg != NULL && pg->txn != NULL && pg->txn->is_active != NULL &&
+    if (pg == NULL)
+    {
+        return 0;
+    }
+    if (pg->txn != NULL && pg->txn->is_active != NULL &&
         pg->txn->is_active(pg->txn))
     {
         return pg->txn->get_id(pg->txn);
     }
-    return 0; /* 自动提交 / DDL / import：语句结束（pager_close）释放 */
+    return pg->lock_owner; /* 自动提交 / DDL：本 pager 句柄独有的临时 owner */
 }
 
 static int pager_lock_page(pager_t *pg, uint32_t page_no, int mode)
@@ -173,12 +179,13 @@ void pager_close(pager_t *pg)
     {
         return;
     }
-    /* 非事务句柄（owner=0）在语句结束时释放它请求的临时页锁；
+    /* 非事务句柄使用唯一临时 owner，语句结束时只释放本句柄请求的页锁；
      * 事务句柄的锁由 COMMIT/ROLLBACK 统一释放（严格 2PL）。 */
-    if (!pg->no_lock && pager_lock_owner(pg) == 0)
+    if (!pg->no_lock && pg->lock_owner != 0 &&
+        pager_lock_owner(pg) == pg->lock_owner)
     {
         lock_mgr_t *lm = lock_mgr_default();
-        lm->release_owner_path(lm, 0, pg->path);
+        lm->release_owner_path(lm, pg->lock_owner, pg->path);
     }
     /* 只释放句柄：脏页留在共享缓冲池中，由淘汰 / CHECKPOINT / 显式 flush 刷盘 */
     fclose(pg->fp);
@@ -331,10 +338,17 @@ int pager_get(pager_t *pg, uint32_t page_no, unsigned char **page_out)
         fr->txn_id = 0;
         memcpy(fr->clean, fr->data, PAGE_SIZE);
     }
-    if (page_needs_read_lock(page_hdr(fr->data)->page_type) &&
-        pager_lock_page(pg, page_no, LOCK_SHARED) != 0)
+    int need_lock = page_needs_read_lock(page_hdr(fr->data)->page_type);
+    if (need_lock)
     {
-        return -1;
+        /* 等锁期间会临时让出存储闸门；pinned 防止该帧被其它线程淘汰 */
+        fr->pinned++;
+        int lrc = pager_lock_page(pg, page_no, LOCK_SHARED);
+        fr->pinned--;
+        if (lrc != 0)
+        {
+            return -1;
+        }
     }
     *page_out = fr->data;
     return 0;

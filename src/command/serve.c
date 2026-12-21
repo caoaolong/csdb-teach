@@ -1,3 +1,4 @@
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -8,6 +9,7 @@
 #include "catalog.h"
 #include "engine.h"
 #include "exec.h"
+#include "gate.h"
 #include "graphql.h"
 #include "lock.h"
 #include "mongoose.h"
@@ -31,11 +33,13 @@ typedef struct
     char id[SESS_ID_MAX];
     txn_t *txn;
     unsigned long last_used;
+    pthread_mutex_t mu; /* 同一会话的请求串行；不同会话可并发 */
 } session_slot_t;
 
 static session_slot_t g_sessions[SESS_MAX];
 static size_t g_session_n = 0;
 static unsigned long g_session_tick = 0;
+static pthread_mutex_t g_sessions_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* 取或建会话；id 为 NULL 按默认会话 ""；会话表满返回 NULL */
 static session_slot_t *session_get(const char *id)
@@ -44,22 +48,28 @@ static session_slot_t *session_get(const char *id)
     {
         id = "";
     }
+    pthread_mutex_lock(&g_sessions_mu);
     for (size_t i = 0; i < g_session_n; i++)
     {
         if (strcmp(g_sessions[i].id, id) == 0)
         {
             g_sessions[i].last_used = ++g_session_tick;
-            return &g_sessions[i];
+            session_slot_t *hit = &g_sessions[i];
+            pthread_mutex_unlock(&g_sessions_mu);
+            return hit;
         }
     }
     if (g_session_n >= SESS_MAX)
     {
+        pthread_mutex_unlock(&g_sessions_mu);
         return NULL;
     }
     session_slot_t *s = &g_sessions[g_session_n++];
     memset(s, 0, sizeof(*s));
+    pthread_mutex_init(&s->mu, NULL);
     snprintf(s->id, sizeof(s->id), "%s", id);
     s->last_used = ++g_session_tick;
+    pthread_mutex_unlock(&g_sessions_mu);
     return s;
 }
 
@@ -88,6 +98,21 @@ static int legacy_insert_from_vals(const stmt_t *st, stmt_t *out)
     return 0;
 }
 
+/* 异步 SQL/GraphQL 任务：事件循环收包后入队，工作线程执行并通过 mg_wakeup
+ * 把任务指针送回事件循环，事件循环在连接上发送响应并释放任务。 */
+typedef struct sql_job
+{
+    struct server_t *server;
+    unsigned long conn_id;
+    int is_gql;
+    char *sql;
+    char *vars;
+    char *session;
+    int status;
+    char *resp;
+    struct sql_job *next;
+} sql_job_t;
+
 /* HTTP 服务器对象 */
 typedef struct server_t
 {
@@ -97,6 +122,14 @@ typedef struct server_t
     char addr[64];
     int mgr_initialized;
     int listening;
+
+    /* 工作线程池（固定 WORKER_POOL_SIZE 个线程，队列 FIFO） */
+    pthread_mutex_t q_mu;
+    pthread_cond_t q_cv;
+    sql_job_t *q_head;
+    sql_job_t *q_tail;
+    int pool_started;
+    int pool_stop;
 
     int (*init)(struct server_t *server, const char *db_path, int port);
     int (*listen)(struct server_t *server);
@@ -276,6 +309,135 @@ static void server_reply_json(server_t *server, struct mg_connection *c,
                   "%s", body);
 }
 
+#define WORKER_POOL_SIZE 16
+
+static char *dup_cstr(const char *s)
+{
+    if (s == NULL)
+    {
+        return NULL;
+    }
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    if (p != NULL)
+    {
+        memcpy(p, s, n);
+    }
+    return p;
+}
+
+static void job_free(sql_job_t *job)
+{
+    if (job == NULL)
+    {
+        return;
+    }
+    free(job->sql);
+    free(job->vars);
+    free(job->session);
+    free(job->resp);
+    free(job);
+}
+
+static void pool_enqueue(server_t *server, sql_job_t *job)
+{
+    pthread_mutex_lock(&server->q_mu);
+    job->next = NULL;
+    if (server->q_tail != NULL)
+    {
+        server->q_tail->next = job;
+    }
+    else
+    {
+        server->q_head = job;
+    }
+    server->q_tail = job;
+    pthread_cond_signal(&server->q_cv);
+    pthread_mutex_unlock(&server->q_mu);
+}
+
+static void *worker_main(void *arg)
+{
+    server_t *server = (server_t *)arg;
+    for (;;)
+    {
+        pthread_mutex_lock(&server->q_mu);
+        while (server->q_head == NULL && !server->pool_stop)
+        {
+            pthread_cond_wait(&server->q_cv, &server->q_mu);
+        }
+        if (server->q_head == NULL && server->pool_stop)
+        {
+            pthread_mutex_unlock(&server->q_mu);
+            break;
+        }
+        sql_job_t *job = server->q_head;
+        server->q_head = job->next;
+        if (server->q_head == NULL)
+        {
+            server->q_tail = NULL;
+        }
+        pthread_mutex_unlock(&server->q_mu);
+
+        char *resp = job->is_gql
+                         ? server_exec_graphql(server, job->sql, job->vars, job->session)
+                         : server_exec_sql(server, job->sql, job->session);
+        if (resp == NULL)
+        {
+            job->status = 500;
+            job->resp = dup_cstr(job->is_gql
+                                     ? "{\"errors\":[{\"message\":\"out of memory\"}]}"
+                                     : "{\"ok\":0,\"error\":\"out of memory\"}");
+        }
+        else
+        {
+            job->status = 200;
+            job->resp = resp;
+        }
+        if (!mg_wakeup(&server->mgr, job->conn_id, &job, sizeof(job)))
+        {
+            /* 连接已断开/管道未就绪：直接丢弃响应 */
+            job_free(job);
+        }
+    }
+    return NULL;
+}
+
+static int pool_start(server_t *server)
+{
+    if (server->pool_started)
+    {
+        return 0;
+    }
+    server->pool_stop = 0;
+    server->q_head = NULL;
+    server->q_tail = NULL;
+    for (int i = 0; i < WORKER_POOL_SIZE; i++)
+    {
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, worker_main, server) != 0)
+        {
+            return 1;
+        }
+        pthread_detach(tid);
+    }
+    server->pool_started = 1;
+    return 0;
+}
+
+static void pool_stop(server_t *server)
+{
+    if (!server->pool_started)
+    {
+        return;
+    }
+    pthread_mutex_lock(&server->q_mu);
+    server->pool_stop = 1;
+    pthread_cond_broadcast(&server->q_cv);
+    pthread_mutex_unlock(&server->q_mu);
+    server->pool_started = 0;
+}
+
 static void server_handle_http(server_t *server, struct mg_connection *c,
                                struct mg_http_message *hm)
 {
@@ -359,34 +521,68 @@ static void server_handle_http(server_t *server, struct mg_connection *c,
         }
     }
 
-    char *resp = is_gql
-                     ? server->exec_graphql(server, sql, vars_arg, session_arg)
-                     : server->exec_sql(server, sql, session_arg);
-    if (resp == NULL)
+    sql_job_t *job = (sql_job_t *)calloc(1, sizeof(*job));
+    if (job == NULL)
     {
         server->reply_json(server, c, 500,
                            is_gql ? "{\"errors\":[{\"message\":\"out of memory\"}]}"
                                   : "{\"ok\":0,\"error\":\"out of memory\"}");
         return;
     }
-
-    server->reply_json(server, c, 200, resp);
-    free(resp);
+    job->server = server;
+    job->conn_id = c->id;
+    job->is_gql = is_gql;
+    job->sql = dup_cstr(sql);
+    job->vars = is_gql ? dup_cstr(vars_arg) : NULL;
+    job->session = dup_cstr(session_arg);
+    if (job->sql == NULL || (is_gql && vars_arg != NULL && job->vars == NULL) ||
+        (session_arg != NULL && job->session == NULL))
+    {
+        job_free(job);
+        server->reply_json(server, c, 500,
+                           is_gql ? "{\"errors\":[{\"message\":\"out of memory\"}]}"
+                                  : "{\"ok\":0,\"error\":\"out of memory\"}");
+        return;
+    }
+    /* 交给工作线程异步执行；结果通过 mg_wakeup 回到事件循环再回复连接 */
+    pool_enqueue(server, job);
 }
 
 static void server_on_event(struct mg_connection *c, int ev, void *ev_data)
 {
-    if (ev != MG_EV_HTTP_MSG || c == NULL || c->fn_data == NULL)
+    if (c == NULL || c->fn_data == NULL)
     {
         return;
     }
-
     server_t *server = (server_t *)c->fn_data;
+
+    if (ev == MG_EV_WAKEUP)
+    {
+        struct mg_str *data = (struct mg_str *)ev_data;
+        if (data != NULL && data->len == sizeof(sql_job_t *))
+        {
+            sql_job_t *job = NULL;
+            memcpy(&job, data->buf, sizeof(job));
+            if (job != NULL)
+            {
+                if (server->reply_json != NULL)
+                {
+                    server->reply_json(server, c, job->status ? job->status : 200,
+                                       job->resp != NULL ? job->resp : "{}");
+                }
+                job_free(job);
+            }
+        }
+        return;
+    }
+    if (ev != MG_EV_HTTP_MSG)
+    {
+        return;
+    }
     if (server->handle_http == NULL)
     {
         return;
     }
-
     server->handle_http(server, c, (struct mg_http_message *)ev_data);
 }
 
@@ -412,8 +608,20 @@ static int server_init(server_t *server, const char *db_path, int port)
     server->exec_sql = server_exec_sql;
     server->exec_graphql = server_exec_graphql;
 
+    pthread_mutex_init(&server->q_mu, NULL);
+    pthread_cond_init(&server->q_cv, NULL);
     mg_mgr_init(&server->mgr);
     server->mgr_initialized = 1;
+    if (!mg_wakeup_init(&server->mgr))
+    {
+        fprintf(stderr, "初始化异步唤醒通道失败\n");
+        return 1;
+    }
+    if (pool_start(server) != 0)
+    {
+        fprintf(stderr, "启动工作线程池失败\n");
+        return 1;
+    }
 
     snprintf(server->addr, sizeof(server->addr), "http://127.0.0.1:%d", port);
     mg_log_set(MG_LL_ERROR);
@@ -474,9 +682,12 @@ static void server_destroy(server_t *server)
 
     if (server->mgr_initialized)
     {
+        pool_stop(server);
         mg_mgr_free(&server->mgr);
         server->mgr_initialized = 0;
     }
+    pthread_mutex_destroy(&server->q_mu);
+    pthread_cond_destroy(&server->q_cv);
     server->listening = 0;
 }
 
@@ -1045,18 +1256,12 @@ static char *json_db_err(const char *fallback)
     return json_err(fallback);
 }
 
-static char *server_exec_sql(server_t *server, const char *sql,
-                             const char *session_id)
+static char *server_exec_sql_locked(server_t *server, const char *sql,
+                                    session_slot_t *sess)
 {
     const char *db_path = server->db_path;
-    lock_mgr_clear_error();
 
     /* 恢复只在进程启动（main）做一次；请求中重放会打断活动事务 */
-    session_slot_t *sess = session_get(session_id);
-    if (sess == NULL)
-    {
-        return json_err("会话数已达上限，请复用已有会话或重启服务");
-    }
 
     stmt_t st;
     memset(&st, 0, sizeof(st));
@@ -1811,6 +2016,29 @@ typedef struct
     size_t cap;
 } sb_t;
 
+static char *server_exec_sql(server_t *server, const char *sql,
+                             const char *session_id)
+{
+    session_slot_t *sess = session_get(session_id);
+    if (sess == NULL)
+    {
+        return json_err("会话数已达上限，请复用已有会话或重启服务");
+    }
+    pthread_mutex_lock(&sess->mu);
+    engine_gate_enter();
+    lock_mgr_clear_error();
+    char *resp = server_exec_sql_locked(server, sql, sess);
+    /* 死锁牺牲者：整个事务回滚（写语句错误分支已自行回滚时 txn 已置空） */
+    if (resp != NULL && sess->txn != NULL && strstr(resp, "死锁") != NULL)
+    {
+        (void)sess->txn->rollback(sess->txn);
+        sess->txn = NULL;
+    }
+    engine_gate_leave();
+    pthread_mutex_unlock(&sess->mu);
+    return resp;
+}
+
 static int sb_ensure(sb_t *sb, size_t extra)
 {
     if (sb->len + extra + 1 <= sb->cap)
@@ -2029,17 +2257,12 @@ static void apply_table(stmt_t *st, const gql_req_t *req)
              req->table[0] != '\0' ? req->table : "students");
 }
 
-static char *server_exec_graphql(server_t *server, const char *query,
-                                 const char *vars_json, const char *session_id)
+static char *server_exec_graphql_locked(server_t *server, const char *query,
+                                        const char *vars_json, session_slot_t *sess)
 {
     const char *db_path = server->db_path;
 
     /* 恢复只在进程启动（main）做一次；请求中重放会打断活动事务 */
-    session_slot_t *sess = session_get(session_id);
-    if (sess == NULL)
-    {
-        return gql_error("会话数已达上限，请复用已有会话或重启服务");
-    }
     txn_t *txn = sess->txn;
 
     gql_pair_t vars[16];
@@ -2319,6 +2542,28 @@ static char *server_exec_graphql(server_t *server, const char *query,
         free(inner.buf);
         return (out != NULL) ? out : gql_error("内存不足");
     }
+}
+
+static char *server_exec_graphql(server_t *server, const char *query,
+                                 const char *vars_json, const char *session_id)
+{
+    session_slot_t *sess = session_get(session_id);
+    if (sess == NULL)
+    {
+        return gql_error("会话数已达上限，请复用已有会话或重启服务");
+    }
+    pthread_mutex_lock(&sess->mu);
+    engine_gate_enter();
+    lock_mgr_clear_error();
+    char *resp = server_exec_graphql_locked(server, query, vars_json, sess);
+    if (resp != NULL && sess->txn != NULL && strstr(resp, "死锁") != NULL)
+    {
+        (void)sess->txn->rollback(sess->txn);
+        sess->txn = NULL;
+    }
+    engine_gate_leave();
+    pthread_mutex_unlock(&sess->mu);
+    return resp;
 }
 
 /* 兼容旧 C 接口：执行内核只依赖 db_path，因此用轻量栈对象适配。 */

@@ -19,6 +19,8 @@ LDFLAGS = -lws2_32
 endif
 # mongoose 单独编译：关 POLL 走 select；gnu11 提供 alloca 声明；
 # compat 提供 MinGW 缺的 alloca.h
+CFLAGS += -pthread
+LDFLAGS += -pthread
 MGFLAGS = -std=gnu11 -DMG_ENABLE_POLL=0 -Ithird_party/compat
 
 all: $(TARGET)

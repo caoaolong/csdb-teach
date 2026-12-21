@@ -42,6 +42,9 @@ try {
     $smokeSource = Join-Path $jdbcRoot 'src\test\java\edu\csdb\jdbc\JdbcSmoke.java'
     javac -encoding UTF-8 -cp $classes -d $classes $smokeSource
     if ($LASTEXITCODE -ne 0) { throw 'JDBC smoke compilation failed' }
+    $concurrentSource = Join-Path $jdbcRoot 'src\test\java\edu\csdb\jdbc\JdbcConcurrentSmoke.java'
+    javac -encoding UTF-8 -cp $classes -d $classes $concurrentSource
+    if ($LASTEXITCODE -ne 0) { throw 'JDBC concurrent smoke compilation failed' }
 
     $slog = Join-Path $tmp 'serve.log'
     $serr = Join-Path $tmp 'serve.err.log'
@@ -58,6 +61,8 @@ try {
 
     java -cp $classes edu.csdb.jdbc.JdbcSmoke "http://127.0.0.1:$Port"
     if ($LASTEXITCODE -ne 0) { throw 'JDBC smoke failed' }
+    java -cp $classes edu.csdb.jdbc.JdbcConcurrentSmoke "http://127.0.0.1:$Port"
+    if ($LASTEXITCODE -ne 0) { throw 'JDBC concurrent smoke failed' }
 }
 finally {
     if ($proc -ne $null -and -not $proc.HasExited) {

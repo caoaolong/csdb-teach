@@ -8,6 +8,7 @@
 
 #include "bufpool.h"
 #include "engine.h"
+#include "lock.h"
 #include "page.h"
 #include "redo.h"
 
@@ -124,6 +125,21 @@ static int flush_one_frame(bufpool_t *pool, bufpool_frame_t *fr)
     return rc;
 }
 
+static int frame_protected(bufpool_frame_t *fr)
+{
+    if (fr == NULL || !fr->in_use)
+    {
+        return 0;
+    }
+    if (fr->pinned > 0)
+    {
+        return 1;
+    }
+    /* 等锁线程临时让出存储闸门时，它已加锁的页帧不能被淘汰 */
+    return lock_mgr_default()->has_any_holder(lock_mgr_default(), fr->path,
+                                              (uint32_t)fr->page_no);
+}
+
 static bufpool_frame_t *pool_acquire(bufpool_t *pool, const char *path, uint32_t page_no)
 {
     if (pool == NULL || path == NULL)
@@ -150,6 +166,11 @@ static bufpool_frame_t *pool_acquire(bufpool_t *pool, const char *path, uint32_t
         int i = pool->cursor;
         pool->cursor = (pool->cursor + 1) % BUFPOOL_FRAMES;
         bufpool_frame_t *fr = &pool->frames[i];
+        if (frame_protected(fr))
+        {
+            fr->ref = 0;
+            continue;
+        }
         if (fr->ref)
         {
             fr->ref = 0;
@@ -166,10 +187,16 @@ static bufpool_frame_t *pool_acquire(bufpool_t *pool, const char *path, uint32_t
         fr->ref = 1;
         return fr;
     }
-    /* 两圈仍全部带访问位（极端情况）：从游标处强制刷一帧 */
+    /* 两圈仍全部带访问位（极端情况）：找一帧未被 pin/加锁的强制刷出 */
+    for (int scanned = 0; scanned < BUFPOOL_FRAMES; scanned++)
     {
         int i = pool->cursor;
+        pool->cursor = (pool->cursor + 1) % BUFPOOL_FRAMES;
         bufpool_frame_t *fr = &pool->frames[i];
+        if (frame_protected(fr))
+        {
+            continue;
+        }
         if (flush_one_frame(pool, fr) != 0)
         {
             return NULL;
@@ -179,9 +206,10 @@ static bufpool_frame_t *pool_acquire(bufpool_t *pool, const char *path, uint32_t
         fr->page_no = (int64_t)page_no;
         snprintf(fr->path, sizeof(fr->path), "%s", path);
         fr->ref = 1;
-        pool->cursor = (pool->cursor + 1) % BUFPOOL_FRAMES;
         return fr;
     }
+    fprintf(stderr, "缓冲池无可用帧（%d 帧均被持锁/等待中的事务占用）\n", BUFPOOL_FRAMES);
+    return NULL;
 }
 
 static int pool_log_path(bufpool_t *pool, const char *path)
