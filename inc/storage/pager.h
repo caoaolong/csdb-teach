@@ -18,6 +18,7 @@ struct pager
     int writable;
     txn_t *txn; /* 所属事务（可 NULL）：标脏时交给它捕获撤销前像 */
     int no_redo; /* 1 = 不写 redo（import 重建临时库时用，完成后原子替换/重置日志） */
+    int no_lock; /* 1 = 跳过页锁（回滚/保存点还原时由事务自身持锁） */
     uint32_t npage;
     int cursor; /* 兼容字段（缓存淘汰游标已迁到全局缓冲池） */
     char path[PATH_CAP];
@@ -27,6 +28,8 @@ struct pager
     void (*disable_redo)(struct pager *pg);
     int (*get)(struct pager *pg, uint32_t page_no, unsigned char **page_out);
     int (*mark_dirty)(struct pager *pg, uint32_t page_no);
+    /* 显式请求页级 X 锁（修改页内容前调用；事务持锁到 COMMIT/ROLLBACK） */
+    int (*lock_x)(struct pager *pg, uint32_t page_no);
     int (*flush)(struct pager *pg);
     /* 只为脏页写 REDO_PAGE（fsync），不把数据页写回磁盘；用于语句结束/提交前 */
     int (*log_dirty)(struct pager *pg);
@@ -59,6 +62,7 @@ void pager_disable_redo(pager_t *pg);
 int pager_get(pager_t *pg, uint32_t page_no, unsigned char **page_out);
 
 int pager_mark_dirty(pager_t *pg, uint32_t page_no);
+int pager_lock_x(pager_t *pg, uint32_t page_no);
 
 /* 刷脏页并 fsync（日志写 REDO_PAGE 后写数据页） */
 int pager_flush(pager_t *pg);

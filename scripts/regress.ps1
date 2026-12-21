@@ -605,7 +605,7 @@ try {
     $len = Log-Len $v5undo
     Assert-Case 'v5-active-undo-written' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
     $f = Write-Case 'v5-b-u2.json' '{"sql":"UPDATE students SET score = 81 WHERE id = 2","session":"v5b"}'
-    Assert-Case 'v5-other-session-autocommit' (Post-Json '/sql' $f) '"ok":1'
+    Assert-Case 'v5-other-session-blocked-by-page-lock' (Post-Json '/sql' $f) '锁等待超时'
     $len = Log-Len $v5redo
     Assert-Case 'v5-checkpoint-active-redo-kept' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
     $len = Log-Len $v5undo
@@ -707,7 +707,7 @@ try {
     Post-Json '/sql' $f | Out-Null
     $f = Write-Case 'sp-rb-s2.json' '{"sql":"ROLLBACK TO SAVEPOINT s2","session":"v5sp"}'
     Assert-Case 'sp-rollback-to-s2' (Post-Json '/sql' $f) '"ok":1'
-    $f = Write-Case 'sp-q90.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    $f = Write-Case 'sp-q90.json' '{"sql":"SELECT id,score FROM students WHERE id = 1","session":"v5sp"}'
     Assert-Case 'sp-s2-image-restored' (Post-Json '/sql' $f) '"rows":["1,90"]'
     $f = Write-Case 'sp-rb-s3.json' '{"sql":"ROLLBACK TO s3","session":"v5sp"}'
     Assert-Case 'sp-later-savepoint-discarded' (Post-Json '/sql' $f) '"ok":0'
@@ -715,7 +715,7 @@ try {
     Post-Json '/sql' $f | Out-Null
     $f = Write-Case 'sp-rb-s2-again.json' '{"sql":"ROLLBACK TO s2","session":"v5sp"}'
     Assert-Case 'sp-target-savepoint-kept' (Post-Json '/sql' $f) '"ok":1'
-    $f = Write-Case 'sp-q90b.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    $f = Write-Case 'sp-q90b.json' '{"sql":"SELECT id,score FROM students WHERE id = 1","session":"v5sp"}'
     Assert-Case 'sp-repeat-rollback-s2' (Post-Json '/sql' $f) '"rows":["1,90"]'
     $f = Write-Case 'sp-rel-s2.json' '{"sql":"RELEASE SAVEPOINT s2","session":"v5sp"}'
     Assert-Case 'sp-release-s2' (Post-Json '/sql' $f) '"ok":1'
@@ -723,7 +723,7 @@ try {
     Assert-Case 'sp-released-savepoint-gone' (Post-Json '/sql' $f) '"ok":0'
     $f = Write-Case 'sp-rb-s1.json' '{"sql":"ROLLBACK TO SAVEPOINT s1","session":"v5sp"}'
     Post-Json '/sql' $f | Out-Null
-    $f = Write-Case 'sp-q58.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    $f = Write-Case 'sp-q58.json' '{"sql":"SELECT id,score FROM students WHERE id = 1","session":"v5sp"}'
     Assert-Case 'sp-s1-image-restored' (Post-Json '/sql' $f) '"rows":["1,58"]'
     # 回滚到较早保存点会丢弃其后创建的保存点
     $f = Write-Case 'sp-sa.json' '{"sql":"SAVEPOINT a","session":"v5sp"}'
@@ -736,7 +736,7 @@ try {
     Post-Json '/sql' $f | Out-Null
     $f = Write-Case 'sp-rb-a.json' '{"sql":"ROLLBACK TO a","session":"v5sp"}'
     Post-Json '/sql' $f | Out-Null
-    $f = Write-Case 'sp-q58b.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    $f = Write-Case 'sp-q58b.json' '{"sql":"SELECT id,score FROM students WHERE id = 1","session":"v5sp"}'
     Assert-Case 'sp-outer-savepoint-restored' (Post-Json '/sql' $f) '"rows":["1,58"]'
     $f = Write-Case 'sp-rb-b-gone.json' '{"sql":"ROLLBACK TO b","session":"v5sp"}'
     Assert-Case 'sp-inner-savepoint-discarded' (Post-Json '/sql' $f) '"ok":0'
@@ -768,7 +768,7 @@ try {
     Assert-Case 'spg-rollback' (Post-Json '/sql' $f) '"ok":1'
     $spAfterLen = (Get-Item -LiteralPath $v5db).Length
     Assert-Case 'spg-file-truncated' ("same=" + ($spAfterLen -eq $spBeforeLen) + "|") 'same=True|'
-    $f = Write-Case 'spg-count.json' '{"sql":"SELECT * FROM students"}'
+    $f = Write-Case 'spg-count.json' '{"sql":"SELECT * FROM students","session":"v5spg"}'
     Assert-Case 'spg-rows-restored' (Post-Json '/sql' $f) '"count":3'
     $f = Write-Case 'spg-commit.json' '{"sql":"COMMIT","session":"v5spg"}'
     Assert-Case 'spg-commit' (Post-Json '/sql' $f) '"ok":1'
@@ -791,7 +791,7 @@ try {
     $bpHash0 = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
     $f = Write-Case 'bp-u77.json' '{"sql":"UPDATE students SET score = 77 WHERE id = 1","session":"bp1"}'
     Assert-Case 'bp-update-in-txn' (Post-Json '/sql' $f) '"ok":1'
-    $f = Write-Case 'bp-q77.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    $f = Write-Case 'bp-q77.json' '{"sql":"SELECT id,score FROM students WHERE id = 1","session":"bp1"}'
     Assert-Case 'bp-dirty-hit-in-pool' (Post-Json '/sql' $f) '"rows":["1,77"]'
     $bpHash1 = (Get-FileHash -LiteralPath $bpdb -Algorithm SHA256).Hash
     Assert-Case 'bp-dirty-not-written-yet' ("same=" + ($bpHash1 -eq $bpHash0) + "|") 'same=True|'
@@ -889,7 +889,7 @@ try {
         $r = Post-Json '/sql' $f
         if ($r -notlike '*"ok":1*') { throw "evict delete id=$id 失败: $r" }
     }
-    $f = Write-Case 'ev-count-after.json' '{"sql":"SELECT COUNT(*) FROM students"}'
+    $f = Write-Case 'ev-count-after.json' '{"sql":"SELECT COUNT(*) FROM students","session":"ev1"}'
     Assert-Case 'bp-evict-dirty-pages-count' (Post-Json '/sql' $f) '"rows":["930"]'
     $f = Write-Case 'ev-rb.json' '{"sql":"ROLLBACK","session":"ev1"}'
     Assert-Case 'bp-evict-rollback' (Post-Json '/sql' $f) '"ok":1'
@@ -897,6 +897,90 @@ try {
     Assert-Case 'bp-evict-rollback-restored' (Post-Json '/sql' $f) '"rows":["1000"]'
     $f = Write-Case 'ev-q1.json' '{"sql":"SELECT id FROM students WHERE id = 1"}'
     Assert-Case 'bp-evict-row1-back' (Post-Json '/sql' $f) '"rows":["1"]'
+
+    # (9) 并发控制：多活动事务 + 页级 S/X 锁（严格 2PL）
+    #     - 两个会话可同时 BEGIN；同页写写阻塞超时，不同页可并行写
+    #     - 活动事务的未提交数据仅本会话可见，其它会话读被 X 锁阻止（防脏读）
+    #     - COMMIT 只清本事务 undo 并释放锁，另一事务的 undo 仍保留
+    #     - 双事务期间崩溃：已提交事务重放保留，未提交事务回滚
+    $ccsv = Join-Path $tmp 'concurrency.csv'
+    $clines = New-Object System.Collections.Generic.List[string]
+    $clines.Add('id,student_no,name,gender,age,major,grade,course,score,email,phone')
+    for ($id = 1; $id -le 210; $id++) {
+        $clines.Add("$id,S$id,n$id,1,20,m,g,c,60,e$id@x.com,13800000000")
+    }
+    Set-Content -Path $ccsv -Value $clines -Encoding Ascii
+    $cdb = Join-Path $tmp 'concurrency.csdb'
+    & $exe $ccsv import $cdb | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'concurrency 导入失败' }
+    $credo = "$cdb-redo"
+    $cundo = "$cdb-undo"
+    Start-HealthyServe $cdb
+    $f = Write-Case 'cc-b1.json' '{"sql":"BEGIN","session":"c1"}'
+    Assert-Case 'cc-multi-active-begin-1' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'cc-b2.json' '{"sql":"BEGIN","session":"c2"}'
+    Assert-Case 'cc-multi-active-begin-2' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'cc-u1.json' '{"sql":"UPDATE students SET score = 55 WHERE id = 1","session":"c1"}'
+    Assert-Case 'cc-c1-update-page1' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'cc-r1-other.json' '{"sql":"SELECT id,score FROM students WHERE id = 1","session":"c2"}'
+    Assert-Case 'cc-dirty-read-blocked-other-txn' (Post-Json '/sql' $f) '锁等待超时'
+    $f = Write-Case 'cc-r1-auto.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'cc-dirty-read-blocked-autocommit' (Post-Json '/sql' $f) '锁等待超时'
+    $f = Write-Case 'cc-r1-own.json' '{"sql":"SELECT id,score FROM students WHERE id = 1","session":"c1"}'
+    Assert-Case 'cc-own-uncommitted-visible' (Post-Json '/sql' $f) '"rows":["1,55"]'
+    $f = Write-Case 'cc-u2-other-page.json' '{"sql":"UPDATE students SET score = 56 WHERE id = 150","session":"c2"}'
+    Assert-Case 'cc-different-page-parallel' (Post-Json '/sql' $f) '"ok":1'
+    $len = Log-Len $cundo
+    Assert-Case 'cc-undo-holds-two-txns' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
+    $f = Write-Case 'cc-commit1.json' '{"sql":"COMMIT","session":"c1"}'
+    Assert-Case 'cc-commit-c1' (Post-Json '/sql' $f) '"ok":1'
+    $len = Log-Len $cundo
+    Assert-Case 'cc-commit-keeps-other-txn-undo' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
+    $f = Write-Case 'cc-r1-after-commit.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'cc-commit-visible-and-lock-released' (Post-Json '/sql' $f) '"rows":["1,55"]'
+    $f = Write-Case 'cc-rollback2.json' '{"sql":"ROLLBACK","session":"c2"}'
+    Assert-Case 'cc-rollback-c2' (Post-Json '/sql' $f) '"ok":1'
+    $len = Log-Len $cundo
+    Assert-Case 'cc-undo-cleared-after-all-end' "len=$len|" 'len=32|'
+    $f = Write-Case 'cc-r150-after-rb.json' '{"sql":"SELECT id,score FROM students WHERE id = 150"}'
+    Assert-Case 'cc-other-txn-rollback-restored' (Post-Json '/sql' $f) '"rows":["150,60"]'
+    $f = Write-Case 'cc-b3.json' '{"sql":"BEGIN","session":"w1"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'cc-b4.json' '{"sql":"BEGIN","session":"w2"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'cc-u3.json' '{"sql":"UPDATE students SET score = 70 WHERE id = 1","session":"w1"}'
+    Assert-Case 'cc-writer-holds-page' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'cc-u4.json' '{"sql":"UPDATE students SET score = 71 WHERE id = 1","session":"w2"}'
+    Assert-Case 'cc-write-write-blocks' (Post-Json '/sql' $f) '锁等待超时'
+    $f = Write-Case 'cc-commit3.json' '{"sql":"COMMIT","session":"w1"}'
+    Assert-Case 'cc-commit-w1' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'cc-b5.json' '{"sql":"BEGIN","session":"c3"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'cc-u5.json' '{"sql":"UPDATE students SET score = 66 WHERE id = 1","session":"c3"}'
+    Assert-Case 'cc-lock-released-retry-succeeds' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'cc-commit5.json' '{"sql":"COMMIT","session":"c3"}'
+    Assert-Case 'cc-commit-c3' (Post-Json '/sql' $f) '"ok":1'
+    # 双活动事务：e1 提交后未刷页，e2 仍活动；强杀重启后只回滚 e2
+    $f = Write-Case 'cc-eb1.json' '{"sql":"BEGIN","session":"e1"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'cc-eu1.json' '{"sql":"UPDATE students SET score = 99 WHERE id = 1","session":"e1"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'cc-eb2.json' '{"sql":"BEGIN","session":"e2"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'cc-eu2.json' '{"sql":"UPDATE students SET score = 111 WHERE id = 150","session":"e2"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'cc-ec1.json' '{"sql":"COMMIT","session":"e1"}'
+    Assert-Case 'cc-commit-e1-with-e2-active' (Post-Json '/sql' $f) '"ok":1'
+    Stop-Process -Id $proc.Id -Force
+    Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
+    $proc = $null
+    Start-HealthyServe $cdb
+    $f = Write-Case 'cc-recover-q1.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'cc-crash-keeps-committed-txn' (Post-Json '/sql' $f) '"rows":["1,99"]'
+    $f = Write-Case 'cc-recover-q150.json' '{"sql":"SELECT id,score FROM students WHERE id = 150"}'
+    Assert-Case 'cc-crash-undoes-active-txn-only' (Post-Json '/sql' $f) '"rows":["150,60"]'
+    Assert-Case 'cc-recover-redo-header' "len=$(Log-Len $credo)|" 'len=32|'
+    Assert-Case 'cc-recover-undo-header' "len=$(Log-Len $cundo)|" 'len=32|'
 
     Write-Host ""
     Write-Host "REGRESS PASS ($passed cases)"

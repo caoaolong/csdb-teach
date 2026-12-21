@@ -109,7 +109,7 @@ curl -s -X POST http://127.0.0.1:18080/sql \
 
 `/sql` 返回 `{"ok":1,"columns":[...],"rows":["1,张三,95", ...],"count":n}`；失败返回 `{"ok":0,"error":"..."}`。
 
-事务示例（同一会话跨 HTTP 请求保持；同一时刻服务端仍只允许一个活动事务）：
+事务示例（同一会话跨 HTTP 请求保持；服务端最多允许 8 个活动事务，按 `session` 隔离，写入路径使用页级锁）：
 
 ```bash
 curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -d '{"sql":"BEGIN","session":"c1"}'
@@ -177,17 +177,18 @@ page 0        40B 页头 + 40B 库头（CSDBD004 / version=4 / 表数 / 目录�
 - 删除行打墓碑（`id <= 0`），槽位进空闲槽链；`insert` 优先复用空闲槽，再考虑新页。
 - 缓冲池（`bufpool.c`）：进程级共享 64 帧 CLOCK 缓存，所有 `pager` 句柄复用；页帧记录 `data / clean / dirty / txn_id / no_redo`。事务内单条语句只改缓存并写 `REDO_PAGE`（`pg->log_dirty`），不立即写数据页；脏页在淘汰、显式 `flush`、CHECKPOINT 或进程退出 `atexit` 时刷盘，写盘前保证对应 redo 已 `fsync`（WAL）。截断/原子替换文件时失效对应页帧。`pager` 的 `FILE*` 关闭 stdio 缓冲，避免与缓冲池刷盘句柄读到旧页。
 - Redo：`<库>.csdb-redo`，只记页级物理差异字节段（REDO_PAGE）与 TXN_BEGIN/COMMIT/ABORT、CHECKPOINT。数据页落盘前必须先追加 REDO_PAGE 并 `fsync`；LSN 是记录结束处的逻辑字节位置。CHECKPOINT（`redo_checkpoint`）按每批 16 页分批刷该库全部脏页，追加 CHECKPOINT 记录；仅当全部脏页刷完、无活动事务时才压缩日志（重置 `base_lsn` 并截断到 32B 文件头）并清空 undo。`redo_maybe_checkpoint` 在脏页 ≥ 48 或 redo ≥ 1MB 且当前无活动事务时自动触发 CHECKPOINT。
-- Undo：`<库>.csdb-undo`，只保存未提交事务的整页前像（同事务同页只记一次），页被修改前先落盘并 `fsync`；提交/回滚/完整检查点后清空，只保留 32B 文件头。
-- 事务模型：同一时刻只有一个活动事务。事务状态收在 `txn_t` 对象里，由调用方（服务端会话表）持有句柄；事务内每条语句只写脏页 redo 并留脏页在缓冲池，不逐语句刷数据页、也不打 CHECKPOINT。COMMIT 只保证 redo 提交点落盘：先补齐尚未写日志的脏页 redo，再写 TXN_COMMIT，随后清空 undo（不再需要前像），数据页留待后续淘汰或 CHECKPOINT 刷盘；自动提交语句同样只写 redo，按阈值触发 `redo_maybe_checkpoint`。`ROLLBACK` 用 undo 前像整页还原、截断事务新页并做一次完整 CHECKPOINT；`CHECKPOINT` 需在事务外显式执行（`STMT_CHECKPOINT`）。进程崩溃后启动时 `redo_recover` 重放已提交页变化、按 undo 还原未提交事务并补 ABORT/CHECKPOINT。
+- Undo：`<库>.csdb-undo`，只保存未提交事务的整页前像（同事务同页只记一次），页被修改前先落盘并 `fsync`；多活动事务下按 `txn_id` 隔离，COMMIT/ROLLBACK 只通过 `undo_remove_txn` 删除本事务记录、保留其它活动事务前像；无活动事务的检查点才整体清空，只保留 32B 文件头。
+- 并发控制（`lock.h/lock.c`）：进程级锁管理器 `lock_mgr_t`（函数指针对象），锁粒度是 `(db_path, page_no)`，支持共享锁 S 与排他锁 X；数据页/索引页读取加 S 锁，修改页（`pager_write` / `pager_mark_dirty` / `pager_init_page` / `pager_restore_page` 及 B+ 树、记录、目录写路径）加 X 锁，元数据页读取不加锁、写入加 X 锁；`LOCK_PAGE_EXTENT` 伪页锁串行化文件增长。事务句柄以 `txn_id` 为锁所有者，严格 2PL：锁持有到 COMMIT/ROLLBACK 统一释放；非事务句柄（自动提交/DDL/import）以 owner=0 在语句结束时释放。默认等锁超时 100ms（10ms 轮询），超时返回“锁等待超时（目标页正被其他会话锁定）”，S→X 升级时仍有其它持有者返回“锁升级冲突（死锁）”。
+- 事务模型：最多 8 个活动事务，事务状态收在 `txn_t` 对象里，由调用方（服务端会话表）持有句柄；事务内每条语句只写脏页 redo 并留脏页在缓冲池，不逐语句刷数据页、也不打 CHECKPOINT。COMMIT 只保证 redo 提交点落盘：先补齐尚未写日志的脏页 redo，再写 TXN_COMMIT，随后只删除本事务 undo 并释放本事务全部页锁，数据页留待后续淘汰或 CHECKPOINT 刷盘；自动提交语句通过隐式事务执行同样的加锁/undo/提交流程，并按阈值触发 `redo_maybe_checkpoint`。`ROLLBACK` 用 undo 前像整页还原（跳过本事务新页）、截断本事务新页、释放本事务锁并做一次完整 CHECKPOINT；`CHECKPOINT` 需在事务外显式执行（`STMT_CHECKPOINT`）。Redo 日志中 TXN_BEGIN/COMMIT/ABORT 按 `txn_id` 配对，TXN_GROW 记录事务首次扩展文件页的起始页号；进程崩溃后启动时 `redo_recover` 重放已提交页变化、按 undo 还原所有未提交事务并只截断未提交事务新页，最后补 ABORT/CHECKPOINT。
 
 ## 测试
 
 ```powershell
-# 全链路回归：构建 + 小库导入 + 起服务 + SQL/GraphQL + fm 校验（233 例）
+# 全链路回归：构建 + 小库导入 + 起服务 + SQL/GraphQL + fm 校验（257 例）
 powershell -ExecutionPolicy Bypass -File scripts\regress.ps1 -Port 18093
 ```
 
-覆盖：范围查询与比较符、`LIKE`、`DISTINCT`、投影/排序/LIMIT、`AND/OR` 组合、聚合/GROUP BY/HAVING/聚合排序、事务保存点、缓冲池脏页延迟落盘与淘汰回滚、COMMIT 不刷页（redo 重放/崩溃恢复）、自动提交延迟落盘与显式 `CHECKPOINT`、DDL（建表/删表/隔离/DESCRIBE）、CRUD、GraphQL 单表与多表、fm 元数据与下探、B+ 树借条与合并、页校验和损坏拒绝。
+覆盖：范围查询与比较符、`LIKE`、`DISTINCT`、投影/排序/LIMIT、`AND/OR` 组合、聚合/GROUP BY/HAVING/聚合排序、事务保存点、缓冲池脏页延迟落盘与淘汰回滚、COMMIT 不刷页（redo 重放/崩溃恢复）、自动提交延迟落盘与显式 `CHECKPOINT`、多活动事务与页级 S/X 锁（同页写写阻塞超时/不同页并行、防脏读、COMMIT 释放锁后可见、按事务清理 undo、双事务崩溃只回滚未提交事务）、DDL（建表/删表/隔离/DESCRIBE）、CRUD、GraphQL 单表与多表、fm 元数据与下探、B+ 树借条与合并、页校验和损坏拒绝。
 
 工具自带单元测试：
 
@@ -205,10 +206,9 @@ powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 
 ## 已知限制（教学定位）
 
-- **事务是单版本、单事务的**：同一时刻只允许一个活动事务，没有锁和并发控制；mongoose 单线程串行处理请求，多连接同时写会收到“已有活动事务”错误。事务句柄按 HTTP `session`（或 JDBC 连接）隔离，但没有隔离级别；保存点前像只保存在事务内存中（不写独立日志），崩溃时仍按 Undo 回滚整个未提交事务。事务内某条写语句发生 IO/索引硬错误时，整个事务自动回滚（“未找到 id”“id 重复”这类业务错误不会改动数据，事务保留）。
+- **并发控制是页级、单线程服务**：已支持最多 8 个活动事务和页级 S/X 锁（严格 2PL），但锁粒度较粗——同一数据页/索引页上的并发读写会被阻塞，小表（单页）实际等价于串行；mongoose 单线程串行处理 HTTP 请求，等锁期间无法处理其它请求，冲突请求约 100ms 超时后需调用方重试（未实现死锁检测/回滚牺牲者，仅 S→X 升级直接报冲突）。某条写语句因锁超时等硬错误失败时，整个显式事务会自动回滚并释放锁。没有 MVCC/隔离级别、行锁、间隙锁；保存点前像只保存在事务内存中（不写独立日志），崩溃时仍按 Undo 回滚整个未提交事务。
 - **DDL 不支持事务**：`CREATE/DROP TABLE` 必须在事务外执行；不带列定义的 `CREATE TABLE` 仍只建表名，沿用 280B/11 列学生结构。
 - **通用表查询能力有限**：自定义列的表目前只支持 `SELECT *`（可带 `LIMIT`）、`DESCRIBE` 和 `INSERT`；列投影/WHERE/聚合/ORDER BY/UPDATE/DELETE/GraphQL 仍面向固定 11 列学生表，通用表上的 `INSERT` 按列数位置取值（不支持部分列名清单）。
-- **没有并发控制**：没有页锁/行锁/MVCC，多客户端并发写没有隔离保证。
 - **只索引主键**：非 id 列过滤走全表扫描；没有二级索引、JOIN、子查询。聚合支持 `GROUP BY` 单列、`HAVING` 聚合谓词，以及按分组键或 SELECT 聚合值排序；暂不支持多列分组、`GROUP BY` 表达式、`ROLLUP`、`DISTINCT` 与聚合/GROUP BY 混用，也不能按未出现在 SELECT 中的聚合排序。`LIKE` 不支持 `ESCAPE` 和字符集排序规则；`AVG` 保留两位小数，整数 `SUM` 可能溢出。
 - **固定学生表结构不变**：不带列定义创建的仍是 280B 行宽、11 列；文本列定长，超长截断。
 - **单文件单库**：一个 `.csdb` 就是一个库，最多 32 张表，没有用户/权限/鉴权。
@@ -217,11 +217,12 @@ powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 ## 下一步
 
 - 查询层：两表 JOIN（嵌套循环起步）、条件 UPDATE/DELETE，或非 id 列二级索引 + 优化器选索引；继续补 SQL 时可考虑 `IN`、多列 `GROUP BY` 与聚合别名排序。
-- 并发控制：在现有页前像/WAL 上加页级锁或 2PL，支持多事务与隔离级别（需先引入连接/线程模型）。
+- 并发控制：从页级锁升级到行锁/MVCC（或引入多线程连接模型与等待队列/死锁检测），支持隔离级别与条件 UPDATE/DELETE 的并发扫描；补齐 JDBC 并发连接冒烟。
 
 ## 版本
 
-- **v5.3-checkpoint-decouple**（当前）：COMMIT 与 CHECKPOINT 解耦。缓冲池新增 `dirty_count` / `flush_batch`（每批最多 16 页，先保 redo 再写页并 fsync），分页器暴露 `pager_dirty_count` / `pager_flush_path_batch`；`redo_checkpoint` 分批刷完所有脏页后仅在无活动事务且无剩余脏页时压缩 redo 并清空 undo，新增 `redo_maybe_checkpoint`（脏页 ≥ 48 或 redo ≥ 1MB 且无活动事务时自动触发）；`txn_commit` 只补齐 redo 并写提交点、清空 undo，不再强制刷数据页或压缩日志，自动提交语句（exec/schema）改走 `redo_maybe_checkpoint`；新增 SQL `CHECKPOINT` 语句（事务内拒绝）。回归 215 → 233 例。
+- **v6.0-concurrency**（当前）：多活动事务（上限 8）与页级 S/X 锁。新增 `lock.h/lock.c` 锁管理器对象（`db_path+page_no` 粒度、`LOCK_PAGE_EXTENT` 文件增长伪锁、100ms 等锁超时、S→X 升级冲突检测）；`txn_t` 以 txn_id 作为锁所有者，COMMIT/ROLLBACK 只清本事务 undo 并释放本事务锁（严格 2PL）；`undo_remove_txn` 按事务重写 undo 文件；`redo_recover` 按 txn_id 追踪交错事务并依据 `REDO_TXN_GROW` 只截断未提交事务新页；`pager` 读数据/索引页加 S 锁、写路径预加 X 锁，B+ 树/记录/目录写页前先锁；自动提交 DML 与 schema 表 INSERT 改为隐式事务；服务端同会话重复 BEGIN 拒绝、锁错误透出。新增并发回归 24 例（多活动事务、同页写写阻塞、不同页并行、防脏读、本会话读己写、提交释放锁、undo 按事务保留、双事务崩溃恢复），回归 233 → 257 例。
+- **v5.3-checkpoint-decouple**：COMMIT 与 CHECKPOINT 解耦。缓冲池新增 `dirty_count` / `flush_batch`（每批最多 16 页，先保 redo 再写页并 fsync），分页器暴露 `pager_dirty_count` / `pager_flush_path_batch`；`redo_checkpoint` 分批刷完所有脏页后仅在无活动事务且无剩余脏页时压缩 redo 并清空 undo，新增 `redo_maybe_checkpoint`（脏页 ≥ 48 或 redo ≥ 1MB 且无活动事务时自动触发）；`txn_commit` 只补齐 redo 并写提交点、清空 undo，不再强制刷数据页或压缩日志，自动提交语句（exec/schema）改走 `redo_maybe_checkpoint`；新增 SQL `CHECKPOINT` 语句（事务内拒绝）。回归 215 → 233 例。
 - **v5.2-bufpool**：新增进程级缓冲池 `bufpool.c`（64 帧 CLOCK 缓存、页级 `data/clean/dirty`、按事务记录脏页归属），`pager_t` 句柄改为共享缓冲池视图；语句结束用 `log_dirty` 只写 `REDO_PAGE` 不刷数据页，脏页在淘汰/显式 flush/CHECKPOINT/退出时按 WAL（先 redo fsync 再写页）刷盘；回滚/保存点回滚同步还原缓存页，文件截断/替换失效页帧。补齐脏页延迟落盘、提交刷盘、缓冲池崩溃恢复与超过 64 页淘汰回滚测试，回归 193 → 215 例。
 - **v5.1-savepoint**：事务对象 `txn_t` 增加 `savepoint / rollback_to / release_savepoint` 方法；`SAVEPOINT` 记录当时文件页数，此后首次改页时按保存点分别保存该页内存前像，`ROLLBACK TO` 整页还原并截断保存点后新增页；`RELEASE SAVEPOINT` 级联释放；提交/回滚/恢复时清理。回归 172 → 193 例。
 - **v5.0-redo-undo**：对齐 InnoDB 的 Redo/Undo 分离、页级 LSN、Checkpoint——页头扩为 40B 并加入 `page_lsn`；`redo.c` 记录页差异字节段，数据页落盘前先写 redo 并 fsync，无活动事务时 checkpoint 压缩日志；`undo.c` 只保存未提交事务整页前像；恢复时重放已提交 redo、按 undo 回滚未提交事务并截断新页；删除旧 `wal.c`。

@@ -9,6 +9,7 @@
 #include "engine.h"
 #include "exec.h"
 #include "graphql.h"
+#include "lock.h"
 #include "mongoose.h"
 #include "record.h"
 #include "schema.h"
@@ -1034,10 +1035,21 @@ static char *json_err(const char *msg)
     return out;
 }
 
+static char *json_db_err(const char *fallback)
+{
+    const char *le = lock_mgr_last_error();
+    if (le != NULL && le[0] != '\0')
+    {
+        return json_err(le);
+    }
+    return json_err(fallback);
+}
+
 static char *server_exec_sql(server_t *server, const char *sql,
                              const char *session_id)
 {
     const char *db_path = server->db_path;
+    lock_mgr_clear_error();
 
     /* 恢复只在进程启动（main）做一次；请求中重放会打断活动事务 */
     session_slot_t *sess = session_get(session_id);
@@ -1078,11 +1090,15 @@ static char *server_exec_sql(server_t *server, const char *sql,
         memset(&r, 0, sizeof(r));
         if (st.type == STMT_BEGIN)
         {
+            if (sess->txn != NULL)
+            {
+                return json_err("当前会话已有活动事务，请先 COMMIT 或 ROLLBACK");
+            }
             txn_t *nt = NULL;
             int rc = txn_begin(db_path, &nt);
             if (rc == 1)
             {
-                return json_err("已有活动事务，请先 COMMIT 或 ROLLBACK");
+                return json_err("活动事务数量已达上限（8 个），请先提交或回滚其它事务");
             }
             if (rc != 0)
             {
@@ -1194,7 +1210,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
                 {
                     gpg->close(gpg);
                     free(gr.buf);
-                    return json_err("通用表查询失败（schema 损坏 / IO 错误）");
+                    return json_db_err("通用表查询失败（schema 损坏 / IO 错误）");
                 }
                 gpg->close(gpg);
                 clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -1254,7 +1270,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
             if (arc != 0)
             {
                 free(ar.buf);
-                return json_err("聚合查询失败（表不存在 / 索引损坏 / IO 错误）");
+                return json_db_err("聚合查询失败（表不存在 / 索引损坏 / IO 错误）");
             }
             char cols[1024];
             if (agg_columns_json(&st, cols, sizeof(cols)) != 0)
@@ -1290,7 +1306,7 @@ static char *server_exec_sql(server_t *server, const char *sql,
         if (rc != 0)
         {
             sql_collect_free(&sc);
-            return json_err("查询失败（表不存在 / 索引损坏 / IO 错误）");
+            return json_db_err("查询失败（表不存在 / 索引损坏 / IO 错误）");
         }
         char extra[64];
         snprintf(extra, sizeof(extra), "查询用时 %.3f ms", ms);
@@ -1328,13 +1344,15 @@ static char *server_exec_sql(server_t *server, const char *sql,
         }
         if (rc != 0)
         {
+            int lock_fail = (lock_mgr_last_error()[0] != '\0');
             if (txn != NULL && txn->is_active(txn))
             {
                 (void)txn->rollback(txn);
                 sess->txn = NULL;
-                return json_err("更新失败，事务已回滚");
+                return lock_fail ? json_err(lock_mgr_last_error())
+                                 : json_err("更新失败，事务已回滚");
             }
-            return json_err("更新失败");
+            return json_db_err("更新失败");
         }
         rows_t r;
         memset(&r, 0, sizeof(r));
@@ -1349,13 +1367,15 @@ static char *server_exec_sql(server_t *server, const char *sql,
         }
         if (rc != 0)
         {
+            int lock_fail = (lock_mgr_last_error()[0] != '\0');
             if (txn != NULL && txn->is_active(txn))
             {
                 (void)txn->rollback(txn);
                 sess->txn = NULL;
-                return json_err("删除失败，事务已回滚");
+                return lock_fail ? json_err(lock_mgr_last_error())
+                                 : json_err("删除失败，事务已回滚");
             }
-            return json_err("删除失败");
+            return json_db_err("删除失败");
         }
         rows_t r;
         memset(&r, 0, sizeof(r));
@@ -1393,10 +1413,33 @@ static char *server_exec_sql(server_t *server, const char *sql,
             }
             if (itbl.hdr.version == DB_TABLE_VERSION_SCHEMA)
             {
+                /* 通用表 INSERT 也走事务：自动提交时创建隐式事务，保证 undo 与页锁 */
+                txn_t *impl_it = NULL;
+                txn_t *itxn = txn;
+                if (itxn == NULL)
+                {
+                    if (txn_begin(db_path, &impl_it) != 0)
+                    {
+                        ipg->close(ipg);
+                        return json_err("插入失败（开启隐式事务失败，活动事务槽位可能已满）");
+                    }
+                    itxn = impl_it;
+                    ipg->close(ipg);
+                    ipg = pager_open_txn(db_path, 1, itxn);
+                    if (ipg == NULL)
+                    {
+                        (void)impl_it->rollback(impl_it);
+                        return json_err("打开数据文件失败");
+                    }
+                }
                 table_schema_t isch;
                 if (schema_load(ipg, itbl.hdr.meta_page, &isch) != 0)
                 {
                     ipg->close(ipg);
+                    if (impl_it != NULL)
+                    {
+                        (void)impl_it->rollback(impl_it);
+                    }
                     return json_err("表结构定义损坏");
                 }
                 const char *vals[GEN_MAX_COLS];
@@ -1409,25 +1452,41 @@ static char *server_exec_sql(server_t *server, const char *sql,
                 errmsg[0] = '\0';
                 gen_insert_out_t go;
                 memset(&go, 0, sizeof(go));
-                int irc = genrow_insert(db_path, (txn != NULL ? txn->get_id(txn) : 0), ipg, &itbl.hdr, &isch,
+                int irc = genrow_insert(db_path, (itxn != NULL ? itxn->get_id(itxn) : 0), ipg, &itbl.hdr, &isch,
                                         vals, st.ins_null, st.nins, &go, errmsg,
                                         sizeof(errmsg));
                 ipg->close(ipg);
                 if (irc == 1)
                 {
+                    if (impl_it != NULL)
+                    {
+                        (void)impl_it->rollback(impl_it);
+                    }
                     char em[256];
                     snprintf(em, sizeof(em), "插入失败：%s", errmsg);
                     return json_err(em);
                 }
                 if (irc != 0)
                 {
+                    int lock_fail = (lock_mgr_last_error()[0] != '\0');
+                    if (impl_it != NULL)
+                    {
+                        (void)impl_it->rollback(impl_it);
+                        return lock_fail ? json_err(lock_mgr_last_error())
+                                         : json_err("插入失败");
+                    }
                     if (txn != NULL && txn->is_active(txn))
                     {
                         (void)txn->rollback(txn);
                         sess->txn = NULL;
-                        return json_err("插入失败，事务已回滚");
+                        return lock_fail ? json_err(lock_mgr_last_error())
+                                         : json_err("插入失败，事务已回滚");
                     }
-                    return json_err("插入失败");
+                    return json_db_err("插入失败");
+                }
+                if (impl_it != NULL && impl_it->commit(impl_it) != 0)
+                {
+                    return json_err("插入失败（提交隐式事务出错）");
                 }
                 rows_t r;
                 memset(&r, 0, sizeof(r));
@@ -1453,13 +1512,15 @@ static char *server_exec_sql(server_t *server, const char *sql,
         }
         if (rc != 0)
         {
+            int lock_fail = (lock_mgr_last_error()[0] != '\0');
             if (txn != NULL && txn->is_active(txn))
             {
                 (void)txn->rollback(txn);
                 sess->txn = NULL;
-                return json_err("插入失败，事务已回滚");
+                return lock_fail ? json_err(lock_mgr_last_error())
+                                 : json_err("插入失败，事务已回滚");
             }
-            return json_err("插入失败");
+            return json_db_err("插入失败");
         }
         rows_t r;
         memset(&r, 0, sizeof(r));

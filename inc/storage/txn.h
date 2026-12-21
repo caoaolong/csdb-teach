@@ -6,16 +6,13 @@
 
 #include "engine.h"
 
-/* 显式事务（v4.6 会话化：事务状态收进 txn_t 对象，不再用文件级全局变量）。
- *
- * 模型：每条写语句仍即时刷数据页并写 WAL，但事务内不打 CHECKPOINT；
- * 页第一次被改前由 pager 钩子把整页前像交给所属事务对象（内存一份 + WAL UNDO_PAGE 一份）。
- *   COMMIT   写 COMMIT 帧并 checkpoint，此前的修改全部生效；
- *   ROLLBACK 用内存前像整页还原、截断新页，再写 ABORT + checkpoint；
- *   进程崩溃在 COMMIT 前：重启 redo_recover 按 undo 前像完成同样的回退。
- *
- * 教学版同一时刻仍只允许一个活动事务（txn_begin 会拒绝第二个），
- * 但“哪个会话持有事务”由调用方保存句柄（见 serve_exec.c 的会话表）。
+/* 显式事务（v6 多活动事务 + 页级锁）：
+ *   同一时刻允许最多 TXN_REG_MAX 个事务并行存在（不同会话各持一个 txn_t 句柄）。
+ *   事务内修改页时：先请求页级 X 锁（直到 COMMIT/ROLLBACK 释放），
+ *   页第一次被改前把整页前像写入本事务的 undo 记录（undo 文件按 txn_id 隔离）。
+ *   COMMIT   补齐 redo、写 COMMIT 帧、只清理本事务 undo 并释放锁；不强制刷数据页；
+ *   ROLLBACK 用本事务 undo 前像整页还原、按增长起点截断本事务新页、写 ABORT 并释放锁；
+ *   进程崩溃：redo_recover 按 txn_id 重放已提交事务、逐个回滚未提交事务。
  */
 
 typedef struct txn txn_t;
@@ -35,6 +32,8 @@ struct txn
     int active;
     uint32_t id;
     uint32_t init_npage;
+    int grew;           /* 是否扩展过数据文件 */
+    uint32_t grow_npage; /* 首次扩展前的页数：回滚只截断到该页数 */
     char path[PATH_CAP];
     undo_entry_t *undo;
     size_t n;
@@ -56,14 +55,14 @@ struct txn
 };
 
 /* 开启事务：成功返回 0 且 *out 为句柄（调用方用 txn_commit/txn_rollback 结束并释放）；
- * 已有活动事务返回 1（*out 置 NULL）；IO 错误返回 -1（*out 置 NULL）。 */
+ * 活动事务槽位已满返回 1（*out 置 NULL）；IO 错误返回 -1（*out 置 NULL）。 */
 int txn_begin(const char *db_path, txn_t **out);
 
-/* 提交：写 COMMIT + CHECKPOINT，清空前像并释放句柄。
+/* 提交：补齐 redo 并写 COMMIT，只清理本事务 undo 并释放本事务锁（不强制刷数据页）。
  * 返回 0 成功；1 句柄无效/事务未激活；-1 IO 错误（事务仍活动，可再 ROLLBACK）。 */
 int txn_commit(txn_t *txn);
 
-/* 回滚：还原所有已捕获页并截断事务新页，写 ABORT + CHECKPOINT，释放句柄。
+/* 回滚：用本事务 undo 还原并截断本事务新页，写 ABORT，清理本事务 undo 并释放锁。
  * 返回 0 成功；1 句柄无效/事务未激活；-1 过程中有 IO 错误（句柄仍被释放）。 */
 int txn_rollback(txn_t *txn);
 

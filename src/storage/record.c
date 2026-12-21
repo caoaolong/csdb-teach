@@ -137,6 +137,10 @@ int db_data_page_new(pager_t *pg, db_header_t *hdr, uint32_t *page_out)
     }
     if (hdr->data_last != 0)
     {
+        if (pg->lock_x(pg, hdr->data_last) != 0)
+        {
+            return -1;
+        }
         unsigned char *last = NULL;
         if (pg->get(pg, hdr->data_last, &last) != 0)
         {
@@ -227,6 +231,10 @@ int db_free_page_pop(pager_t *pg, db_header_t *hdr, uint32_t *page_out)
 
 int db_free_page_push(pager_t *pg, db_header_t *hdr, uint32_t page_no)
 {
+    if (pg->lock_x(pg, page_no) != 0)
+    {
+        return -1;
+    }
     unsigned char *p = NULL;
     if (pg->get(pg, page_no, &p) != 0)
     {

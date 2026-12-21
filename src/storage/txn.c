@@ -7,13 +7,14 @@
 #include <time.h>
 
 #include "engine.h"
+#include "lock.h"
 #include "pager.h"
 #include "page.h"
 #include "redo.h"
 #include "txn.h"
 #include "undo.h"
 
-/* 活动事务登记（教学版只允许一个，登记用于拒绝并发第二个事务） */
+/* 活动事务登记：v6 起允许多个会话并行持有事务（最多 TXN_REG_MAX 个） */
 #define TXN_REG_MAX 8
 struct txn_mgr
 {
@@ -169,6 +170,43 @@ uint32_t txn_get_id(const txn_t *t)
     return (t != NULL && t->active) ? t->id : 0;
 }
 
+static int mgr_id_in_use(const txn_mgr_t *m, uint32_t id)
+{
+    for (size_t i = 0; i < m->count; i++)
+    {
+        if (m->slots[i] != NULL && m->slots[i]->id == id)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t mgr_next_id(const txn_mgr_t *m)
+{
+    static uint32_t seed = 0;
+    if (seed == 0)
+    {
+        seed = (uint32_t)(time(NULL) & 0x7fffffffu);
+        if (seed == 0)
+        {
+            seed = 1;
+        }
+    }
+    for (;;)
+    {
+        seed++;
+        if (seed == 0)
+        {
+            seed = 1;
+        }
+        if (!mgr_id_in_use(m, seed))
+        {
+            return seed;
+        }
+    }
+}
+
 static int mgr_begin(txn_mgr_t *m, const char *db_path, txn_t **out)
 {
     if (out != NULL)
@@ -179,9 +217,9 @@ static int mgr_begin(txn_mgr_t *m, const char *db_path, txn_t **out)
     {
         return -1;
     }
-    if (m->has_active(m))
+    if (m->count >= TXN_REG_MAX)
     {
-        return 1; /* 已有活动事务 */
+        return 1; /* 活动事务槽位已满 */
     }
     uint32_t npage = count_pages(db_path);
     if (npage == 0)
@@ -189,12 +227,7 @@ static int mgr_begin(txn_mgr_t *m, const char *db_path, txn_t **out)
         return -1;
     }
 
-    /* 进程内单调即可；跨进程恢复只看最后一个 BEGIN 段 */
-    uint32_t id = (uint32_t)(time(NULL) & 0x7fffffffu);
-    if (id == 0)
-    {
-        id = 1;
-    }
+    uint32_t id = mgr_next_id(m);
     if (redo_txn_begin(db_path, id, npage) != 0)
     {
         return -1;
@@ -204,12 +237,13 @@ static int mgr_begin(txn_mgr_t *m, const char *db_path, txn_t **out)
     if (t == NULL)
     {
         (void)redo_txn_abort(db_path, id);
-        (void)redo_checkpoint(db_path);
         return -1;
     }
     snprintf(t->path, sizeof(t->path), "%s", db_path);
     t->id = id;
     t->init_npage = npage;
+    t->grew = 0;
+    t->grow_npage = 0;
     t->active = 1;
     t->mgr = m;
     t->commit = txn_commit;
@@ -224,7 +258,6 @@ static int mgr_begin(txn_mgr_t *m, const char *db_path, txn_t **out)
     {
         free(t);
         (void)redo_txn_abort(db_path, id);
-        (void)redo_checkpoint(db_path);
         return 1;
     }
     *out = t;
@@ -404,6 +437,7 @@ int txn_rollback_to_savepoint(txn_t *t, const char *name)
     }
     else
     {
+        pg->no_lock = 1; /* 还原页由本事务自己持有 X 锁，不重复请求锁 */
         for (size_t i = 0; i < sp->n; i++)
         {
             if (sp->pages[i].page_no >= sp->npage)
@@ -425,8 +459,16 @@ int txn_rollback_to_savepoint(txn_t *t, const char *name)
         pg->close(pg);
     }
 
-    /* 2. 截断保存点之后新增长的文件 */
-    if (db_truncate_pages(t->path, sp->npage) != 0)
+    /* 2. 截断保存点之后新增长的文件页。
+     *    若本事务在保存点之后才开始扩展文件，扩展起点可能晚于保存点页数（期间别的
+     *    事务可能已提交增长），只截到本事务的增长起点，避免误删已提交页。 */
+    uint32_t trunc_to = sp->npage;
+    if (t->grew && t->grow_npage > trunc_to)
+    {
+        trunc_to = t->grow_npage;
+    }
+    uint32_t cur_npage = count_pages(t->path);
+    if (cur_npage > trunc_to && db_truncate_pages(t->path, trunc_to) != 0)
     {
         rc = -1;
     }
@@ -483,8 +525,10 @@ int txn_commit(txn_t *t)
         return -1;
     }
     /* COMMIT 只保证 redo 提交点持久化，不强制刷数据页；
-     * 已提交事务不再需要 undo，先清空 undo 文件（崩溃恢复只回滚未提交事务）。 */
-    (void)undo_reset(t->path);
+     * 已提交事务不再需要 undo：只删除本事务的 undo 记录，其它活动事务前像保留。 */
+    (void)undo_remove_txn(t->path, t->id);
+    /* 严格 2PL：提交成功后一次性释放本事务持有的全部页锁 */
+    lock_mgr_default()->release_owner(lock_mgr_default(), t->id);
     /* 脏页数 / redo 日志超过阈值时才触发独立 checkpoint（否则脏页留在缓冲池） */
     (void)redo_maybe_checkpoint(t->path);
 
@@ -518,9 +562,11 @@ int txn_rollback(txn_t *t)
     }
     else
     {
+        pg->no_lock = 1; /* 回滚还原由本事务自己持有锁，不再请求锁 */
+        uint32_t new_start = t->grew ? t->grow_npage : 0xFFFFFFFFu;
         for (size_t i = 0; i < t->n; i++)
         {
-            if (t->undo[i].page_no >= t->init_npage)
+            if (new_start != 0xFFFFFFFFu && t->undo[i].page_no >= new_start)
             {
                 continue; /* 事务中新分配的页：截断回收 */
             }
@@ -539,18 +585,25 @@ int txn_rollback(txn_t *t)
         pg->close(pg);
     }
 
-    /* 2. 截断事务期间增长的文件（即使上面失败也尝试，尽量回到原页数） */
-    if (db_truncate_pages(t->path, t->init_npage) != 0)
+    /* 2. 只截断本事务扩展出来的新页（其它并发事务此前提交的增长页保留） */
+    if (t->grew)
     {
-        rc = -1;
+        uint32_t cur_npage = count_pages(t->path);
+        if (cur_npage > t->grow_npage &&
+            db_truncate_pages(t->path, t->grow_npage) != 0)
+        {
+            rc = -1;
+        }
     }
 
-    /* 3. ABORT + CHECKPOINT 封口；若 ABORT 没写成，崩溃恢复会按 undo 前像重做撤销 */
+    /* 3. ABORT 封口并只清理本事务 undo；若 ABORT 没写成，崩溃恢复会按 undo 前像重做撤销 */
     if (redo_txn_abort(t->path, t->id) != 0)
     {
         fprintf(stderr, "回滚：ABORT 日志写入失败（重启后将自动撤销）\n");
         rc = -1;
     }
+    (void)undo_remove_txn(t->path, t->id);
+    lock_mgr_default()->release_owner(lock_mgr_default(), t->id);
     (void)redo_checkpoint(t->path);
 
     savepoints_clear(t);

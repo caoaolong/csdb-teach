@@ -331,10 +331,16 @@ int redo_txn_abort(const char *db_path, uint32_t txn_id)
     return redo_append_rec(db_path, REDO_TXN_ABORT, txn_id, 0, NULL, 0, NULL);
 }
 
-/* 扫描 redo 判断是否有未封口事务：BEGIN 后没有 COMMIT/ABORT 即活动 */
-static int scan_active_txn(const char *path, int *active_out)
+int redo_txn_grow(const char *db_path, uint32_t txn_id, uint32_t grow_npage)
 {
-    *active_out = 0;
+    return redo_append_rec(db_path, REDO_TXN_GROW, txn_id, 0, &grow_npage,
+                           sizeof(grow_npage), NULL);
+}
+
+/* 扫描 redo 统计尚未封口（BEGIN 后无 COMMIT/ABORT）的事务数 */
+static int scan_active_txns(const char *path, int *count_out)
+{
+    *count_out = 0;
     FILE *fp = fopen(path, "rb");
     if (fp == NULL)
     {
@@ -358,8 +364,10 @@ static int scan_active_txn(const char *path, int *active_out)
         fclose(fp);
         return 1;
     }
+    enum { SCAN_MAX_ACTIVE = 256 };
+    uint32_t active[SCAN_MAX_ACTIVE];
+    size_t nactive = 0;
     long long pos = (long long)REDO_HDR_SIZE;
-    int active = 0;
     while (pos + (long long)REDO_REC_HDR_SIZE <= size)
     {
         if (fseeko(fp, pos, SEEK_SET) != 0)
@@ -369,23 +377,43 @@ static int scan_active_txn(const char *path, int *active_out)
         redo_rec_hdr_t rh;
         if (fread(&rh, sizeof(rh), 1, fp) != 1 ||
             memcmp(rh.magic, REC_MAGIC, 8) != 0 || rh.version != 1 ||
-            rh.type < REDO_PAGE || rh.type > REDO_CHECKPOINT ||
+            rh.type < REDO_PAGE || rh.type > REDO_TXN_GROW ||
             pos + (long long)REDO_REC_HDR_SIZE + (long long)rh.len > size)
         {
             break;
         }
         if (rh.type == REDO_TXN_BEGIN)
         {
-            active = 1;
+            int found = 0;
+            for (size_t i = 0; i < nactive; i++)
+            {
+                if (active[i] == rh.txn_id)
+                {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found && nactive < SCAN_MAX_ACTIVE)
+            {
+                active[nactive++] = rh.txn_id;
+            }
         }
         else if (rh.type == REDO_TXN_COMMIT || rh.type == REDO_TXN_ABORT)
         {
-            active = 0;
+            for (size_t i = 0; i < nactive; i++)
+            {
+                if (active[i] == rh.txn_id)
+                {
+                    active[i] = active[nactive - 1];
+                    nactive--;
+                    break;
+                }
+            }
         }
         pos += (long long)REDO_REC_HDR_SIZE + (long long)rh.len;
     }
     fclose(fp);
-    *active_out = active;
+    *count_out = (int)nactive;
     return 0;
 }
 
@@ -461,11 +489,11 @@ int redo_checkpoint(const char *db_path)
     fclose(fp);
 
     int active = 0;
-    if (scan_active_txn(path, &active) != 0)
+    if (scan_active_txns(path, &active) != 0)
     {
         return 1;
     }
-    if (active)
+    if (active > 0)
     {
         /* 有活动事务：只留检查点记录，不压缩也不清 undo */
         return 0;
@@ -519,7 +547,7 @@ int redo_maybe_checkpoint(const char *db_path)
         return 0; /* 未到阈值：COMMIT/自动提交不刷数据页 */
     }
     int active = 0;
-    if (scan_active_txn(path, &active) == 0 && active)
+    if (scan_active_txns(path, &active) == 0 && active > 0)
     {
         return 0; /* 有活动事务时不做会刷全库脏页的 checkpoint */
     }
@@ -553,6 +581,8 @@ typedef struct
 {
     uint32_t txn_id;
     uint32_t npage;
+    uint32_t grow_npage;
+    int grew;
     int committed;
     int aborted;
 } rec_inst_t;
@@ -599,7 +629,6 @@ int redo_recover(const char *db_path)
     size_t ninst = 0, capinst = 0;
     rec_page_t *pages = NULL;
     size_t npages = 0, cappages = 0;
-    int open_inst = -1;
     int rc_ok = 0;
 
     long long pos = (long long)REDO_HDR_SIZE;
@@ -612,7 +641,7 @@ int redo_recover(const char *db_path)
         redo_rec_hdr_t rh;
         if (fread(&rh, sizeof(rh), 1, rf) != 1 ||
             memcmp(rh.magic, REC_MAGIC, 8) != 0 || rh.version != 1 ||
-            rh.type < REDO_PAGE || rh.type > REDO_CHECKPOINT ||
+            rh.type < REDO_PAGE || rh.type > REDO_TXN_GROW ||
             pos + (long long)REDO_REC_HDR_SIZE + (long long)rh.len > size)
         {
             break; /* 尾部半条记录：忽略 */
@@ -648,25 +677,49 @@ int redo_recover(const char *db_path)
             }
             insts[ninst].txn_id = rh.txn_id;
             insts[ninst].npage = npage;
+            insts[ninst].grow_npage = 0;
+            insts[ninst].grew = 0;
             insts[ninst].committed = 0;
             insts[ninst].aborted = 0;
-            open_inst = (int)ninst;
             ninst++;
         }
-        else if (rh.type == REDO_TXN_COMMIT)
+        else if (rh.type == REDO_TXN_COMMIT || rh.type == REDO_TXN_ABORT)
         {
-            if (open_inst >= 0 && insts[open_inst].txn_id == rh.txn_id)
+            /* 多活动事务：按 txn_id 找最近的同类实例，不假设只有一个 open 事务 */
+            for (size_t i = ninst; i > 0; i--)
             {
-                insts[open_inst].committed = 1;
-                open_inst = -1;
+                rec_inst_t *inst = &insts[i - 1];
+                if (inst->txn_id == rh.txn_id && !inst->committed && !inst->aborted)
+                {
+                    if (rh.type == REDO_TXN_COMMIT)
+                    {
+                        inst->committed = 1;
+                    }
+                    else
+                    {
+                        inst->aborted = 1;
+                    }
+                    break;
+                }
             }
         }
-        else if (rh.type == REDO_TXN_ABORT)
+        else if (rh.type == REDO_TXN_GROW)
         {
-            if (open_inst >= 0 && insts[open_inst].txn_id == rh.txn_id)
+            uint32_t grow_npage = 0;
+            if (rh.len >= sizeof(grow_npage) &&
+                fseeko(rf, pos + (long long)REDO_REC_HDR_SIZE, SEEK_SET) == 0 &&
+                fread(&grow_npage, sizeof(grow_npage), 1, rf) == 1)
             {
-                insts[open_inst].aborted = 1;
-                open_inst = -1;
+                for (size_t i = ninst; i > 0; i--)
+                {
+                    if (insts[i - 1].txn_id == rh.txn_id &&
+                        !insts[i - 1].committed && !insts[i - 1].aborted)
+                    {
+                        insts[i - 1].grow_npage = grow_npage;
+                        insts[i - 1].grew = 1;
+                        break;
+                    }
+                }
             }
         }
         else if (rh.type == REDO_PAGE)
@@ -693,17 +746,17 @@ int redo_recover(const char *db_path)
             p->len = rh.len;
             p->lsn = rh.lsn;
             p->payload_off = pos + (long long)REDO_REC_HDR_SIZE;
-            if (rh.txn_id == 0)
+            p->inst = -1;
+            if (rh.txn_id != 0)
             {
-                p->inst = -1;
-            }
-            else if (open_inst >= 0 && insts[open_inst].txn_id == rh.txn_id)
-            {
-                p->inst = open_inst;
-            }
-            else
-            {
-                p->inst = -1;
+                for (size_t i = ninst; i > 0; i--)
+                {
+                    if (insts[i - 1].txn_id == rh.txn_id)
+                    {
+                        p->inst = (int)(i - 1);
+                        break;
+                    }
+                }
             }
         }
         pos = rec_end;
@@ -812,7 +865,7 @@ int redo_recover(const char *db_path)
         return 1;
     }
 
-    /* 2. 未提交事务：用 undo 前像整页还原、截断新页，再补 ABORT */
+    /* 2. 未提交事务：用 undo 前像整页还原，并截断确实由未提交事务扩展出的页，再补 ABORT */
     size_t nuncommitted = 0;
     uint32_t trunc_npage = 0;
     for (size_t i = 0; i < ninst; i++)
@@ -820,9 +873,10 @@ int redo_recover(const char *db_path)
         if (!insts[i].committed && !insts[i].aborted)
         {
             nuncommitted++;
-            if (insts[i].npage > 0 && (trunc_npage == 0 || insts[i].npage < trunc_npage))
+            if (insts[i].grew && insts[i].grow_npage > 0 &&
+                (trunc_npage == 0 || insts[i].grow_npage < trunc_npage))
             {
-                trunc_npage = insts[i].npage;
+                trunc_npage = insts[i].grow_npage;
             }
         }
     }
@@ -870,24 +924,23 @@ int redo_recover(const char *db_path)
                 }
                 upos += (long long)UNDO_REC_HDR_SIZE + (long long)PAGE_SIZE;
                 int belongs = 0;
-                uint32_t inst_npage = 0;
+                int skip_new_page = 0;
                 for (size_t i = 0; i < ninst; i++)
                 {
                     if (!insts[i].committed && !insts[i].aborted &&
                         insts[i].txn_id == rec.txn_id)
                     {
                         belongs = 1;
-                        inst_npage = insts[i].npage;
+                        if (insts[i].grew && rec.page_no >= insts[i].grow_npage)
+                        {
+                            skip_new_page = 1; /* 该事务新分配的页交给截断 */
+                        }
                         break;
                     }
                 }
-                if (!belongs)
+                if (!belongs || skip_new_page)
                 {
                     continue;
-                }
-                if (inst_npage > 0 && rec.page_no >= inst_npage)
-                {
-                    continue; /* 新分配的页交给截断 */
                 }
                 long long off = (long long)rec.page_no * (long long)PAGE_SIZE;
                 if (fseeko(dbf, off, SEEK_SET) != 0 ||

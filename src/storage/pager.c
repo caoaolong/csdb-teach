@@ -8,6 +8,7 @@
 
 #include "bufpool.h"
 #include "engine.h"
+#include "lock.h"
 #include "pager.h"
 #include "page.h"
 #include "redo.h"
@@ -19,6 +20,7 @@ static void pager_bind_ops(pager_t *pg)
     pg->disable_redo = pager_disable_redo;
     pg->get = pager_get;
     pg->mark_dirty = pager_mark_dirty;
+    pg->lock_x = pager_lock_x;
     pg->flush = pager_flush;
     pg->log_dirty = pager_log_dirty;
     pg->ensure = pager_ensure;
@@ -138,11 +140,45 @@ void pager_disable_redo(pager_t *pg)
     }
 }
 
+static uint32_t pager_lock_owner(const pager_t *pg)
+{
+    if (pg != NULL && pg->txn != NULL && pg->txn->is_active != NULL &&
+        pg->txn->is_active(pg->txn))
+    {
+        return pg->txn->get_id(pg->txn);
+    }
+    return 0; /* 自动提交 / DDL / import：语句结束（pager_close）释放 */
+}
+
+static int pager_lock_page(pager_t *pg, uint32_t page_no, int mode)
+{
+    if (pg == NULL || pg->no_lock)
+    {
+        return 0;
+    }
+    lock_mgr_t *lm = lock_mgr_default();
+    int rc = lm->acquire(lm, pg->path, page_no, pager_lock_owner(pg), mode);
+    return rc == 0 ? 0 : -1;
+}
+
+/* 只对数据/索引页加读锁；元数据页（目录/表块/schema）读不加锁，写时再加 X 锁 */
+static int page_needs_read_lock(uint16_t type)
+{
+    return type == PT_DATA || type == PT_IDX_LEAF || type == PT_IDX_INNER;
+}
+
 void pager_close(pager_t *pg)
 {
     if (pg == NULL)
     {
         return;
+    }
+    /* 非事务句柄（owner=0）在语句结束时释放它请求的临时页锁；
+     * 事务句柄的锁由 COMMIT/ROLLBACK 统一释放（严格 2PL）。 */
+    if (!pg->no_lock && pager_lock_owner(pg) == 0)
+    {
+        lock_mgr_t *lm = lock_mgr_default();
+        lm->release_owner_path(lm, 0, pg->path);
     }
     /* 只释放句柄：脏页留在共享缓冲池中，由淘汰 / CHECKPOINT / 显式 flush 刷盘 */
     fclose(pg->fp);
@@ -180,6 +216,23 @@ int pager_grow(pager_t *pg, uint32_t *page_out)
     {
         return -1;
     }
+    /* 增长文件用伪页锁串行化：避免并发 rollback 截断别的已提交事务新页 */
+    if (pager_lock_page(pg, LOCK_PAGE_EXTENT, LOCK_EXCLUSIVE) != 0)
+    {
+        return -1;
+    }
+    uint32_t owner = pager_lock_owner(pg);
+    if (owner != 0 && pg->txn != NULL && pg->txn->is_active != NULL &&
+        pg->txn->is_active(pg->txn) && !pg->txn->grew)
+    {
+        uint32_t start = pg->npage;
+        if (redo_txn_grow(pg->path, owner, start) != 0)
+        {
+            return -1;
+        }
+        pg->txn->grew = 1;
+        pg->txn->grow_npage = start;
+    }
     uint32_t no = pg->npage;
     if (pg->ensure(pg, no + 1) != 0)
     {
@@ -191,6 +244,10 @@ int pager_grow(pager_t *pg, uint32_t *page_out)
 
 int pager_init_page(pager_t *pg, uint32_t page_no, uint16_t type, uint16_t level)
 {
+    if (pg == NULL || pg->lock_x(pg, page_no) != 0)
+    {
+        return -1;
+    }
     unsigned char *p = NULL;
     if (pg->get(pg, page_no, &p) != 0)
     {
@@ -274,13 +331,31 @@ int pager_get(pager_t *pg, uint32_t page_no, unsigned char **page_out)
         fr->txn_id = 0;
         memcpy(fr->clean, fr->data, PAGE_SIZE);
     }
+    if (page_needs_read_lock(page_hdr(fr->data)->page_type) &&
+        pager_lock_page(pg, page_no, LOCK_SHARED) != 0)
+    {
+        return -1;
+    }
     *page_out = fr->data;
     return 0;
+}
+
+int pager_lock_x(pager_t *pg, uint32_t page_no)
+{
+    if (pg == NULL || !pg->writable)
+    {
+        return -1;
+    }
+    return pager_lock_page(pg, page_no, LOCK_EXCLUSIVE);
 }
 
 int pager_mark_dirty(pager_t *pg, uint32_t page_no)
 {
     if (pg == NULL || !pg->writable)
+    {
+        return -1;
+    }
+    if (pg->lock_x(pg, page_no) != 0)
     {
         return -1;
     }
@@ -313,6 +388,10 @@ int pager_mark_dirty(pager_t *pg, uint32_t page_no)
 int pager_restore_page(pager_t *pg, uint32_t page_no, const unsigned char *image)
 {
     if (pg == NULL || image == NULL || !pg->writable)
+    {
+        return -1;
+    }
+    if (pg->lock_x(pg, page_no) != 0)
     {
         return -1;
     }
@@ -426,6 +505,10 @@ int pager_write(pager_t *pg, int64_t off, const void *buf, size_t len)
     if ((uint64_t)page_off + len > PAGE_SIZE)
     {
         fprintf(stderr, "pager_write: 跨页或越界（教学格式行不应跨页）\n");
+        return -1;
+    }
+    if (pg->lock_x(pg, page_no) != 0)
+    {
         return -1;
     }
     if (pg->ensure(pg, page_no + 1) != 0)

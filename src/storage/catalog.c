@@ -190,6 +190,10 @@ static int catalog_slot_new(pager_t *pg, db_lib_t *lib, const char *name,
         return -1;
     }
     db_catalog_slot_t *s = cat_slot(p, (int)h->n_slots);
+    if (pg->lock_x(pg, lib->catalog_page) != 0)
+    {
+        return -1;
+    }
     memset(s, 0, sizeof(*s));
     snprintf(s->name, sizeof(s->name), "%.31s", name);
     s->meta_page = meta_page;
@@ -342,6 +346,10 @@ int db_table_store(pager_t *pg, const db_table_t *tbl)
 /* 把一页挂进库级空闲页链（不改变 lib 的落盘时机，由调用方统一存） */
 static void push_free_page(pager_t *pg, db_lib_t *lib, uint32_t page_no)
 {
+    if (pg->lock_x(pg, page_no) != 0)
+    {
+        return;
+    }
     unsigned char *p = NULL;
     if (pg->get(pg, page_no, &p) != 0)
     {
@@ -467,6 +475,10 @@ int db_table_drop(pager_t *pg, db_lib_t *lib, const char *name)
     push_free_page(pg, lib, meta_page);
 
     /* 目录槽清空（保持槽数不变，后续建表可复用） */
+    if (pg->lock_x(pg, lib->catalog_page) != 0)
+    {
+        return -1;
+    }
     if (pg->get(pg, lib->catalog_page, &cp) != 0)
     {
         return -1;

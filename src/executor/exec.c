@@ -46,6 +46,29 @@ static pager_t *open_table(const char *db_path, txn_t *txn, const char *table,
     return pg;
 }
 
+/* 自动提交 DML：调用方未提供事务时创建隐式事务，保证 undo / 页锁完整；
+ * EXEC_END 统一提交或回滚隐式事务并返回原结果码。 */
+#define EXEC_END(impl, code, ok)                                      \
+    do                                                               \
+    {                                                                \
+        int _rc = (code);                                            \
+        if ((impl) != NULL)                                          \
+        {                                                            \
+            if (ok)                                                  \
+            {                                                        \
+                if ((impl)->commit(impl) != 0)                       \
+                {                                                    \
+                    _rc = -2;                                        \
+                }                                                    \
+            }                                                        \
+            else                                                     \
+            {                                                        \
+                (void)(impl)->rollback(impl);                        \
+            }                                                        \
+        }                                                            \
+        return _rc;                                                  \
+    } while (0)
+
 /* 默认表名（语句未给 FROM 表名时使用） */
 #define DEFAULT_TABLE "students"
 
@@ -1090,11 +1113,21 @@ int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct 
 
 int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
 {
+    txn_t *impl = NULL;
+    txn_t *use = txn;
+    if (use == NULL)
+    {
+        if (txn_begin(db_path, &impl) != 0)
+        {
+            return -2;
+        }
+        use = impl;
+    }
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, txn, st, 1, &hdr);
+    pager_t *pg = open_db(db_path, use, st, 1, &hdr);
     if (pg == NULL)
     {
-        return -2;
+        EXEC_END(impl, -2, 0);
     }
     row_loc_t loc;
     int rc = locate(pg, &hdr, st->qid, &loc);
@@ -1102,12 +1135,12 @@ int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
     {
         pg->close(pg);
         fprintf(stderr, "未找到 ID 为 %lld 的行\n", (long long)st->qid);
-        return 1;
+        EXEC_END(impl, 1, 0);
     }
     if (rc < 0)
     {
         pg->close(pg);
-        return -1;
+        EXEC_END(impl, -1, 0);
     }
 
     long long off = db_slot_to_off(loc.page, loc.slot, hdr.row_size);
@@ -1115,13 +1148,13 @@ int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
     if (off < 0 || pg->read(pg, off, &cur, sizeof(cur)) != 0)
     {
         pg->close(pg);
-        return -2;
+        EXEC_END(impl, -2, 0);
     }
     if (cur.id != st->qid)
     {
         pg->close(pg);
         fprintf(stderr, "索引与数据不一致，请重建索引\n");
-        return 1;
+        EXEC_END(impl, 1, 0);
     }
 
     /* 只改非主键列，索引不受影响；脏页留缓冲池，先写 REDO_PAGE，CHECKPOINT 时再落盘 */
@@ -1130,24 +1163,29 @@ int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
     {
         perror("更新失败");
         pg->close(pg);
-        return -2;
+        EXEC_END(impl, -2, 0);
     }
     pg->close(pg);
-    /* 事务内不打 checkpoint；自动提交仅按阈值触发独立 checkpoint */
-    if (txn == NULL)
-    {
-        (void)redo_maybe_checkpoint(db_path);
-    }
-    return 0;
+    EXEC_END(impl, 0, 1);
 }
 
 int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st)
 {
+    txn_t *impl = NULL;
+    txn_t *use = txn;
+    if (use == NULL)
+    {
+        if (txn_begin(db_path, &impl) != 0)
+        {
+            return -2;
+        }
+        use = impl;
+    }
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, txn, st, 1, &hdr);
+    pager_t *pg = open_db(db_path, use, st, 1, &hdr);
     if (pg == NULL)
     {
-        return -2;
+        EXEC_END(impl, -2, 0);
     }
     row_loc_t loc;
     int rc = locate(pg, &hdr, st->qid, &loc);
@@ -1155,12 +1193,12 @@ int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st)
     {
         pg->close(pg);
         fprintf(stderr, "未找到 ID 为 %lld 的行（或已被删除）\n", (long long)st->qid);
-        return 1;
+        EXEC_END(impl, 1, 0);
     }
     if (rc < 0)
     {
         pg->close(pg);
-        return -1;
+        EXEC_END(impl, -1, 0);
     }
 
     long long off = db_slot_to_off(loc.page, loc.slot, hdr.row_size);
@@ -1168,13 +1206,13 @@ int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st)
     if (off < 0 || pg->read(pg, off, &cur, sizeof(cur)) != 0)
     {
         pg->close(pg);
-        return -2;
+        EXEC_END(impl, -2, 0);
     }
     if (cur.id != st->qid)
     {
         pg->close(pg);
         fprintf(stderr, "索引与数据不一致，请重建索引\n");
-        return 1;
+        EXEC_END(impl, 1, 0);
     }
 
     int64_t tomb = TOMBSTONE_ID;
@@ -1185,24 +1223,29 @@ int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st)
     {
         fprintf(stderr, "删除失败\n");
         pg->close(pg);
-        return -2;
+        EXEC_END(impl, -2, 0);
     }
     pg->close(pg);
-    /* 事务内不打 checkpoint；自动提交仅按阈值触发独立 checkpoint */
-    if (txn == NULL)
-    {
-        (void)redo_maybe_checkpoint(db_path);
-    }
-    return 0;
+    EXEC_END(impl, 0, 1);
 }
 
 int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_out_t *out)
 {
+    txn_t *impl = NULL;
+    txn_t *use = txn;
+    if (use == NULL)
+    {
+        if (txn_begin(db_path, &impl) != 0)
+        {
+            return -2;
+        }
+        use = impl;
+    }
     db_header_t hdr;
-    pager_t *pg = open_db(db_path, txn, st, 1, &hdr);
+    pager_t *pg = open_db(db_path, use, st, 1, &hdr);
     if (pg == NULL)
     {
-        return -2;
+        EXEC_END(impl, -2, 0);
     }
 
     /* 判重 */
@@ -1212,12 +1255,12 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
     {
         pg->close(pg);
         fprintf(stderr, "ID 已存在: %lld\n", (long long)st->qid);
-        return 1;
+        EXEC_END(impl, 1, 0);
     }
     if (rc < 0)
     {
         pg->close(pg);
-        return -1;
+        EXEC_END(impl, -1, 0);
     }
 
     uint32_t rpp = db_rows_per_page(hdr.row_size);
@@ -1232,14 +1275,14 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
     if (frc < 0)
     {
         pg->close(pg);
-        return -2;
+        EXEC_END(impl, -2, 0);
     }
     if (frc == 0)
     {
         if (db_off_to_slot(slot_off, hdr.row_size, &page, &slot) != 0)
         {
             pg->close(pg);
-            return -1;
+            EXEC_END(impl, -1, 0);
         }
         reused = 1;
     }
@@ -1253,7 +1296,7 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
             if (pg->get(pg, last, &p) != 0)
             {
                 pg->close(pg);
-                return -2;
+                EXEC_END(impl, -2, 0);
             }
             used = page_hdr(p)->n_slots;
         }
@@ -1262,7 +1305,7 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
             if (db_data_page_new(pg, &hdr, &last) != 0)
             {
                 pg->close(pg);
-                return -2;
+                EXEC_END(impl, -2, 0);
             }
             used = 0;
         }
@@ -1274,7 +1317,7 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
     if (off < 0)
     {
         pg->close(pg);
-        return -1;
+        EXEC_END(impl, -1, 0);
     }
 
     /* 目标数据页的新页头：追加时槽数 +1，复用槽时不变 */
@@ -1282,7 +1325,7 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
     if (pg->get(pg, page, &pp) != 0)
     {
         pg->close(pg);
-        return -2;
+        EXEC_END(impl, -2, 0);
     }
     page_hdr_t post_page = *page_hdr(pp);
     if (!reused)
@@ -1308,24 +1351,24 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
     if (pg->write(pg, off, st->row, sizeof(student_t)) != 0)
     {
         pg->close(pg);
-        return -2;
+        EXEC_END(impl, -2, 0);
     }
     if (pg->get(pg, page, &pp) != 0)
     {
         pg->close(pg);
-        return -2;
+        EXEC_END(impl, -2, 0);
     }
     *page_hdr(pp) = post_page;
     if (pg->mark_dirty(pg, page) != 0)
     {
         pg->close(pg);
-        return -2;
+        EXEC_END(impl, -2, 0);
     }
     hdr = post;
     if (db_header_store(pg, &hdr) != 0)
     {
         pg->close(pg);
-        return -2;
+        EXEC_END(impl, -2, 0);
     }
     row_loc_t loc;
     loc.page = page;
@@ -1334,14 +1377,9 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
     {
         fprintf(stderr, "插入成功但索引更新失败，请重建索引\n");
         pg->close(pg);
-        return -2;
+        EXEC_END(impl, -2, 0);
     }
     pg->close(pg);
-    /* 事务内不打 checkpoint；自动提交仅按阈值触发独立 checkpoint */
-    if (txn == NULL)
-    {
-        (void)redo_maybe_checkpoint(db_path);
-    }
 
     if (out != NULL)
     {
@@ -1349,5 +1387,5 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
         out->write_off = off;
         out->old_count = old_count;
     }
-    return 0;
+    EXEC_END(impl, 0, 1);
 }

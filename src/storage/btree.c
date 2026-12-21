@@ -42,6 +42,17 @@ static int page_fetch(pager_t *pg, uint32_t page_no, uint16_t want_type,
     return 0;
 }
 
+/* 修改页前先拿 X 锁，再取页（避免与其它事务的读写冲突或先改后锁） */
+static int page_fetch_x(pager_t *pg, uint32_t page_no, uint16_t want_type,
+                        unsigned char **p_out, page_hdr_t **h_out)
+{
+    if (pg->lock_x(pg, page_no) != 0)
+    {
+        return -1;
+    }
+    return page_fetch(pg, page_no, want_type, p_out, h_out);
+}
+
 /* 返回 key <= target 的条目个数（即第一条 > target 的下标） */
 static uint32_t keys_le(const unsigned char *p, uint32_t n, int64_t key)
 {
@@ -187,7 +198,7 @@ static int leaf_split(pager_t *pg, uint32_t page, uint32_t newpage,
 {
     unsigned char *lp = NULL;
     page_hdr_t *lh = NULL;
-    if (page_fetch(pg, page, PT_IDX_LEAF, &lp, &lh) != 0)
+    if (page_fetch_x(pg, page, PT_IDX_LEAF, &lp, &lh) != 0)
     {
         return -1;
     }
@@ -202,7 +213,7 @@ static int leaf_split(pager_t *pg, uint32_t page, uint32_t newpage,
 
     unsigned char *np = NULL;
     page_hdr_t *nh = NULL;
-    if (page_fetch(pg, newpage, PT_IDX_LEAF, &np, &nh) != 0)
+    if (page_fetch_x(pg, newpage, PT_IDX_LEAF, &np, &nh) != 0)
     {
         return -1;
     }
@@ -218,7 +229,7 @@ static int leaf_split(pager_t *pg, uint32_t page, uint32_t newpage,
     {
         unsigned char *xp = NULL;
         page_hdr_t *xh = NULL;
-        if (page_fetch(pg, next, PT_IDX_LEAF, &xp, &xh) != 0)
+        if (page_fetch_x(pg, next, PT_IDX_LEAF, &xp, &xh) != 0)
         {
             return -1;
         }
@@ -244,7 +255,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
         }
         unsigned char *p = NULL;
         page_hdr_t *h = NULL;
-        if (page_fetch(pg, page, PT_IDX_LEAF, &p, &h) != 0)
+        if (page_fetch_x(pg, page, PT_IDX_LEAF, &p, &h) != 0)
         {
             return -1;
         }
@@ -291,7 +302,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
 
     unsigned char *lp = NULL;
     page_hdr_t *lh = NULL;
-    if (page_fetch(pg, page, PT_IDX_LEAF, &lp, &lh) != 0)
+    if (page_fetch_x(pg, page, PT_IDX_LEAF, &lp, &lh) != 0)
     {
         return -1;
     }
@@ -358,7 +369,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
         uint32_t at_hint = (uint32_t)path_pos[depth] + 1;
         unsigned char *pp = NULL;
         page_hdr_t *ph = NULL;
-        if (page_fetch(pg, par, PT_IDX_INNER, &pp, &ph) != 0)
+        if (page_fetch_x(pg, par, PT_IDX_INNER, &pp, &ph) != 0)
         {
             return -1;
         }
@@ -405,7 +416,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
 
         unsigned char *lp2 = NULL;
         page_hdr_t *lh2 = NULL;
-        if (page_fetch(pg, par, PT_IDX_INNER, &lp2, &lh2) != 0)
+        if (page_fetch_x(pg, par, PT_IDX_INNER, &lp2, &lh2) != 0)
         {
             return -1;
         }
@@ -420,7 +431,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
 
         unsigned char *np2 = NULL;
         page_hdr_t *nh2 = NULL;
-        if (page_fetch(pg, npar, PT_IDX_INNER, &np2, &nh2) != 0)
+        if (page_fetch_x(pg, npar, PT_IDX_INNER, &np2, &nh2) != 0)
         {
             return -1;
         }
@@ -437,7 +448,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
         {
             unsigned char *xp = NULL;
             page_hdr_t *xh = NULL;
-            if (page_fetch(pg, next, PT_IDX_INNER, &xp, &xh) != 0)
+            if (page_fetch_x(pg, next, PT_IDX_INNER, &xp, &xh) != 0)
             {
                 return -1;
             }
@@ -471,7 +482,7 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
         }
         unsigned char *rp = NULL;
         page_hdr_t *rh = NULL;
-        if (page_fetch(pg, root, PT_IDX_INNER, &rp, &rh) != 0)
+        if (page_fetch_x(pg, root, PT_IDX_INNER, &rp, &rh) != 0)
         {
             return -1;
         }
@@ -530,7 +541,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
 
     unsigned char *lp = NULL;
     page_hdr_t *lh = NULL;
-    if (page_fetch(pg, page, PT_IDX_LEAF, &lp, &lh) != 0)
+    if (page_fetch_x(pg, page, PT_IDX_LEAF, &lp, &lh) != 0)
     {
         return -1;
     }
@@ -652,7 +663,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
             uint32_t rnext = sib_left ? cnext : snext;
             unsigned char *lp2 = NULL;
             page_hdr_t *lh2 = NULL;
-            if (page_fetch(pg, left_page, ctype, &lp2, &lh2) != 0)
+            if (page_fetch_x(pg, left_page, ctype, &lp2, &lh2) != 0)
             {
                 return -1;
             }
@@ -675,7 +686,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
             {
                 unsigned char *xp = NULL;
                 page_hdr_t *xh = NULL;
-                if (page_fetch(pg, rnext, ctype, &xp, &xh) != 0)
+                if (page_fetch_x(pg, rnext, ctype, &xp, &xh) != 0)
                 {
                     return -1;
                 }
@@ -691,7 +702,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
             pn--;
             unsigned char *pp2 = NULL;
             page_hdr_t *ph2 = NULL;
-            if (page_fetch(pg, par, PT_IDX_INNER, &pp2, &ph2) != 0)
+            if (page_fetch_x(pg, par, PT_IDX_INNER, &pp2, &ph2) != 0)
             {
                 return -1;
             }
@@ -718,7 +729,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
             idx_rec_t moved = srecs[sn - 1];
             unsigned char *xp = NULL;
             page_hdr_t *xh = NULL;
-            if (page_fetch(pg, sib_page, ctype, &xp, &xh) != 0)
+            if (page_fetch_x(pg, sib_page, ctype, &xp, &xh) != 0)
             {
                 return -1;
             }
@@ -727,7 +738,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
             {
                 return -1;
             }
-            if (page_fetch(pg, cur, ctype, &xp, &xh) != 0)
+            if (page_fetch_x(pg, cur, ctype, &xp, &xh) != 0)
             {
                 return -1;
             }
@@ -748,7 +759,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
             idx_rec_t moved = srecs[0];
             unsigned char *xp = NULL;
             page_hdr_t *xh = NULL;
-            if (page_fetch(pg, sib_page, ctype, &xp, &xh) != 0)
+            if (page_fetch_x(pg, sib_page, ctype, &xp, &xh) != 0)
             {
                 return -1;
             }
@@ -761,7 +772,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
             {
                 return -1;
             }
-            if (page_fetch(pg, cur, ctype, &xp, &xh) != 0)
+            if (page_fetch_x(pg, cur, ctype, &xp, &xh) != 0)
             {
                 return -1;
             }
@@ -776,7 +787,7 @@ int btree_delete(pager_t *pg, db_header_t *hdr, int64_t key)
         {
             unsigned char *pp2 = NULL;
             page_hdr_t *ph2 = NULL;
-            if (page_fetch(pg, par, PT_IDX_INNER, &pp2, &ph2) != 0)
+            if (page_fetch_x(pg, par, PT_IDX_INNER, &pp2, &ph2) != 0)
             {
                 return -1;
             }
@@ -853,7 +864,7 @@ static int build_level(pager_t *pg, db_header_t *hdr, const idx_rec_t *src, size
         uint32_t cnt = (uint32_t)((n - i < IDX_REC_CAP) ? (n - i) : IDX_REC_CAP);
         unsigned char *p = NULL;
         page_hdr_t *h = NULL;
-        if (page_fetch(pg, page, type, &p, &h) != 0)
+        if (page_fetch_x(pg, page, type, &p, &h) != 0)
         {
             free(upper);
             return -1;
@@ -871,7 +882,7 @@ static int build_level(pager_t *pg, db_header_t *hdr, const idx_rec_t *src, size
         {
             unsigned char *pp = NULL;
             page_hdr_t *ph = NULL;
-            if (page_fetch(pg, prev, type, &pp, &ph) != 0)
+            if (page_fetch_x(pg, prev, type, &pp, &ph) != 0)
             {
                 free(upper);
                 return -1;

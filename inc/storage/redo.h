@@ -9,7 +9,12 @@
  *   文件头 32B：magic "CSDBREDO" / version / base_lsn（压缩后的逻辑起点）
  *   记录头 40B：magic / version / type / len / txn_id / lsn / off
  *   LSN（uint64_t）是逻辑字节位置：记录结束处的逻辑偏移，= base_lsn + (文件偏移 - 32)
- *   记录类型：REDO_PAGE（页差异）/ TXN_BEGIN / TXN_COMMIT / TXN_ABORT / CHECKPOINT
+ *   记录类型：REDO_PAGE（页差异）/ TXN_BEGIN / TXN_COMMIT / TXN_ABORT /
+ *             TXN_GROW（事务首次扩展文件页，负载为增长起始页号）/ CHECKPOINT
+ *
+ * 多活动事务（v6）：TXN_BEGIN/COMMIT/ABORT 按 txn_id 配对，日志可交错；
+ * 恢复时逐个识别已提交/未提交事务，未提交事务按 undo 前像回滚，
+ * 并只截断确实由未提交事务扩展出的页（TXN_GROW 记录的增长起点）。
  *
  * 写入协议：flush 数据页前先追加 REDO_PAGE 并 fsync；checkpoint 时先刷完脏页，
  * 再写 CHECKPOINT 记录，并在无活动事务时压缩日志（重置 base_lsn 并截断文件）。
@@ -24,6 +29,7 @@
 #define REDO_TXN_COMMIT 3u
 #define REDO_TXN_ABORT 4u
 #define REDO_CHECKPOINT 5u
+#define REDO_TXN_GROW 6u
 
 /* 由数据文件路径推导 Redo / Undo 日志路径：x.csdb -> x.csdb-redo / x.csdb-undo */
 void derive_redo_path(const char *db_path, char *out, unsigned long cap);
@@ -39,6 +45,8 @@ int redo_append_page(const char *db_path, uint32_t txn_id, uint32_t page_no,
 int redo_txn_begin(const char *db_path, uint32_t txn_id, uint32_t init_npage);
 int redo_txn_commit(const char *db_path, uint32_t txn_id);
 int redo_txn_abort(const char *db_path, uint32_t txn_id);
+/* 事务首次扩展文件页：记录增长起始页号（rollback/恢复只截断该事务新分配的页） */
+int redo_txn_grow(const char *db_path, uint32_t txn_id, uint32_t grow_npage);
 
 /* 检查点：分批刷出该库全部脏页（每批有限页数并按 WAL 先写 redo），
  * 追加 CHECKPOINT 记录；无活动事务且无剩余脏页时压缩 redo

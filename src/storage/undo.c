@@ -152,3 +152,108 @@ int undo_reset(const char *db_path)
     fclose(fp);
     return 0;
 }
+
+int undo_remove_txn(const char *db_path, uint32_t txn_id)
+{
+    if (db_path == NULL || db_path[0] == '\0' || txn_id == 0)
+    {
+        return 1;
+    }
+    char path[PATH_CAP];
+    derive_undo_path(db_path, path, sizeof(path));
+    if (path[0] == '\0')
+    {
+        return 1;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL)
+    {
+        return 0; /* 还没写过 undo */
+    }
+    if (fseeko(fp, 0, SEEK_END) != 0)
+    {
+        fclose(fp);
+        return 1;
+    }
+    long long size = (long long)ftello(fp);
+    if (size < (long long)UNDO_HDR_SIZE || fseeko(fp, 0, SEEK_SET) != 0)
+    {
+        fclose(fp);
+        return 1;
+    }
+    char magic[UNDO_MAGIC_LEN];
+    if (fread(magic, 1, UNDO_MAGIC_LEN, fp) != UNDO_MAGIC_LEN ||
+        memcmp(magic, UNDO_MAGIC, UNDO_MAGIC_LEN) != 0)
+    {
+        fprintf(stderr, "undo 日志文件头损坏\n");
+        fclose(fp);
+        return 1;
+    }
+
+    char tmp[PATH_CAP + 8];
+    if (make_tmp_path(path, tmp, sizeof(tmp)) != 0)
+    {
+        fclose(fp);
+        return 1;
+    }
+    FILE *tf = fopen(tmp, "wb");
+    if (tf == NULL)
+    {
+        perror("创建 undo 临时文件失败");
+        fclose(fp);
+        return 1;
+    }
+    int rc = 0;
+    if (write_undo_header(tf) != 0)
+    {
+        rc = 1;
+    }
+    long long pos = (long long)UNDO_HDR_SIZE;
+    while (rc == 0 && pos + (long long)UNDO_REC_HDR_SIZE + PAGE_SIZE <= size)
+    {
+        if (fseeko(fp, pos, SEEK_SET) != 0)
+        {
+            rc = 1;
+            break;
+        }
+        undo_rec_t rec;
+        if (fread(&rec, sizeof(rec), 1, fp) != 1 || rec.type != UNDO_PAGE ||
+            rec.len != PAGE_SIZE)
+        {
+            break; /* 尾部半条记录：丢弃 */
+        }
+        unsigned char image[PAGE_SIZE];
+        if (fread(image, PAGE_SIZE, 1, fp) != 1)
+        {
+            break;
+        }
+        if (rec.txn_id != txn_id)
+        {
+            if (fwrite(&rec, sizeof(rec), 1, tf) != 1 ||
+                fwrite(image, PAGE_SIZE, 1, tf) != 1)
+            {
+                rc = 1;
+                break;
+            }
+        }
+        pos += (long long)UNDO_REC_HDR_SIZE + PAGE_SIZE;
+    }
+    if (rc == 0 && (fflush(tf) != 0 || file_fsync(tf) != 0))
+    {
+        rc = 1;
+    }
+    fclose(tf);
+    fclose(fp);
+    if (rc != 0)
+    {
+        remove(tmp);
+        return 1;
+    }
+    if (file_replace(tmp, path) != 0)
+    {
+        perror("替换 undo 日志失败");
+        remove(tmp);
+        return 1;
+    }
+    return 0;
+}

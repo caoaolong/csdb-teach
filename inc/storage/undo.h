@@ -3,10 +3,13 @@
 
 #include <stdint.h>
 
-/* Undo 日志（v5）：<库>.csdb-undo，只保存未提交事务的整页前像。
- *   UNDO_PAGE 记录 = 32B 记录头 + PAGE_SIZE 字节页镜像；同一事务内同一页只记一次。
- *   页被修改前必须先落盘 undo（fsync），提交/回滚/检查点后整体清空。
- *   崩溃恢复时按记录逆序还原未提交事务改过的页。 */
+/* Undo 日志（v5）：<库>.csdb-undo，保存未提交事务的整页前像。
+ *   UNDO_PAGE 记录 = 32B 记录头（含 txn_id） + PAGE_SIZE 字节页镜像；
+ *   同一事务内同一页只记一次。
+ *   页被修改前必须先落盘 undo（fsync）。
+ *   多活动事务（v6）下 undo 文件按 txn_id 隔离：事务提交/回滚只清理自己的记录
+ *   （undo_remove_txn），其它活动事务的前像保留；无活动事务的检查点才整体清空。
+ *   崩溃恢复时按记录逆序还原所有未提交事务改过的页。 */
 #define UNDO_MAGIC "CSDBUNDO"
 #define UNDO_MAGIC_LEN 8
 #define UNDO_HDR_SIZE 32
@@ -32,5 +35,9 @@ int undo_append(const char *db_path, uint32_t txn_id, uint32_t page_no,
 
 /* 清空 undo 文件（只保留 32B 文件头）。成功 0，失败 1。 */
 int undo_reset(const char *db_path);
+
+/* 只删除某个事务的 undo 记录，保留其它活动事务的记录。
+ * 成功 0，失败 1。 */
+int undo_remove_txn(const char *db_path, uint32_t txn_id);
 
 #endif
