@@ -27,16 +27,16 @@ csdb-fm ../../build/students.csdb
 ## v4 文件结构
 
 ```
-page 0        32B 页头 + 40B 库头（magic CSDBD004 / version=4 / row_size / table_count / catalog_page / free_page_head）
-目录页        32B 页头 + N × 40B 表目录槽（表名 32B + 表元数据页号）
-表块页        每表一个：32B 页头 + 56B 表头（magic CSDBTBL1）+ 32B 表名，共 88B 页体
-数据页        32B 页头 + 14 个 280B 定长槽位，prev/next 串成全表扫描链
-索引叶页      254 条 × 16B，id → (数据页号, 槽位)
-索引内部页    254 条 × 16B，子树最小 key → 子页号（根页是树里页号最大的那个）
+page 0        40B 页头 + 40B 库头（magic CSDBD004 / version=4 / row_size / table_count / catalog_page / free_page_head）
+目录页        40B 页头 + N × 40B 表目录槽（表名 32B + 表元数据页号）
+表块页        每表一个：40B 页头 + 56B 表头（magic CSDBTBL1）+ 32B 表名，共 88B 页体
+数据页        40B 页头 + 14 个 280B 定长槽位，prev/next 串成全表扫描链
+索引叶页      253 条 × 16B，id → (数据页号, 槽位)
+索引内部页    253 条 × 16B，子树最小 key → 子页号（根页是树里页号最大的那个）
 空闲页        page_type=0，靠 next_page 串在空闲页链上（库级、表级各一条链）
 ```
 
-页头 32B 统一格式（`parsePageHeader` 会校验页头里的 `page_no` 与所在位置是否一致）：
+页头 40B 统一格式（32B 基础 + 8B `page_lsn`；`parsePageHeader` 会校验页头里的 `page_no` 与所在位置是否一致）：
 
 | 偏移 | 字段 | 说明 |
 | ---- | ---- | ---- |
@@ -44,13 +44,14 @@ page 0        32B 页头 + 40B 库头（magic CSDBD004 / version=4 / row_size / 
 | 4 | `page_type` u16 | 0 free / 1 meta / 2 data / 3 index-leaf / 4 index-inner |
 | 6 | `level` u16 | B+ 树层级，叶子 0 |
 | 8 | `n_slots` u16 | 页内条目数（数据页为已用槽数，目录页为表数） |
-| 10 | `free_off` u16 | 页内空闲区起点（数据页当前未维护，恒为 32，工具会标注） |
+| 10 | `free_off` u16 | 页内空闲区起点（数据页当前未维护，恒为 40，工具会标注） |
 | 12 | `frag_bytes` / `flags` u16 | 碎片 / 保留 |
 | 16 / 20 | `prev_page` / `next_page` u32 | 同类页前驱/后继，0 表示无 |
 | 24 | `checksum` u32 | 整页 FNV-1a（字段本身按 0 计），读页校验；存量 0 跳过 |
 | 28 | `reserved` u32 | 对齐填充 |
+| 32 | `page_lsn` u64 | v5 起每页 LSN（重做/刷盘顺序标记） |
 
-**库头**（page 0 页体，偏移 32 起，40B）：
+**库头**（page 0 页体，偏移 40 起，40B）：
 
 | 相对偏移 | 字段 | 说明 |
 | ---- | ---- | ---- |
@@ -96,7 +97,7 @@ page 0        32B 页头 + 40B 库头（magic CSDBD004 / version=4 / row_size / 
 | 184 | `email` | char | 64 |
 | 248 | `phone` | char | 32 |
 
-注意：v4 的库头魔数在 **page 0 页体偏移 32**，不在文件开头（文件开头是页头，前 4 字节是 `page_no = 0`）；表块魔数同样在自己的表块页页体偏移 32。
+注意：v4 的库头魔数在 **page 0 页体偏移 40**（40B 页头之后），不在文件开头（文件开头是页头，前 4 字节是 `page_no = 0`）；表块魔数同样在自己的表块页页体偏移 40。
 
 ## TUI 视图
 
@@ -141,7 +142,7 @@ node dist/cli.js --dump --limit 5 ../../build/students.csdb    # 转 CSV
 
 ```
 kind=csdb lib=CSDBD004 lib_version=4 tables=1 catalog_page=2 table=students meta_page=1 magic=CSDBTBL1 version=1 row_size=280 row_count=1000 data_first=3 data_last=74 index_root=79 index_height=2 free_slot_head=0 free_page_head=0 pages=80 bytes=327680
-每页槽位 14 · 每页索引条目 254 · 文件 320.0 KB
+每页槽位 14 · 每页索引条目 253 · 文件 320.0 KB
 页类型统计：meta=3 data=72 index-leaf=4 index-inner=1 free=0
 ```
 
@@ -150,7 +151,7 @@ kind=csdb lib=CSDBD004 lib_version=4 tables=1 catalog_page=2 table=students meta
 ```
 查 id=500：树高 2，根页 #79
   内部页 #79  L1  4 条  取第 1 条 key=255 → 下一层 #76
-  叶页 #76  L0  254 条  取第 245 条 key=500
+  叶页 #76  L0  253 条  取第 245 条 key=500
 命中：数据页 #38 槽 9（偏移 158200 (0x269f8)）
   500,20261500,雷煜城,女,47,数据科学与大数据技术,大三,编译原理,27,...
   行内 id=500 与 key 一致 ✓
@@ -183,6 +184,7 @@ scripts/
 
 - 只读 v4。v3（`CSDBD003`）与更早格式会明确报错，需要重新 import。
 - **多表库只展开目录里的第一张表**（`parseMeta` 取目录第 0 槽），元数据视图会提示还有几张表，但暂不支持切换表查看。
+- **只按固定 11 列学生结构解析表块与行**：`CREATE TABLE 表名 (...)` 建出的通用 schema 表（表块 `version=2`，列定义在表元数据页 `TABLE_SCHEMA_OFF`）可被页/页头统计看到，但记录/详情/索引下探的行字段解码、`--dump` 仍按 `student_t` 布局，不解析 schema 列定义；查看通用表数据请用 `csdb-client` 或 HTTP `/sql`。
 - 全文件读入内存，`--dump` 百万行会输出海量 CSV（用 `--limit`）。
 - `--pages` 对百万行库有 7.5 万行输出，默认不截断，建议配 `--limit`。
 - B+ 树删除会再平衡（合并/借条），但半满以上未满的页常见，TUI 显示的 `n_slots` 小于 254 属正常现象。

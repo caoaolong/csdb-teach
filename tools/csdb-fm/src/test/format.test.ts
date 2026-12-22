@@ -6,6 +6,8 @@ import {
   IDX_REC_CAP,
   META_OFF,
   META_SIZE,
+  PAGE_BODY_OFF,
+  PAGE_HEADER_SIZE,
   PAGE_SIZE,
   PT_DATA,
   PT_IDX_INNER,
@@ -50,12 +52,12 @@ function makeDb(): Buffer {
   const buf = Buffer.alloc(PAGE_SIZE * 7);
   const dv = (off: number, len: number) => new DataView(buf.buffer, buf.byteOffset + off, len);
 
-  // page 0：页头 + 库头
-  let d = dv(0, 32);
+  // page 0：页头（40B：32B 基础 + 8B page_lsn）+ 库头
+  let d = dv(0, PAGE_HEADER_SIZE);
   d.setUint32(0, 0, true);
   d.setUint16(4, PT_META, true);
   d.setUint16(8, 0, true);
-  d.setUint16(10, 32, true);
+  d.setUint16(10, PAGE_BODY_OFF, true);
   buf.write('CSDBD004', META_OFF, 'ascii');
   d = dv(META_OFF, 40);
   d.setUint32(8, 4, true); // version
@@ -65,22 +67,22 @@ function makeDb(): Buffer {
   d.setBigUint64(24, 0n, true);
 
   // page 1：表目录（1 槽，40B）
-  d = dv(PAGE_SIZE, 32);
+  d = dv(PAGE_SIZE, PAGE_HEADER_SIZE);
   d.setUint32(0, 1, true);
   d.setUint16(4, PT_META, true);
   d.setUint16(8, 1, true);
-  d.setUint16(10, 32, true);
-  buf.write('students', PAGE_SIZE + 32, 'ascii');
-  d = dv(PAGE_SIZE + 32 + 32, 8);
+  d.setUint16(10, PAGE_BODY_OFF, true);
+  buf.write('students', PAGE_SIZE + PAGE_BODY_OFF, 'ascii');
+  d = dv(PAGE_SIZE + PAGE_BODY_OFF + 32, 8);
   d.setUint32(0, 2, true); // meta_page
 
   // page 2：表块（db_header_t 56B + 表名 32B）
-  d = dv(PAGE_SIZE * 2, 32);
+  d = dv(PAGE_SIZE * 2, PAGE_HEADER_SIZE);
   d.setUint32(0, 2, true);
   d.setUint16(4, PT_META, true);
   d.setUint16(8, 0, true);
-  d.setUint16(10, 32, true);
-  const tbl = PAGE_SIZE * 2 + 32;
+  d.setUint16(10, PAGE_BODY_OFF, true);
+  const tbl = PAGE_SIZE * 2 + PAGE_BODY_OFF;
   buf.write('CSDBTBL1', tbl, 'ascii');
   d = dv(tbl, 56);
   d.setUint32(8, 1, true); // 表块版本
@@ -96,11 +98,11 @@ function makeDb(): Buffer {
   buf.write('students', tbl + 56, 'ascii');
 
   // page 3：数据页，2 行
-  d = dv(PAGE_SIZE * 3, 32);
+  d = dv(PAGE_SIZE * 3, PAGE_HEADER_SIZE);
   d.setUint32(0, 3, true);
   d.setUint16(4, PT_DATA, true);
   d.setUint16(8, 2, true);
-  d.setUint16(10, 32, true);
+  d.setUint16(10, PAGE_BODY_OFF, true);
   const b0 = slotToOffset(3, 0);
   const b1 = slotToOffset(3, 1);
   const d0 = dv(b0, DBD_ROW_SIZE);
@@ -119,12 +121,12 @@ function makeDb(): Buffer {
   d1.setInt32(180, 80, true);
 
   // page 5：索引叶页
-  d = dv(PAGE_SIZE * 5, 32);
+  d = dv(PAGE_SIZE * 5, PAGE_HEADER_SIZE);
   d.setUint32(0, 5, true);
   d.setUint16(4, PT_IDX_LEAF, true);
   d.setUint16(8, 2, true);
-  d.setUint16(10, 32, true);
-  const leaf = dv(PAGE_SIZE * 5 + 32, 2 * 16);
+  d.setUint16(10, PAGE_BODY_OFF, true);
+  const leaf = dv(PAGE_SIZE * 5 + PAGE_BODY_OFF, 2 * 16);
   leaf.setBigInt64(0, 7n, true);
   leaf.setUint32(8, 3, true);
   leaf.setUint16(12, 0, true);
@@ -133,13 +135,13 @@ function makeDb(): Buffer {
   leaf.setUint16(28, 1, true);
 
   // page 6：索引内部页（根）
-  d = dv(PAGE_SIZE * 6, 32);
+  d = dv(PAGE_SIZE * 6, PAGE_HEADER_SIZE);
   d.setUint32(0, 6, true);
   d.setUint16(4, PT_IDX_INNER, true);
   d.setUint16(6, 1, true);
   d.setUint16(8, 1, true);
-  d.setUint16(10, 32, true);
-  const inner = dv(PAGE_SIZE * 6 + 32, 16);
+  d.setUint16(10, PAGE_BODY_OFF, true);
+  const inner = dv(PAGE_SIZE * 6 + PAGE_BODY_OFF, 16);
   inner.setBigInt64(0, 7n, true);
   inner.setUint32(8, 5, true);
   return buf;
@@ -160,7 +162,7 @@ describe('页头', () => {
     const buf = makeDb();
     const h0 = parsePageHeader(buf, 0);
     assert.equal(h0.pageType, PT_META);
-    assert.equal(h0.freeOff, 32);
+    assert.equal(h0.freeOff, 40);
     const h1 = parsePageHeader(buf, 3);
     assert.equal(h1.pageType, PT_DATA);
     assert.equal(h1.nSlots, 2);
@@ -210,8 +212,8 @@ describe('行寻址', () => {
   });
 
   it('(页, 槽) 与偏移互转', () => {
-    assert.equal(slotToOffset(1, 0), PAGE_SIZE + 32);
-    assert.equal(slotToOffset(1, 1), PAGE_SIZE + 32 + 280);
+    assert.equal(slotToOffset(1, 0), PAGE_SIZE + 40);
+    assert.equal(slotToOffset(1, 1), PAGE_SIZE + 40 + 280);
     assert.deepEqual(offsetToSlot(slotToOffset(3, 2)), { page: 3, slot: 2 });
     assert.equal(offsetToSlot(PAGE_SIZE), null); // 落在页头里
     assert.equal(offsetToSlot(PAGE_SIZE + 33), null); // 非槽位对齐
@@ -270,7 +272,7 @@ describe('B+ 树索引', () => {
     assert.deepEqual(s.leaves, [5]);
     assert.equal(s.innerCount, 1);
     assert.equal(s.total, 2);
-    assert.ok(IDX_REC_CAP >= 254);
+    assert.equal(IDX_REC_CAP, 253); // 4056 / 16
   });
 
   it('命中与未命中', () => {
