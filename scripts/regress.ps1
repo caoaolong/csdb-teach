@@ -40,7 +40,8 @@ function Wait-BgJson($p, [string]$outFile, [int]$timeoutMs = 5000) {
         Start-Sleep -Milliseconds 20
     }
     if (-not $seen) { return '' }
-    return (Get-Content -LiteralPath $outFile -Raw)
+    # 响应体是 UTF-8（含中文错误信息），按 UTF8 读避免默认代码页把中文读成乱码
+    return (Get-Content -LiteralPath $outFile -Raw -Encoding UTF8)
 }
 
 function Write-Case([string]$name, [string]$body) {
@@ -84,15 +85,24 @@ function Start-HealthyServe([string]$dbPath) {
 try {
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
 
-    # 构建后端并确认 fm/client 已构建（缺失则只编译已装依赖的工具）
+    # 构建后端并确认 fm/client 已构建且不过期（dist 缺失或 src 更新则重建，避免旧 dist 解析新格式失败）
     Push-Location $root
     make
     if ($LASTEXITCODE -ne 0) { throw 'make 构建失败' }
     Pop-Location
     foreach ($tool in 'csdb-fm', 'csdb-client') {
-        $cli = Join-Path $root "tools\$tool\dist\cli.js"
-        if (-not (Test-Path $cli)) {
-            npm --prefix (Join-Path $root "tools\$tool") run build
+        $tdir = Join-Path $root "tools\$tool"
+        $cli = Join-Path $tdir 'dist\cli.js'
+        $stale = -not (Test-Path $cli)
+        if (-not $stale) {
+            $distTime = (Get-Item $cli).LastWriteTimeUtc
+            $newest = Get-ChildItem (Join-Path $tdir 'src') -Recurse -File -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+            if ($newest -and $newest.LastWriteTimeUtc -gt $distTime) { $stale = $true }
+        }
+        if ($stale) {
+            Write-Host "重建工具 $tool（dist 缺失或 src 更新）"
+            npm --prefix $tdir run build
             if ($LASTEXITCODE -ne 0) { throw "$tool 构建失败（依赖缺失先 npm install）" }
         }
     }
@@ -1193,6 +1203,203 @@ try {
     Assert-Case 'rl-crash-undoes-uncommitted-row' (Post-Json '/sql' $f) '"rows":["5,60"]'
     $f = Write-Case 'rl-q3-crash.json' '{"sql":"SELECT id,score FROM students WHERE id = 3"}'
     Assert-Case 'rl-crash-keeps-earlier-commit' (Post-Json '/sql' $f) '"rows":["3,83"]'
+
+    # (12) v6.3 并发线收尾
+    #      A. DELETE 行级写（行 X + 行片段 UNDO_ROW）与回滚完整还原
+    #      B. INSERT 复用空闲槽行级写；回滚还原墓碑与空闲链
+    #      C. NOWAIT 锁冲突立即失败；锁统计 SHOW LOCKS
+    #      D. 死锁牺牲者按事务代价（已修改行数）选择：非请求者也可能被回滚
+    #      E. 崩溃恢复：已提交删除持久、未提交删除按行还原；页帧认领保证 redo 归属正确
+    $v63db = Join-Path $tmp 'v63.csdb'
+    & $exe $ccsv import $v63db | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'v63 导入失败' }
+    Start-HealthyServe $v63db
+
+    # ---- A. DELETE 行级写与行级 Undo ----
+    $f = Write-Case 'v63-ba.json' '{"sql":"BEGIN","session":"v63A"}'
+    Assert-Case 'v63-begin-a' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'v63-da1.json' '{"sql":"DELETE FROM students WHERE id = 1","session":"v63A"}'
+    Assert-Case 'v63-delete-a-ok' (Post-Json '/sql' $f) '已删除 1 行'
+    $f = Write-Case 'v63-sa-own.json' '{"sql":"SELECT id FROM students WHERE id = 1","session":"v63A"}'
+    Assert-Case 'v63-delete-own-invisible' (Post-Json '/sql' $f) '未找到该 ID 的行'
+    $f = Write-Case 'v63-sa-other.json' '{"sql":"SELECT id,score FROM students WHERE id = 1","session":"v63B"}'
+    Assert-Case 'v63-delete-uncommitted-blocks-other' (Post-Json '/sql' $f) '锁等待超时'
+    $f = Write-Case 'v63-ra.json' '{"sql":"ROLLBACK","session":"v63A"}'
+    Assert-Case 'v63-delete-rollback' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'v63-sa-restored.json' '{"sql":"SELECT id,student_no,name,score FROM students WHERE id = 1"}'
+    Assert-Case 'v63-delete-rollback-restores-row' (Post-Json '/sql' $f) '"rows":["1,S1,n1,60"]'
+    $f = Write-Case 'v63-ins211.json' '{"sql":"INSERT INTO students VALUES (211, ''S211'', ''n211'', ''1'', 20, ''m'', ''g'', ''c'', 60, ''e211@x.com'', ''138'')"}'
+    Assert-Case 'v63-insert-append-after-rollback' (Post-Json '/sql' $f) '追加'
+
+    # ---- B. 已提交删除 + 空闲槽复用（行级写）与回滚 ----
+    $f = Write-Case 'v63-bc.json' '{"sql":"BEGIN","session":"v63C"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v63-dc.json' '{"sql":"DELETE FROM students WHERE id = 2","session":"v63C"}'
+    Assert-Case 'v63-delete-c-ok' (Post-Json '/sql' $f) '已删除 1 行'
+    $f = Write-Case 'v63-cc.json' '{"sql":"COMMIT","session":"v63C"}'
+    Assert-Case 'v63-commit-c' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'v63-q2-gone.json' '{"sql":"SELECT id FROM students WHERE id = 2"}'
+    Assert-Case 'v63-committed-delete-gone' (Post-Json '/sql' $f) '未找到该 ID 的行'
+    $f = Write-Case 'v63-bd.json' '{"sql":"BEGIN","session":"v63D"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v63-ins600.json' '{"sql":"INSERT INTO students VALUES (600, ''S600'', ''n600'', ''1'', 20, ''m'', ''g'', ''c'', 99, ''e600@x.com'', ''138'')","session":"v63D"}'
+    Assert-Case 'v63-reuse-slot-rowlevel-insert' (Post-Json '/sql' $f) '复用空闲槽'
+    $f = Write-Case 'v63-q600-own.json' '{"sql":"SELECT id,name,score FROM students WHERE id = 600","session":"v63D"}'
+    Assert-Case 'v63-reused-row-visible-own' (Post-Json '/sql' $f) '"rows":["600,n600,99"]'
+    $f = Write-Case 'v63-q600-other.json' '{"sql":"SELECT id FROM students WHERE id = 600","session":"v63E"}'
+    Assert-Case 'v63-reuse-uncommitted-blocks-other' (Post-Json '/sql' $f) '锁等待超时'
+    $f = Write-Case 'v63-rd.json' '{"sql":"ROLLBACK","session":"v63D"}'
+    Assert-Case 'v63-rollback-reuse-insert' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'v63-q600-gone.json' '{"sql":"SELECT id FROM students WHERE id = 600"}'
+    Assert-Case 'v63-reuse-rollback-removes-row' (Post-Json '/sql' $f) '未找到该 ID 的行'
+    $f = Write-Case 'v63-q2-still-gone.json' '{"sql":"SELECT id FROM students WHERE id = 2"}'
+    Assert-Case 'v63-reuse-rollback-keeps-tombstone' (Post-Json '/sql' $f) '未找到该 ID 的行'
+    $f = Write-Case 'v63-ins601.json' '{"sql":"INSERT INTO students VALUES (601, ''S601'', ''n601'', ''1'', 20, ''m'', ''g'', ''c'', 98, ''e601@x.com'', ''138'')"}'
+    Assert-Case 'v63-free-slot-preserved-after-rollback' (Post-Json '/sql' $f) '复用空闲槽'
+    $f = Write-Case 'v63-q601.json' '{"sql":"SELECT id,student_no,name FROM students WHERE id = 601"}'
+    Assert-Case 'v63-reused-slot-content' (Post-Json '/sql' $f) '"rows":["601,S601,n601"]'
+
+    # ---- C. NOWAIT 立即失败 + 锁统计 ----
+    $f = Write-Case 'v63-bf.json' '{"sql":"BEGIN","session":"v63F"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v63-uf.json' '{"sql":"UPDATE students SET score = 77 WHERE id = 3","session":"v63F"}'
+    Assert-Case 'v63-f-holds-row3' (Post-Json '/sql' $f) '"ok":1'
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $f = Write-Case 'v63-nw-upd.json' '{"sql":"UPDATE students SET score = 11 WHERE id = 3 NOWAIT","session":"v63G"}'
+    Assert-Case 'v63-nowait-update-denied' (Post-Json '/sql' $f) 'NOWAIT'
+    $sw.Stop()
+    if ($sw.ElapsedMilliseconds -ge 400) { throw "NOWAIT 未立即返回: $($sw.ElapsedMilliseconds)ms" }
+    $script:passed++
+    Write-Host "PASS [v63-nowait-fast]"
+    $f = Write-Case 'v63-nw-del.json' '{"sql":"DELETE FROM students WHERE id = 3 NOWAIT","session":"v63G"}'
+    Assert-Case 'v63-nowait-delete-denied' (Post-Json '/sql' $f) 'NOWAIT'
+    $f = Write-Case 'v63-nw-ins.json' '{"sql":"INSERT INTO students VALUES (700, ''S700'', ''n700'', ''1'', 20, ''m'', ''g'', ''c'', 60, ''e700@x.com'', ''138'') NOWAIT","session":"v63G"}'
+    Assert-Case 'v63-nowait-insert-denied' (Post-Json '/sql' $f) 'NOWAIT'
+    $f = Write-Case 'v63-g-commit.json' '{"sql":"COMMIT","session":"v63G"}'
+    Assert-Case 'v63-nowait-no-active-txn' (Post-Json '/sql' $f) '没有活动事务'
+    $f = Write-Case 'v63-nw-q3own.json' '{"sql":"SELECT id,score FROM students WHERE id = 3","session":"v63F"}'
+    Assert-Case 'v63-nowait-not-applied' (Post-Json '/sql' $f) '"rows":["3,77"]'
+    $f = Write-Case 'v63-f-commit.json' '{"sql":"COMMIT","session":"v63F"}'
+    Assert-Case 'v63-f-commit' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'v63-nw-ok.json' '{"sql":"UPDATE students SET score = 78 WHERE id = 3 NOWAIT"}'
+    Assert-Case 'v63-nowait-succeeds-when-unlocked' (Post-Json '/sql' $f) '已更新 1 行'
+
+    $f = Write-Case 'v63-show.json' '{"sql":"SHOW LOCKS"}'
+    $rshow = Post-Json '/sql' $f
+    Assert-Case 'v63-show-locks-columns' $rshow '"victim_aborts","nowait_denied"'
+    if ($rshow -notmatch '"rows":\["(\d+),(\d+),(\d+),(\d+),(\d+),(\d+),(\d+),(\d+)"\]') {
+        throw "SHOW LOCKS 行格式异常: $rshow"
+    }
+    $script:passed++
+    Write-Host "PASS [v63-show-locks-row-format]"
+    if ([int]$Matches[3] -lt 1 -or [int]$Matches[4] -lt 1 -or [int]$Matches[7] -lt 3 -or [int]$Matches[8] -lt 0) {
+        throw "SHOW LOCKS 统计值不符（期望 waits/timeouts/nowait_denied>0）: $rshow"
+    }
+    $script:passed++
+    Write-Host "PASS [v63-show-locks-stats]"
+
+    # ---- D. 代价评估选牺牲者：请求者代价大、持锁者代价小 -> 回滚持锁者 ----
+    $f = Write-Case 'v63-dh-b.json' '{"sql":"BEGIN","session":"v63H"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v63-dh-u.json' '{"sql":"UPDATE students SET score = 91 WHERE id = 10","session":"v63H"}'
+    Assert-Case 'v63-cost-light-holds-id10' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'v63-dl-b.json' '{"sql":"BEGIN","session":"v63L"}'
+    Post-Json '/sql' $f | Out-Null
+    foreach ($kv in @(@(20, 81), @(21, 82), @(22, 83), @(23, 84))) {
+        $f = Write-Case ("v63-dl-u" + $kv[0] + ".json") ('{"sql":"UPDATE students SET score = ' + $kv[1] + ' WHERE id = ' + $kv[0] + '","session":"v63L"}')
+        $ru = Post-Json '/sql' $f
+        if ($ru -notlike '*"ok":1*') { throw "v63L 更新 id=$($kv[0]) 失败: $ru" }
+    }
+    $script:passed++
+    Write-Host "PASS [v63-cost-heavy-holds-4-rows]"
+    $fh = Write-Case 'v63-dh-wait.json' '{"sql":"UPDATE students SET score = 92 WHERE id = 20","session":"v63H"}'
+    $outH = Join-Path $tmp 'v63-dh.resp'
+    $pH = Start-BgJson '/sql' $fh $outH
+    Start-Sleep -Milliseconds 220
+    $f = Write-Case 'v63-dl-req.json' '{"sql":"UPDATE students SET score = 93 WHERE id = 10","session":"v63L"}'
+    $rL = Post-Json '/sql' $f
+    Assert-Case 'v63-cost-requester-survives' $rL '"ok":1'
+    $rH = Wait-BgJson $pH $outH 3000
+    Assert-Case 'v63-cost-holder-rolled-back' $rH '检测到死锁'
+    $f = Write-Case 'v63-dh-commit.json' '{"sql":"COMMIT","session":"v63H"}'
+    Assert-Case 'v63-cost-victim-no-active-txn' (Post-Json '/sql' $f) '没有活动事务'
+    $f = Write-Case 'v63-dl-commit.json' '{"sql":"COMMIT","session":"v63L"}'
+    Assert-Case 'v63-cost-requester-commit' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'v63-cost-q10.json' '{"sql":"SELECT id,score FROM students WHERE id = 10"}'
+    Assert-Case 'v63-cost-requester-update-kept' (Post-Json '/sql' $f) '"rows":["10,93"]'
+    $f = Write-Case 'v63-cost-q20.json' '{"sql":"SELECT id,score FROM students WHERE id = 20"}'
+    Assert-Case 'v63-cost-victim-update-undone' (Post-Json '/sql' $f) '"rows":["20,81"]'
+
+    # ---- E1. 崩溃恢复：提交的删除持久、未提交的删除按行还原、空闲槽复用继续可用 ----
+    $v63cdb = Join-Path $tmp 'v63crash.csdb'
+    & $exe $ccsv import $v63cdb | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'v63crash 导入失败' }
+    Start-HealthyServe $v63cdb
+    $f = Write-Case 'v63c-k1.json' '{"sql":"BEGIN","session":"ck1"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v63c-u40.json' '{"sql":"UPDATE students SET score = 141 WHERE id = 40","session":"ck1"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v63c-c1.json' '{"sql":"COMMIT","session":"ck1"}'
+    Assert-Case 'v63-crash-commit-k1' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'v63c-k3.json' '{"sql":"BEGIN","session":"ck3"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v63c-d42.json' '{"sql":"DELETE FROM students WHERE id = 42","session":"ck3"}'
+    Assert-Case 'v63-crash-committed-delete' (Post-Json '/sql' $f) '已删除 1 行'
+    $f = Write-Case 'v63c-c3.json' '{"sql":"COMMIT","session":"ck3"}'
+    Assert-Case 'v63-crash-commit-k3' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'v63c-k2.json' '{"sql":"BEGIN","session":"ck2"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v63c-d41.json' '{"sql":"DELETE FROM students WHERE id = 41","session":"ck2"}'
+    Assert-Case 'v63-crash-uncommitted-delete' (Post-Json '/sql' $f) '已删除 1 行'
+    Stop-Process -Id $proc.Id -Force
+    Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
+    $proc = $null
+    Start-HealthyServe $v63cdb
+    $f = Write-Case 'v63c-q40.json' '{"sql":"SELECT id,score FROM students WHERE id = 40"}'
+    Assert-Case 'v63-crash-keeps-committed-update' (Post-Json '/sql' $f) '"rows":["40,141"]'
+    $f = Write-Case 'v63c-q41.json' '{"sql":"SELECT id,student_no,name,score FROM students WHERE id = 41"}'
+    Assert-Case 'v63-crash-undoes-uncommitted-delete' (Post-Json '/sql' $f) '"rows":["41,S41,n41,60"]'
+    $f = Write-Case 'v63c-q42.json' '{"sql":"SELECT id FROM students WHERE id = 42"}'
+    Assert-Case 'v63-crash-keeps-committed-delete' (Post-Json '/sql' $f) '未找到该 ID 的行'
+    $f = Write-Case 'v63c-ins900.json' '{"sql":"INSERT INTO students VALUES (900, ''S900'', ''n900'', ''1'', 20, ''m'', ''g'', ''c'', 60, ''e900@x.com'', ''138'')"}'
+    Assert-Case 'v63-crash-free-slot-survives' (Post-Json '/sql' $f) '复用空闲槽'
+    $f = Write-Case 'v63c-q900.json' '{"sql":"SELECT id,student_no FROM students WHERE id = 900"}'
+    Assert-Case 'v63-crash-reinsert-visible' (Post-Json '/sql' $f) '"rows":["900,S900"]'
+
+    # ---- E2. 页帧认领：w2 删 id5 挂起等索引锁（尚未落 redo 的墓碑在页帧里），
+    #          w3 改同页 id6 触发认领把墓碑按 w2 归属写出；w3 提交、w2 崩溃未提交 ----
+    $v63pdb = Join-Path $tmp 'v63claim.csdb'
+    & $exe $ccsv import $v63pdb | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'v63claim 导入失败' }
+    Start-HealthyServe $v63pdb
+    $f = Write-Case 'v63p-w1b.json' '{"sql":"BEGIN","session":"cw1"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v63p-w1s.json' '{"sql":"SELECT id,score FROM students WHERE id = 150","session":"cw1"}'
+    Assert-Case 'v63-claim-w1-holds-index-s' (Post-Json '/sql' $f) '"rows":["150,60"]'
+    $f = Write-Case 'v63p-w2b.json' '{"sql":"BEGIN","session":"cw2"}'
+    Post-Json '/sql' $f | Out-Null
+    $fd5 = Write-Case 'v63p-w2d.json' '{"sql":"DELETE FROM students WHERE id = 5","session":"cw2"}'
+    $outW2 = Join-Path $tmp 'v63p-w2.resp'
+    $pW2 = Start-BgJson '/sql' $fd5 $outW2
+    Start-Sleep -Milliseconds 220
+    $f = Write-Case 'v63p-w3b.json' '{"sql":"BEGIN","session":"cw3"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'v63p-w3u.json' '{"sql":"UPDATE students SET score = 151 WHERE id = 6","session":"cw3"}'
+    Assert-Case 'v63-claim-w3-updates-same-page' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'v63p-w3c.json' '{"sql":"COMMIT","session":"cw3"}'
+    Assert-Case 'v63-claim-w3-commit' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'v63p-w1r.json' '{"sql":"ROLLBACK","session":"cw1"}'
+    Assert-Case 'v63-claim-w1-release-index-s' (Post-Json '/sql' $f) '"ok":1'
+    $rW2 = Wait-BgJson $pW2 $outW2 3000
+    Assert-Case 'v63-claim-w2-delete-finishes' $rW2 '已删除 1 行'
+    Stop-Process -Id $proc.Id -Force
+    Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
+    $proc = $null
+    Start-HealthyServe $v63pdb
+    $f = Write-Case 'v63p-q6.json' '{"sql":"SELECT id,score FROM students WHERE id = 6"}'
+    Assert-Case 'v63-claim-keeps-committed-same-page-row' (Post-Json '/sql' $f) '"rows":["6,151"]'
+    $f = Write-Case 'v63p-q5.json' '{"sql":"SELECT id,student_no,name,score FROM students WHERE id = 5"}'
+    Assert-Case 'v63-claim-undoes-uncommitted-delete' (Post-Json '/sql' $f) '"rows":["5,S5,n5,60"]'
 
     Write-Host ""
     Write-Host "REGRESS PASS ($passed cases)"

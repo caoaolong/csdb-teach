@@ -998,12 +998,22 @@ tail:
     return 0;
 }
 
+/* v6.3：语句尾部的可选 NOWAIT（DML 等锁冲突立即失败，不让出闸门等待） */
+static void parse_nowait_tail(lexer_t *lx, stmt_t *out)
+{
+    if (lx->kind == T_IDENT && kw_is(lx->text, "nowait"))
+    {
+        out->nowait = 1;
+        lex_next(lx);
+    }
+}
+
 static int parse_delete(sql_parser_t *parser)
 {
     lexer_t *lx = &parser->lexer;
     stmt_t *out = parser->stmt;
 
-    /* DELETE FROM <表> WHERE id = N */
+    /* DELETE FROM <表> WHERE id = N [NOWAIT] */
     lex_next(lx);
     if (lx->kind != T_IDENT || !kw_is(lx->text, "from"))
     {
@@ -1028,6 +1038,7 @@ static int parse_delete(sql_parser_t *parser)
     {
         return 1;
     }
+    parse_nowait_tail(lx, out);
     snprintf(out->table, sizeof(out->table), "%s", tbl_name);
     return 0;
 }
@@ -1084,6 +1095,7 @@ static int parse_update(sql_parser_t *parser)
     {
         return 1;
     }
+    parse_nowait_tail(lx, out);
     snprintf(out->table, sizeof(out->table), "%s", tbl_name);
     return 0;
 }
@@ -1112,7 +1124,14 @@ static int parse_show(sql_parser_t *parser)
         lex_next(lx);
         return 0;
     }
-    fprintf(stderr, "SQL 错误：SHOW 只支持 DATABASES / TABLES\n");
+    if (kw_is(lx->text, "locks") || kw_is(lx->text, "lock"))
+    {
+        /* SHOW LOCKS [STATS]：锁持有/等待计数与累计统计 */
+        out->type = STMT_SHOW_LOCKS;
+        lex_next(lx);
+        return 0;
+    }
+    fprintf(stderr, "SQL 错误：SHOW 只支持 DATABASES / TABLES / LOCKS\n");
     return 1;
 }
 
@@ -1192,6 +1211,7 @@ static int parse_insert(sql_parser_t *parser)
         fprintf(stderr, "SQL 错误：VALUES 列之间需要逗号\n");
         return 1;
     }
+    parse_nowait_tail(lx, out);
     out->type = STMT_INSERT;
     out->nins = n;
     out->ins_null = null_mask;

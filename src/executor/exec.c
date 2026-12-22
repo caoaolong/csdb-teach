@@ -1151,6 +1151,7 @@ int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
     {
         EXEC_END(impl, -2, 0);
     }
+    pg->nowait = st->nowait;
     row_loc_t loc;
     int rc = locate(pg, &hdr, st->qid, &loc);
     if (rc == 1)
@@ -1217,6 +1218,7 @@ int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st)
     {
         EXEC_END(impl, -2, 0);
     }
+    pg->nowait = st->nowait;
     row_loc_t loc;
     int rc = locate(pg, &hdr, st->qid, &loc);
     if (rc == 1)
@@ -1226,6 +1228,13 @@ int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st)
         EXEC_END(impl, 1, 0);
     }
     if (rc < 0)
+    {
+        pg->close(pg);
+        EXEC_END(impl, -1, 0);
+    }
+
+    /* v6.3 行级删除：先取该行 X 锁再读行内容（防脏读；与同页其它行的并发更新互不阻塞） */
+    if (pg->lock_row(pg, loc.page, loc.slot, LOCK_EXCLUSIVE) != 0)
     {
         pg->close(pg);
         EXEC_END(impl, -1, 0);
@@ -1245,9 +1254,21 @@ int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st)
         EXEC_END(impl, 1, 0);
     }
 
+    /* 墓碑与空闲槽链后继都走行级写路径（行 X 锁 + 行片段 UNDO_ROW），不取数据页 X 锁、
+     * 不捕获整页前像；只有表头空闲链指针写入元数据页仍持元数据页 X 锁。 */
+    uint32_t page_off = page_slot_off(loc.slot, hdr.row_size);
     int64_t tomb = TOMBSTONE_ID;
-    if (pg->write(pg, off, &tomb, sizeof(tomb)) != 0 ||
-        db_free_push(pg, &hdr, off) != 0 ||
+    int64_t old_head = (int64_t)hdr.free_slot_head;
+    if (pg->write_row(pg, loc.page, loc.slot, page_off, &tomb, sizeof(tomb)) != 0 ||
+        pg->write_row(pg, loc.page, loc.slot, page_off + (uint32_t)FREE_NEXT_OFF,
+                      &old_head, sizeof(old_head)) != 0)
+    {
+        fprintf(stderr, "删除失败\n");
+        pg->close(pg);
+        EXEC_END(impl, -2, 0);
+    }
+    hdr.free_slot_head = (uint64_t)off;
+    if (db_header_store(pg, &hdr) != 0 ||
         btree_delete(pg, &hdr, st->qid) != 0 ||
         pg->log_dirty(pg) != 0)
     {
@@ -1277,6 +1298,7 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
     {
         EXEC_END(impl, -2, 0);
     }
+    pg->nowait = st->nowait;
 
     /* 判重 */
     row_loc_t dup;
@@ -1350,22 +1372,48 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
         EXEC_END(impl, -1, 0);
     }
 
-    /* 目标数据页的新页头：追加时槽数 +1，复用槽时不变 */
-    unsigned char *pp = NULL;
-    if (pg->get(pg, page, &pp) != 0)
+    if (reused)
     {
-        pg->close(pg);
-        EXEC_END(impl, -2, 0);
+        /* v6.3：复用空闲槽走行级写路径——只取该槽的行 X 锁并记整行 UNDO_ROW，
+         * 不取数据页 X 锁、不改页头（槽数不变）；空闲链指针已由 db_free_pop 写回元数据页。 */
+        if (pg->lock_row(pg, page, slot, LOCK_EXCLUSIVE) != 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -1, 0);
+        }
+        int64_t probe = 0;
+        if (pg->read(pg, off, &probe, sizeof(probe)) != 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        if (probe != TOMBSTONE_ID)
+        {
+            /* 空闲链读到脏数据（例如并发事务刚回滚恢复该槽）：拒绝覆盖，避免损坏原行 */
+            fprintf(stderr, "空闲槽状态异常（槽位已被占用或空闲链损坏）\n");
+            pg->close(pg);
+            EXEC_END(impl, 1, 0);
+        }
+        uint32_t page_off = page_slot_off(slot, hdr.row_size);
+        if (pg->write_row(pg, page, slot, page_off, st->row, sizeof(student_t)) != 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
     }
-    page_hdr_t post_page = *page_hdr(pp);
-    if (!reused)
+    else
     {
+        /* 追加新槽：要改数据页页头（槽数 +1）与表头（行数/末页指针），仍持页 X 锁 */
+        unsigned char *pp = NULL;
+        if (pg->get(pg, page, &pp) != 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        page_hdr_t post_page = *page_hdr(pp);
         post_page.n_slots = (uint16_t)(post_page.n_slots + 1);
-    }
-    /* 先准备数据页新页头与表头新计数：脏页保留在缓冲池，先写 REDO_PAGE */
-    db_header_t post = hdr;
-    if (!reused)
-    {
+        /* 先准备数据页新页头与表头新计数：脏页保留在缓冲池，先写 REDO_PAGE */
+        db_header_t post = hdr;
         post.row_count = old_count + 1;
         if (hdr.data_last == 0)
         {
@@ -1376,36 +1424,44 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
         {
             post.data_last = page;
         }
-    }
 
-    if (pg->write(pg, off, st->row, sizeof(student_t)) != 0)
-    {
-        pg->close(pg);
-        EXEC_END(impl, -2, 0);
-    }
-    if (pg->get(pg, page, &pp) != 0)
-    {
-        pg->close(pg);
-        EXEC_END(impl, -2, 0);
-    }
-    *page_hdr(pp) = post_page;
-    if (pg->mark_dirty(pg, page) != 0)
-    {
-        pg->close(pg);
-        EXEC_END(impl, -2, 0);
-    }
-    hdr = post;
-    if (db_header_store(pg, &hdr) != 0)
-    {
-        pg->close(pg);
-        EXEC_END(impl, -2, 0);
+        if (pg->write(pg, off, st->row, sizeof(student_t)) != 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        if (pg->get(pg, page, &pp) != 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        *page_hdr(pp) = post_page;
+        if (pg->mark_dirty(pg, page) != 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        hdr = post;
+        if (db_header_store(pg, &hdr) != 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
     }
     row_loc_t loc;
     loc.page = page;
     loc.slot = slot;
     if (btree_insert(pg, &hdr, st->qid, loc) != 0 || pg->log_dirty(pg) != 0)
     {
-        fprintf(stderr, "插入成功但索引更新失败，请重建索引\n");
+        /* 锁冲突（含 NOWAIT）时索引未写：不提示“重建索引”，由上层透出锁错误并回滚事务 */
+        if (lock_mgr_last_error()[0] != '\0')
+        {
+            fprintf(stderr, "插入失败：%s\n", lock_mgr_last_error());
+        }
+        else
+        {
+            fprintf(stderr, "插入成功但索引更新失败，请重建索引\n");
+        }
         pg->close(pg);
         EXEC_END(impl, -2, 0);
     }

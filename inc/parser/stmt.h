@@ -15,6 +15,7 @@ typedef enum
     STMT_INSERT,
     STMT_SHOW_DATABASES,
     STMT_SHOW_TABLES,
+    STMT_SHOW_LOCKS,
     STMT_CREATE_TABLE,
     STMT_DROP_TABLE,
     STMT_DESCRIBE,
@@ -118,6 +119,7 @@ typedef struct
     int or_flag;              /* 第二谓词连接词：1=OR，0=AND */
     stmt_pred_t pred2;
     stmt_assign_t assign;     /* update 用 */
+    int nowait;               /* v6.3：UPDATE/DELETE/INSERT 尾部带 NOWAIT，锁冲突立即返回错误 */
     unsigned char row[280];   /* insert 用：整行（固定学生表路径/GraphQL） */
     int has_row;
 

@@ -38,6 +38,12 @@ typedef struct bufpool
     bufpool_frame_t *(*find)(struct bufpool *pool, const char *path, uint32_t page_no);
     bufpool_frame_t *(*acquire)(struct bufpool *pool, const char *path, uint32_t page_no);
     int (*log_frame)(struct bufpool *pool, bufpool_frame_t *fr);
+    /* 页帧归属认领（v6.3）：本帧若有尚未写 redo 的脏字节且属于别的事务，
+     * 先把它的差异段按原事务 txn_id 写进 REDO_PAGE 并更新 clean，再把帧的
+     * 写者切换为 txn_id。必须在修改页字节之前调用，避免同页多事务写入时
+     * 差异段被错误归属到最后一个写者。 */
+    int (*claim)(struct bufpool *pool, const char *path, uint32_t page_no,
+                 uint32_t txn_id);
     int (*log_path)(struct bufpool *pool, const char *path);
     int (*flush_path)(struct bufpool *pool, const char *path);
     int (*dirty_count)(struct bufpool *pool, const char *path);

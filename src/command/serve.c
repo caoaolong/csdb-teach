@@ -95,6 +95,7 @@ static int legacy_insert_from_vals(const stmt_t *st, stmt_t *out)
         return 1;
     }
     snprintf(out->table, sizeof(out->table), "%s", st->table);
+    out->nowait = st->nowait;
     return 0;
 }
 
@@ -1618,6 +1619,7 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
             }
             if (itbl.hdr.version == DB_TABLE_VERSION_SCHEMA)
             {
+                ipg->nowait = st.nowait;
                 /* 通用表 INSERT 也走事务：自动提交时创建隐式事务，保证 undo 与页锁 */
                 txn_t *impl_it = NULL;
                 txn_t *itxn = txn;
@@ -1636,6 +1638,7 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
                         (void)impl_it->rollback(impl_it);
                         return json_err("打开数据文件失败");
                     }
+                    ipg->nowait = st.nowait;
                 }
                 table_schema_t isch;
                 if (schema_load(ipg, itbl.hdr.meta_page, &isch) != 0)
@@ -1800,6 +1803,31 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
             snprintf(cols, sizeof(cols), "[\"Tables_in_%s\"]", dbname);
         }
         char *out = json_ok_cols(&r, NULL, cols);
+        free(r.buf);
+        return (out != NULL) ? out : json_err("内存不足");
+    }
+    if (st.type == STMT_SHOW_LOCKS)
+    {
+        /* v6.3：锁状态与累计统计（当前持有/等待数 + waits/timeouts/deadlocks/...） */
+        lock_mgr_t *lm = lock_mgr_default();
+        lock_stats_t ls;
+        memset(&ls, 0, sizeof(ls));
+        lm->stats(lm, &ls);
+        char rowbuf[256];
+        snprintf(rowbuf, sizeof(rowbuf),
+                 "%d,%d,%lu,%lu,%lu,%lu,%lu,%lu", lm->held_count(lm), lm->waiter_count(lm),
+                 ls.waits, ls.timeouts, ls.deadlocks, ls.victim_aborts, ls.nowait_denied,
+                 ls.wait_ms);
+        rows_t r;
+        memset(&r, 0, sizeof(r));
+        if (rows_push(&r, rowbuf) != 0)
+        {
+            free(r.buf);
+            return json_err("内存不足");
+        }
+        char *out = json_ok_cols(&r, NULL,
+                                 "[\"held\",\"waiting\",\"waits\",\"timeouts\",\"deadlocks\","
+                                 "\"victim_aborts\",\"nowait_denied\",\"wait_ms\"]");
         free(r.buf);
         return (out != NULL) ? out : json_err("内存不足");
     }
