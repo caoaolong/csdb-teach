@@ -49,7 +49,7 @@ try {
     $slog = Join-Path $tmp 'serve.log'
     $serr = Join-Path $tmp 'serve.err.log'
     $proc = Start-Process -FilePath $exe -ArgumentList "`"$db`" --serve $Port" `
-        -RedirectStandardOutput $slog -RedirectStandardError $serr -PassThru
+        -RedirectStandardOutput $slog -RedirectStandardError $serr -WindowStyle Hidden -PassThru
 
     $healthy = $false
     for ($i = 0; $i -lt 20; $i++) {

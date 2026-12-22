@@ -73,7 +73,7 @@ function Start-HealthyServe([string]$dbPath) {
     }
     Start-Sleep -Milliseconds 500
     $script:proc = Start-Process -FilePath $exe -ArgumentList "`"$dbPath`" --serve $Port" `
-        -RedirectStandardOutput $slog -RedirectStandardError $serr -PassThru
+        -RedirectStandardOutput $slog -RedirectStandardError $serr -WindowStyle Hidden -PassThru
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 500
         $h = curl.exe -s "http://127.0.0.1:$Port/health" 2>$null
@@ -123,7 +123,7 @@ try {
     $slog = Join-Path $tmp 'serve.log'
     $serr = Join-Path $tmp 'serve.err.log'
     $proc = Start-Process -FilePath $exe -ArgumentList "`"$db`" --serve $Port" `
-        -RedirectStandardOutput $slog -RedirectStandardError $serr -PassThru
+        -RedirectStandardOutput $slog -RedirectStandardError $serr -WindowStyle Hidden -PassThru
     $healthy = $false
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 500
@@ -450,7 +450,7 @@ try {
     $proc = $null
     Start-Sleep -Seconds 1
     $proc = Start-Process -FilePath $exe -ArgumentList "`"$db`" --serve $Port" `
-        -RedirectStandardOutput $slog -RedirectStandardError $serr -PassThru
+        -RedirectStandardOutput $slog -RedirectStandardError $serr -WindowStyle Hidden -PassThru
     $healthy = $false
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 500
@@ -511,7 +511,7 @@ try {
     & $exe $midCsv import $midDb | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'mid import 失败' }
     $proc = Start-Process -FilePath $exe -ArgumentList "`"$midDb`" --serve $Port" `
-        -RedirectStandardOutput $slog -RedirectStandardError $serr -PassThru
+        -RedirectStandardOutput $slog -RedirectStandardError $serr -WindowStyle Hidden -PassThru
     $healthy = $false
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 500
@@ -548,7 +548,7 @@ try {
     & $exe $bigCsv import $bigDb | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'big import 失败' }
     $proc = Start-Process -FilePath $exe -ArgumentList "`"$bigDb`" --serve $Port" `
-        -RedirectStandardOutput $slog -RedirectStandardError $serr -PassThru
+        -RedirectStandardOutput $slog -RedirectStandardError $serr -WindowStyle Hidden -PassThru
     $healthy = $false
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 500
@@ -582,7 +582,7 @@ try {
     $corruptDb = Join-Path $tmp 'corrupt.csdb'
     Copy-Item $bigDb $corruptDb
     $proc = Start-Process -FilePath $exe -ArgumentList "`"$corruptDb`" --serve $Port" `
-        -RedirectStandardOutput $slog -RedirectStandardError $serr -PassThru
+        -RedirectStandardOutput $slog -RedirectStandardError $serr -WindowStyle Hidden -PassThru
     $healthy = $false
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 500
@@ -598,7 +598,7 @@ try {
     $fs.WriteByte(0xFF)
     $fs.Close()
     $proc = Start-Process -FilePath $exe -ArgumentList "`"$corruptDb`" --serve $Port" `
-        -RedirectStandardOutput $slog -RedirectStandardError $serr -PassThru
+        -RedirectStandardOutput $slog -RedirectStandardError $serr -WindowStyle Hidden -PassThru
     $healthy = $false
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 500
