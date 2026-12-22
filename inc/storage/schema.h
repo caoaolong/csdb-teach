@@ -78,6 +78,11 @@ void schema_type_name(const gcol_def_t *c, char *out, size_t cap);
 /* 按列名找下标；-1 不存在 */
 int schema_col_index(const table_schema_t *s, const char *name);
 
+/* v7.0 通用表主键约定：名为 "id" 且类型为 int 的列自动成为主键
+ * （建表时强制 NOT NULL，值必须为正整数，全表唯一，维护内嵌 B+ 树索引）。
+ * 返回主键列下标；表中没有合法的 id int 列返回 -1（此表不建主键索引）。 */
+int schema_pk_col(const table_schema_t *s);
+
 /* 编码一行：vals 为各列文本（NULL 列对应内容忽略，用 null_mask 位图标记）。
  * 列数不足/列值非法/NOT NULL 列为 NULL 返回非 0，原因写入 err。
  * row 缓冲至少 s->row_size 字节。 */

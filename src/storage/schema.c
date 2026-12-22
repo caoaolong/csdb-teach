@@ -3,10 +3,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "btree.h"
 #include "engine.h"
 #include "page.h"
 #include "pager.h"
 #include "record.h"
+#include "rowview.h"
 #include "schema.h"
 #include "redo.h"
 
@@ -92,6 +94,23 @@ int schema_from_coldefs(table_schema_t *out, const gcol_def_t *defs, int ncols,
                 return -1;
             }
         }
+        /* v7.0 主键约定：名为 id 的列必须是 int，并被视为主键（强制 NOT NULL） */
+        if (strcmp(c.name, "id") == 0)
+        {
+            if (c.type != GCOL_INT)
+            {
+                if (err != NULL && errcap > 0)
+                {
+                    snprintf(err, errcap, "主键列 id 必须是 int 类型（列 id 的类型为 %s）",
+                             c.type == GCOL_DECIMAL ? "decimal"
+                             : c.type == GCOL_VARCHAR ? "varchar"
+                             : c.type == GCOL_CHAR ? "char"
+                             : c.type == GCOL_DATE ? "date" : "其他");
+                }
+                return -1;
+            }
+            c.not_null = 1;
+        }
         int w = 0;
         switch ((gcol_type_t)c.type)
         {
@@ -172,6 +191,16 @@ int schema_col_index(const table_schema_t *s, const char *name)
         }
     }
     return -1;
+}
+
+int schema_pk_col(const table_schema_t *s)
+{
+    int col = schema_col_index(s, "id");
+    if (col < 0 || s->cols[col].type != GCOL_INT)
+    {
+        return -1;
+    }
+    return col;
 }
 
 /* 十进制文本按 decimal(p,s) 规范化到 out（如 '800' -> '800.00'，'7369' -> '7369'）。
@@ -439,44 +468,13 @@ int schema_row_to_csv(const table_schema_t *s, const unsigned char *row,
     {
         return -1;
     }
-    unsigned short mask = (unsigned short)(row[1] | ((unsigned short)row[2] << 8));
-    size_t pos = 0;
-    out[0] = '\0';
-    for (int i = 0; i < (int)s->ncols; i++)
+    /* v7.0：统一由行视图格式化（与学生表共用同一套 NULL/整数/文本转义规则） */
+    row_desc_t d;
+    if (row_desc_schema(&d, s) != 0)
     {
-        const gcol_def_t *c = &s->cols[i];
-        if (i > 0)
-        {
-            if (pos + 1 >= cap)
-            {
-                return -1;
-            }
-            out[pos++] = ',';
-        }
-        if (mask & (1u << i))
-        {
-            continue; /* NULL 输出空字段 */
-        }
-        char raw[1025];
-        size_t w = c->width;
-        if (w >= sizeof(raw))
-        {
-            w = sizeof(raw) - 1;
-        }
-        memcpy(raw, row + c->off, w);
-        raw[w] = '\0';
-        char esc[2060];
-        csv_escape(raw, esc, sizeof(esc));
-        size_t el = strlen(esc);
-        if (pos + el + 1 > cap)
-        {
-            return -1;
-        }
-        memcpy(out + pos, esc, el);
-        pos += el;
-        out[pos] = '\0';
+        return -1;
     }
-    return 0;
+    return row_view_to_csv(&d, row, out, cap);
 }
 
 int schema_store(pager_t *pg, uint32_t meta_page, const table_schema_t *s)
@@ -534,6 +532,49 @@ int genrow_insert(const char *db_path, uint32_t txn_id, pager_t *pg, db_header_t
                      (unsigned)hdr->row_size, (unsigned)s->row_size);
         }
         return -1;
+    }
+
+    /* v7.0 主键索引：名为 id 的 int 列是主键。先校验并判重，再分配槽位/写行，
+     * 最后把 (key -> page,slot) 插入内嵌 B+ 树（与 hdr->index_root/index_height 同步落盘）。 */
+    int pk = schema_pk_col(s);
+    int64_t key = 0;
+    if (pk >= 0)
+    {
+        row_desc_t d;
+        if (row_desc_schema(&d, s) != 0)
+        {
+            return -1;
+        }
+        if (row_view_get_int(&d, row, pk, &key) != 0 || row_view_is_null(&d, row, pk))
+        {
+            if (err != NULL && errcap > 0)
+            {
+                snprintf(err, errcap, "主键列 id 不能为 NULL");
+            }
+            return 1;
+        }
+        if (key <= 0)
+        {
+            if (err != NULL && errcap > 0)
+            {
+                snprintf(err, errcap, "主键列 id 必须为正整数");
+            }
+            return 1;
+        }
+        row_loc_t dup;
+        int lrc = btree_lookup(pg, hdr, key, &dup);
+        if (lrc == 0)
+        {
+            if (err != NULL && errcap > 0)
+            {
+                snprintf(err, errcap, "主键已存在: %lld", (long long)key);
+            }
+            return 1;
+        }
+        if (lrc < 0)
+        {
+            return -1;
+        }
     }
 
     uint32_t rpp = db_rows_per_page(hdr->row_size);
@@ -627,7 +668,21 @@ int genrow_insert(const char *db_path, uint32_t txn_id, pager_t *pg, db_header_t
         return -1;
     }
     *hdr = post;
-    if (db_header_store(pg, hdr) != 0 || pg->log_dirty(pg) != 0)
+    if (db_header_store(pg, hdr) != 0)
+    {
+        return -1;
+    }
+    if (pk >= 0)
+    {
+        row_loc_t loc;
+        loc.page = page;
+        loc.slot = slot;
+        if (btree_insert(pg, hdr, key, loc) != 0)
+        {
+            return -1;
+        }
+    }
+    if (pg->log_dirty(pg) != 0)
     {
         return -1;
     }

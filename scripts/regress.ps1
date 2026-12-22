@@ -1401,6 +1401,142 @@ try {
     $f = Write-Case 'v63p-q5.json' '{"sql":"SELECT id,student_no,name,score FROM students WHERE id = 5"}'
     Assert-Case 'v63-claim-undoes-uncommitted-delete' (Post-Json '/sql' $f) '"rows":["5,S5,n5,60"]'
 
+    # (13) v7.0 第 1/2 步：统一行视图（学生表/通用表共用执行器）+ 通用表主键 B+ 树索引
+    $f = Write-Case 'gt-create.json' '{"sql":"CREATE TABLE gt (id int, name varchar(10), age int, score decimal(4,1))"}'
+    Assert-Case 'gt-create' (Post-Json '/sql' $f) '已创建表 gt（4 列'
+    $f = Write-Case 'gt-bad-id-varchar.json' '{"sql":"CREATE TABLE gt_bad1 (id varchar(4), name varchar(8))"}'
+    Assert-Case 'gt-id-must-be-int-varchar' (Post-Json '/sql' $f) '主键列 id 必须是 int 类型'
+    $f = Write-Case 'gt-bad-id-date.json' '{"sql":"CREATE TABLE gt_bad2 (name varchar(4), id date)"}'
+    Assert-Case 'gt-id-must-be-int-date' (Post-Json '/sql' $f) '主键列 id 必须是 int 类型'
+    $f = Write-Case 'gt-nopk-create.json' '{"sql":"CREATE TABLE gt_nopk (name varchar(8), age int)"}'
+    Assert-Case 'gt-create-without-pk' (Post-Json '/sql' $f) '已创建表 gt_nopk'
+    $f = Write-Case 'gt-ins1.json' '{"sql":"INSERT INTO gt VALUES (1, ''alice'', 20, 90.5)"}'
+    Assert-Case 'gt-insert-1' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'gt-ins2.json' '{"sql":"INSERT INTO gt VALUES (2, ''bob'', 21, 80)"}'
+    Assert-Case 'gt-insert-2' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'gt-ins3.json' '{"sql":"INSERT INTO gt VALUES (3, NULL, NULL, 70)"}'
+    Assert-Case 'gt-insert-3-null' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'gt-dup.json' '{"sql":"INSERT INTO gt VALUES (1, ''dup'', 22, 60)"}'
+    Assert-Case 'gt-pk-duplicate-rejected' (Post-Json '/sql' $f) '主键已存在: 1'
+    $f = Write-Case 'gt-null.json' '{"sql":"INSERT INTO gt VALUES (NULL, ''x'', 22, 60)"}'
+    Assert-Case 'gt-pk-null-rejected' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'gt-zero.json' '{"sql":"INSERT INTO gt VALUES (0, ''x'', 22, 60)"}'
+    Assert-Case 'gt-pk-zero-rejected' (Post-Json '/sql' $f) '主键列 id 必须为正整数'
+    $f = Write-Case 'gt-neg.json' '{"sql":"INSERT INTO gt VALUES (-5, ''x'', 22, 60)"}'
+    Assert-Case 'gt-pk-negative-rejected' (Post-Json '/sql' $f) '主键列 id 必须为正整数'
+    $f = Write-Case 'gt-select-all.json' '{"sql":"SELECT * FROM gt"}'
+    Assert-Case 'gt-select-all-through-rowview' (Post-Json '/sql' $f) '"rows":["1,alice,20,90.5","2,bob,21,80.0","3,,,70.0"]'
+    $f = Write-Case 'gt-select-cols.json' '{"sql":"SELECT * FROM gt"}'
+    Assert-Case 'gt-select-columns' (Post-Json '/sql' $f) '"columns":["id","name","age","score"]'
+    $f = Write-Case 'gt-point.json' '{"sql":"SELECT * FROM gt WHERE id = 2"}'
+    Assert-Case 'gt-pk-point-lookup' (Post-Json '/sql' $f) '"rows":["2,bob,21,80.0"]'
+    $f = Write-Case 'gt-range.json' '{"sql":"SELECT * FROM gt WHERE id BETWEEN 1 AND 2"}'
+    Assert-Case 'gt-pk-range-scan' (Post-Json '/sql' $f) '"count":2'
+    $f = Write-Case 'gt-ge-limit.json' '{"sql":"SELECT * FROM gt WHERE id >= 2 LIMIT 1"}'
+    Assert-Case 'gt-pk-ge-limit' (Post-Json '/sql' $f) '"rows":["2,bob,21,80.0"]'
+    $f = Write-Case 'gt-order-desc.json' '{"sql":"SELECT * FROM gt ORDER BY id DESC"}'
+    Assert-Case 'gt-order-by-pk-desc' (Post-Json '/sql' $f) '"rows":["3,,,70.0","2,bob,21,80.0","1,alice,20,90.5"]'
+    $f = Write-Case 'gt-limit.json' '{"sql":"SELECT * FROM gt LIMIT 2"}'
+    Assert-Case 'gt-limit' (Post-Json '/sql' $f) '"count":2'
+    $f = Write-Case 'gt-miss.json' '{"sql":"SELECT * FROM gt WHERE id = 99"}'
+    Assert-Case 'gt-point-miss' (Post-Json '/sql' $f) '未找到该 ID 的行'
+    $f = Write-Case 'gt-explain.json' '{"sql":"EXPLAIN SELECT * FROM gt WHERE id = 2"}'
+    Assert-Case 'gt-explain-uses-pk-index' (Post-Json '/sql' $f) 'INDEX point lookup on primary key (id = 2)'
+    $f = Write-Case 'gt-unsup-proj.json' '{"sql":"SELECT name FROM gt"}'
+    Assert-Case 'gt-unsupported-projection' (Post-Json '/sql' $f) '通用表暂不支持该查询形态'
+    $f = Write-Case 'gt-unsup-agg.json' '{"sql":"SELECT COUNT(*) FROM gt"}'
+    Assert-Case 'gt-unsupported-aggregate' (Post-Json '/sql' $f) '通用表暂不支持该查询形态'
+    $f = Write-Case 'gt-unsup-filter.json' '{"sql":"SELECT * FROM gt WHERE age > 20"}'
+    Assert-Case 'gt-unsupported-filter' (Post-Json '/sql' $f) '通用表暂不支持该查询形态'
+    $f = Write-Case 'gt-unsup-update.json' '{"sql":"UPDATE gt SET name = ''zz'' WHERE id = 2"}'
+    Assert-Case 'gt-update-not-supported-yet' (Post-Json '/sql' $f) '更新失败'
+    $f = Write-Case 'gt-unsup-delete.json' '{"sql":"DELETE FROM gt WHERE id = 2"}'
+    Assert-Case 'gt-delete-not-supported-yet' (Post-Json '/sql' $f) '删除失败'
+    # 事务内通用表 INSERT：回滚/提交都覆盖主键索引页
+    $f = Write-Case 'gt-t-begin.json' '{"sql":"BEGIN","session":"gtT"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'gt-t-ins.json' '{"sql":"INSERT INTO gt VALUES (10, ''tmp'', 30, 55.5)","session":"gtT"}'
+    Assert-Case 'gt-txn-insert' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'gt-t-ins-dup.json' '{"sql":"INSERT INTO gt VALUES (10, ''tmp2'', 31, 66.5)","session":"gtT"}'
+    Assert-Case 'gt-txn-pk-dup-in-txn' (Post-Json '/sql' $f) '主键已存在: 10'
+    $f = Write-Case 'gt-t-q10.json' '{"sql":"SELECT * FROM gt WHERE id = 10","session":"gtT"}'
+    Assert-Case 'gt-txn-insert-visible-in-txn' (Post-Json '/sql' $f) '"rows":["10,tmp,30,55.5"]'
+    $f = Write-Case 'gt-t-rb.json' '{"sql":"ROLLBACK","session":"gtT"}'
+    Assert-Case 'gt-txn-rollback' (Post-Json '/sql' $f) '已回滚'
+    $f = Write-Case 'gt-t-q10b.json' '{"sql":"SELECT * FROM gt WHERE id = 10"}'
+    Assert-Case 'gt-txn-rollback-removes-index-entry' (Post-Json '/sql' $f) '未找到该 ID 的行'
+    $f = Write-Case 'gt-t2-begin.json' '{"sql":"BEGIN","session":"gtT"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'gt-t2-ins.json' '{"sql":"INSERT INTO gt VALUES (11, ''keep'', 31, 66.5)","session":"gtT"}'
+    Assert-Case 'gt-txn-insert2' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'gt-t2-c.json' '{"sql":"COMMIT","session":"gtT"}'
+    Assert-Case 'gt-txn-commit' (Post-Json '/sql' $f) '已提交'
+    $f = Write-Case 'gt-t2-q11.json' '{"sql":"SELECT * FROM gt WHERE id = 11"}'
+    Assert-Case 'gt-txn-commit-keeps-row' (Post-Json '/sql' $f) '"rows":["11,keep,31,66.5"]'
+    # 主键列不在第一列：解析器把 id 映射成学生表列 0，执行器按列名落到真正的主键列
+    $f = Write-Case 'gt2-create.json' '{"sql":"CREATE TABLE gt2 (name varchar(8), id int, score decimal(3,0))"}'
+    Assert-Case 'gt2-create' (Post-Json '/sql' $f) '已创建表 gt2（3 列'
+    $f = Write-Case 'gt2-ins1.json' '{"sql":"INSERT INTO gt2 VALUES (''aa'', 2, 88)"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'gt2-ins2.json' '{"sql":"INSERT INTO gt2 VALUES (''bb'', 1, 77)"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'gt2-point.json' '{"sql":"SELECT * FROM gt2 WHERE id = 2"}'
+    Assert-Case 'gt2-pk-not-first-column-point' (Post-Json '/sql' $f) '"rows":["aa,2,88"]'
+    $f = Write-Case 'gt2-order.json' '{"sql":"SELECT * FROM gt2 ORDER BY id DESC"}'
+    Assert-Case 'gt2-pk-not-first-column-order' (Post-Json '/sql' $f) '"rows":["aa,2,88","bb,1,77"]'
+    # 无主键通用表：仍可全表扫描 / INSERT，但不能按 id 查
+    $f = Write-Case 'gt-nopk-ins.json' '{"sql":"INSERT INTO gt_nopk VALUES (''x'', 1)"}'
+    Assert-Case 'gt-nopk-insert' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'gt-nopk-sel.json' '{"sql":"SELECT * FROM gt_nopk"}'
+    Assert-Case 'gt-nopk-select-all' (Post-Json '/sql' $f) '"rows":["x,1"]'
+    $f = Write-Case 'gt-nopk-point.json' '{"sql":"SELECT * FROM gt_nopk WHERE id = 1"}'
+    Assert-Case 'gt-nopk-point-rejected' (Post-Json '/sql' $f) '"ok":0'
+    # 大表：260 行触发单叶 B+ 树分裂为 2 层（根内部页 + 左右叶页）
+    $f = Write-Case 'gtb-create.json' '{"sql":"CREATE TABLE gt_big (id int, v varchar(4))"}'
+    Assert-Case 'gt-big-create' (Post-Json '/sql' $f) '已创建表 gt_big'
+    $bigOk = $true
+    for ($i = 1; $i -le 260; $i++) {
+        $f = Write-Case ("gtb-i$i.json") ('{"sql":"INSERT INTO gt_big VALUES (' + $i + ', ''v' + $i + ''')"}')
+        $rb = Post-Json '/sql' $f
+        if ($rb -notlike '*"ok":1*') { throw "gt_big 第 $i 行插入失败: $rb" }
+    }
+    $script:passed++
+    Write-Host "PASS [gt-big-insert-260-rows]"
+    $f = Write-Case 'gtb-q1.json' '{"sql":"SELECT * FROM gt_big WHERE id = 1"}'
+    Assert-Case 'gt-big-split-point-leaf1' (Post-Json '/sql' $f) '"rows":["1,v1"]'
+    $f = Write-Case 'gtb-q130.json' '{"sql":"SELECT * FROM gt_big WHERE id = 130"}'
+    Assert-Case 'gt-big-split-point-mid' (Post-Json '/sql' $f) '"rows":["130,v130"]'
+    $f = Write-Case 'gtb-q260.json' '{"sql":"SELECT * FROM gt_big WHERE id = 260"}'
+    Assert-Case 'gt-big-split-point-leaf2' (Post-Json '/sql' $f) '"rows":["260,v260"]'
+    $f = Write-Case 'gtb-range.json' '{"sql":"SELECT * FROM gt_big WHERE id BETWEEN 100 AND 110"}'
+    Assert-Case 'gt-big-split-range-11' (Post-Json '/sql' $f) '"count":11'
+    $f = Write-Case 'gtb-order.json' '{"sql":"SELECT * FROM gt_big WHERE id BETWEEN 250 AND 260 ORDER BY id DESC LIMIT 3"}'
+    Assert-Case 'gt-big-split-range-order-limit' (Post-Json '/sql' $f) '"rows":["260,v260","259,v259","258,v258"]'
+    # 重建索引：通用表按主键列重建；无主键表报错；重建后点查/范围查仍正确
+    Stop-Process -Id $proc.Id -Force
+    Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
+    $proc = $null
+    # 子进程会向 stderr 输出恢复日志，PS7 下 2>&1 + Stop 会把 stderr 当成终止错误，临时放宽
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $idxOut = (& $exe $v63pdb index gt_big 2>&1 | Out-String)
+    $idxNoPk = (& $exe $v63pdb index gt_nopk 2>&1 | Out-String)
+    $ErrorActionPreference = $prevEap
+    Assert-Case 'gt-index-rebuild-ok' $idxOut '索引已重建'
+    Assert-Case 'gt-index-rebuild-requires-pk' $idxNoPk '没有 int 类型的主键列 id'
+    Start-HealthyServe $v63pdb
+    $f = Write-Case 'gtb-q130b.json' '{"sql":"SELECT * FROM gt_big WHERE id = 130"}'
+    Assert-Case 'gt-index-rebuilt-point' (Post-Json '/sql' $f) '"rows":["130,v130"]'
+    $f = Write-Case 'gtb-rangeb.json' '{"sql":"SELECT * FROM gt_big WHERE id BETWEEN 100 AND 110"}'
+    Assert-Case 'gt-index-rebuilt-range' (Post-Json '/sql' $f) '"count":11'
+    $f = Write-Case 'gt-q2b.json' '{"sql":"SELECT * FROM gt WHERE id = 2"}'
+    Assert-Case 'gt-index-rebuild-other-table-untouched' (Post-Json '/sql' $f) '"rows":["2,bob,21,80.0"]'
+    # DROP 通用表：数据页/索引树/元数据页回收，表不可再查
+    $f = Write-Case 'gt-drop.json' '{"sql":"DROP TABLE gt"}'
+    Assert-Case 'gt-drop' (Post-Json '/sql' $f) '已删除表 gt'
+    $f = Write-Case 'gt-after-drop.json' '{"sql":"SELECT * FROM gt WHERE id = 1"}'
+    Assert-Case 'gt-dropped-not-queryable' (Post-Json '/sql' $f) '"ok":0'
+
     Write-Host ""
     Write-Host "REGRESS PASS ($passed cases)"
 }

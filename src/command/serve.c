@@ -826,14 +826,14 @@ static int distinct_is_dup(sql_collect_t *c, const char *csv)
     return 0;
 }
 
-static int sql_collect_row(const void *row, void *ctx)
+static int sql_collect_row(const row_view_t *rv, void *ctx)
 {
     sql_collect_t *c = (sql_collect_t *)ctx;
-    const student_t *r = (const student_t *)row;
-    char csv[1024];
+    const row_desc_t *d = rv->desc;
+    char csv[4096];
     if (c->st == NULL || c->st->nproj == 0)
     {
-        if (db_row_to_csv(r, csv, sizeof(csv)) != 0)
+        if (row_view_to_csv(d, rv->row, csv, sizeof(csv)) != 0)
         {
             return -1;
         }
@@ -844,22 +844,10 @@ static int sql_collect_row(const void *row, void *ctx)
         csv[0] = '\0';
         for (int i = 0; i < c->st->nproj; i++)
         {
-            char cell[256];
-            char e[256];
-            switch (c->st->proj[i])
+            char cell[2200];
+            if (row_view_cell_csv(d, rv->row, c->st->proj[i], cell, sizeof(cell)) != 0)
             {
-            case 0: snprintf(cell, sizeof(cell), "%lld", (long long)r->id); break;
-            case 4: snprintf(cell, sizeof(cell), "%d", (int)r->age); break;
-            case 8: snprintf(cell, sizeof(cell), "%d", (int)r->score); break;
-            case 1: csv_escape(r->student_no, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-            case 2: csv_escape(r->name, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-            case 3: csv_escape(r->gender, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-            case 5: csv_escape(r->major, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-            case 6: csv_escape(r->grade, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-            case 7: csv_escape(r->course, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-            case 9: csv_escape(r->email, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-            case 10: csv_escape(r->phone, e, sizeof(e)); snprintf(cell, sizeof(cell), "%s", e); break;
-            default: cell[0] = '\0'; break;
+                return -1;
             }
             int n = snprintf(csv + pos, sizeof(csv) - pos, "%s%s", i > 0 ? "," : "", cell);
             if (n < 0 || (size_t)n >= sizeof(csv) - pos)
@@ -1395,57 +1383,60 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
 
     if (st.type == STMT_QUERY)
     {
-        /* 通用表（v4.7 自定义列）的 SELECT *：按表 schema 解码扫描（支持 LIMIT）。
-         * 其它查询形态（投影/过滤/聚合/排序）仍走固定 11 列学生表执行器。 */
-        if (!st.explain && !st.is_aggregate && !st.has_group && st.nproj == 0 &&
-            !st.has_where && !st.has_pred2 && !st.distinct && !st.has_order)
+        /* v7.0：通用 schema 表的查询已并入统一行视图执行器（见 exec.c），
+         * 但解析器目前仍按固定 11 列映射列名（动态列名解析属第 3 步），
+         * 因此通用表只放行与列下标无关的形态：SELECT * [WHERE id ...]
+         * [ORDER BY id] [LIMIT n] [DISTINCT]；其它形态明确报错，避免按学生表误读。 */
+        const char *gname = (st.table[0] != '\0') ? st.table : "students";
+        pager_t *gpg = pager_open_txn(db_path, 0, txn);
+        int gen_table = 0;
+        char gen_cols[768];
+        gen_cols[0] = '\0';
+        if (gpg != NULL)
         {
-            const char *gname = (st.table[0] != '\0') ? st.table : "students";
-            pager_t *gpg = pager_open_txn(db_path, 0, txn);
             db_lib_t glib;
             db_table_t gtbl;
-            if (gpg != NULL && db_lib_load(gpg, &glib) == 0 &&
+            if (db_lib_load(gpg, &glib) == 0 &&
                 db_table_lookup(gpg, &glib, gname, &gtbl) == 0 &&
                 gtbl.hdr.version == DB_TABLE_VERSION_SCHEMA)
             {
+                gen_table = 1;
                 table_schema_t gsch;
-                rows_t gr;
-                memset(&gr, 0, sizeof(gr));
-                if (schema_load(gpg, gtbl.hdr.meta_page, &gsch) != 0 ||
-                    genrow_scan_csv(gpg, &gtbl.hdr, &gsch, st.limit, agg_csv_push, &gr) != 0)
+                if (schema_load(gpg, gtbl.hdr.meta_page, &gsch) == 0)
                 {
-                    gpg->close(gpg);
-                    free(gr.buf);
-                    return json_db_err("通用表查询失败（schema 损坏 / IO 错误）");
-                }
-                gpg->close(gpg);
-                clock_gettime(CLOCK_MONOTONIC, &t1);
-                ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-                char cols[768];
-                size_t pos = 0;
-                int cn = snprintf(cols, sizeof(cols), "[");
-                pos += (size_t)cn;
-                for (int i = 0; i < (int)gsch.ncols; i++)
-                {
-                    cn = snprintf(cols + pos, sizeof(cols) - pos, "%s\"%s\"",
-                                  i > 0 ? "," : "", gsch.cols[i].name);
-                    if (cn < 0 || (size_t)cn >= sizeof(cols) - pos)
+                    size_t gpos = 0;
+                    int gn = snprintf(gen_cols, sizeof(gen_cols), "[");
+                    gpos += (size_t)gn;
+                    for (int i = 0; i < (int)gsch.ncols; i++)
                     {
-                        free(gr.buf);
-                        return json_err("内存不足");
+                        gn = snprintf(gen_cols + gpos, sizeof(gen_cols) - gpos, "%s\"%s\"",
+                                      i > 0 ? "," : "", gsch.cols[i].name);
+                        if (gn < 0 || (size_t)gn >= sizeof(gen_cols) - gpos)
+                        {
+                            gpos = 0;
+                            break;
+                        }
+                        gpos += (size_t)gn;
                     }
-                    pos += (size_t)cn;
+                    if (gpos > 0)
+                    {
+                        snprintf(gen_cols + gpos, sizeof(gen_cols) - gpos, "]");
+                    }
                 }
-                snprintf(cols + pos, sizeof(cols) - pos, "]");
-                char extra[80];
-                snprintf(extra, sizeof(extra), "查询用时 %.3f ms", ms);
-                char *gout = json_ok_cols(&gr, extra, cols);
-                free(gr.buf);
-                return (gout != NULL) ? gout : json_err("内存不足");
             }
-            if (gpg != NULL)
+            gpg->close(gpg);
+        }
+        if (gen_table)
+        {
+            int gen_ok = (st.nproj == 0 && !st.is_filter && !st.has_pred2 &&
+                          !st.is_aggregate && !st.has_group);
+            if (gen_ok && st.has_order && st.order_col != 0)
             {
-                gpg->close(gpg);
+                gen_ok = 0; /* 只有 ORDER BY id 的列语义是确定的 */
+            }
+            if (!gen_ok)
+            {
+                return json_err("通用表暂不支持该查询形态（列投影/非 id 过滤/聚合/复合条件将在 v7.0 第3步支持；当前支持 SELECT * [WHERE id ...] [ORDER BY id] [LIMIT n]）");
             }
         }
 
@@ -1536,6 +1527,10 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
             }
             snprintf(cols + pos, sizeof(cols) - pos, "]");
             cols_json = cols;
+        }
+        else if (gen_table && gen_cols[0] == '[')
+        {
+            cols_json = gen_cols;
         }
         char *out = json_ok_cols(&sc.rows, extra, cols_json);
         sql_collect_free(&sc);
@@ -2238,10 +2233,90 @@ typedef struct
     int has_snap;
 } gql_collect_t;
 
-static int gql_collect(const void *row, void *ctx)
+/* 通用表行 → JSON 对象（按请求字段名匹配 schema 列名；NULL → null，整数 → 数字） */
+static int gql_row_obj_rv(sb_t *sb, const row_view_t *rv, const gql_req_t *req)
+{
+    const row_desc_t *d = rv->desc;
+    int nfields = (req != NULL && req->nfields > 0) ? req->nfields : d->ncols;
+    if (sb_putn(sb, "{", 1) != 0)
+    {
+        return -1;
+    }
+    for (int i = 0; i < nfields; i++)
+    {
+        const char *f = (req != NULL && req->nfields > 0) ? req->fields[i] : d->cols[i].name;
+        if (i > 0 && sb_putn(sb, ",", 1) != 0)
+        {
+            return -1;
+        }
+        if (sb_json_str(sb, f, strlen(f)) != 0 || sb_putn(sb, ":", 1) != 0)
+        {
+            return -1;
+        }
+        int rc;
+        if (strcmp(f, "__typename") == 0)
+        {
+            rc = sb_json_str(sb, "Row", 3);
+        }
+        else
+        {
+            int col = row_desc_col_index(d, f);
+            if (col < 0 || row_view_is_null(d, rv->row, col))
+            {
+                rc = sb_puts(sb, "null");
+            }
+            else if (d->cols[col].kind == ROW_COL_INT)
+            {
+                int64_t v = 0;
+                if (row_view_get_int(d, rv->row, col, &v) != 0)
+                {
+                    rc = sb_puts(sb, "null");
+                }
+                else
+                {
+                    rc = sb_printf(sb, "%lld", (long long)v);
+                }
+            }
+            else
+            {
+                char raw[1100];
+                if (row_view_get_text(d, rv->row, col, raw, sizeof(raw)) != 0)
+                {
+                    raw[0] = '\0';
+                }
+                rc = sb_json_str(sb, raw, strlen(raw));
+            }
+        }
+        if (rc != 0)
+        {
+            return -1;
+        }
+    }
+    return sb_putn(sb, "}", 1);
+}
+
+static int gql_collect(const row_view_t *rv, void *ctx)
 {
     gql_collect_t *g = (gql_collect_t *)ctx;
-    const student_t *r = (const student_t *)row;
+    if (rv->desc->is_schema)
+    {
+        /* 通用表：直接按行视图投影（不走 student_t 快照，变更回显仍限学生表） */
+        if (g->limit > 0 && g->count >= g->limit)
+        {
+            return 0;
+        }
+        if (g->count > 0 && sb_putn(g->sb, ",", 1) != 0)
+        {
+            return -1;
+        }
+        if (gql_row_obj_rv(g->sb, rv, g->req) != 0)
+        {
+            return -1;
+        }
+        g->count++;
+        return 0;
+    }
+    const student_t *r = (const student_t *)(const void *)rv->row;
     if (!g->has_snap)
     {
         g->snap = *r;
