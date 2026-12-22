@@ -624,7 +624,8 @@ try {
     $len = Log-Len $v5undo
     Assert-Case 'v5-active-undo-written' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
     $f = Write-Case 'v5-b-u2.json' '{"sql":"UPDATE students SET score = 81 WHERE id = 2","session":"v5b"}'
-    Assert-Case 'v5-other-session-blocked-by-page-lock' (Post-Json '/sql' $f) '锁等待超时'
+    # v6.2 行级锁：不同行即使同页也可并发写
+    Assert-Case 'v5-other-session-different-row-allowed' (Post-Json '/sql' $f) '"ok":1'
     $len = Log-Len $v5redo
     Assert-Case 'v5-checkpoint-active-redo-kept' ("grow=" + ($len -gt 32) + "|") 'grow=True|'
     $len = Log-Len $v5undo
@@ -1076,6 +1077,122 @@ try {
     Post-Json '/sql' $f | Out-Null
     $f = Write-Case 'wt-c2.json' '{"sql":"COMMIT","session":"t2"}'
     Assert-Case 'mt-timeout-victim-rolled-back' (Post-Json '/sql' $f) '没有活动事务'
+
+    # (11) v6.2 行级锁（Record Lock）MVP
+    #      - 同页不同行可并发写；同行写写等待，提交后唤醒
+    #      - 未提交行对其他会话点查/范围/全表扫描阻塞（防脏读）
+    #      - 行级 Undo：回滚只还原本行，不覆盖同页其他事务已提交行
+    #      - 崩溃恢复：已提交行保留，未提交事务的行前像只还原对应行
+    $rldb = Join-Path $tmp 'rowlock.csdb'
+    & $exe $ccsv import $rldb | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'rowlock 导入失败' }
+    Start-HealthyServe $rldb
+
+    # 同页不同行并发更新（id=1 与 id=2 在同一数据页）
+    $f = Write-Case 'rl-ba.json' '{"sql":"BEGIN","session":"rlA"}'
+    Assert-Case 'rl-begin-a' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'rl-bb.json' '{"sql":"BEGIN","session":"rlB"}'
+    Assert-Case 'rl-begin-b' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'rl-ua.json' '{"sql":"UPDATE students SET score = 71 WHERE id = 1","session":"rlA"}'
+    Assert-Case 'rl-same-page-row-a-updates' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'rl-ub.json' '{"sql":"UPDATE students SET score = 72 WHERE id = 2","session":"rlB"}'
+    Assert-Case 'rl-same-page-row-b-updates' (Post-Json '/sql' $f) '"ok":1'
+    # 事务 A 回滚只还原 id=1，不覆盖 B 对 id=2 的已提交修改
+    $f = Write-Case 'rl-ra.json' '{"sql":"ROLLBACK","session":"rlA"}'
+    Assert-Case 'rl-rollback-a' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'rl-cb.json' '{"sql":"COMMIT","session":"rlB"}'
+    Assert-Case 'rl-commit-b' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'rl-q1.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'rl-row-rollback-restores-id1' (Post-Json '/sql' $f) '"rows":["1,60"]'
+    $f = Write-Case 'rl-q2.json' '{"sql":"SELECT id,score FROM students WHERE id = 2"}'
+    Assert-Case 'rl-row-rollback-keeps-id2' (Post-Json '/sql' $f) '"rows":["2,72"]'
+
+    # 同行写写等待 + 提交唤醒
+    $f = Write-Case 'rl-bc.json' '{"sql":"BEGIN","session":"rlC"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'rl-bd.json' '{"sql":"BEGIN","session":"rlD"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'rl-uc.json' '{"sql":"UPDATE students SET score = 73 WHERE id = 1","session":"rlC"}'
+    Assert-Case 'rl-same-row-writer-c' (Post-Json '/sql' $f) '"ok":1'
+    $fd = Write-Case 'rl-ud.json' '{"sql":"UPDATE students SET score = 74 WHERE id = 1","session":"rlD"}'
+    $outD = Join-Path $tmp 'rl-ud.resp'
+    $pD = Start-BgJson '/sql' $fd $outD
+    Start-Sleep -Milliseconds 180
+    # 等锁期间同页其它行查询不被阻塞
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $f = Write-Case 'rl-q-other-row.json' '{"sql":"SELECT id,score FROM students WHERE id = 2","session":"rlE"}'
+    $ro = Post-Json '/sql' $f
+    $sw.Stop()
+    Assert-Case 'rl-other-row-not-blocked-while-waiting' $ro '"rows":["2,72"]'
+    if ($sw.ElapsedMilliseconds -ge 500) { throw "同行等锁期间其它行查询过慢: $($sw.ElapsedMilliseconds)ms" }
+    $f = Write-Case 'rl-cc.json' '{"sql":"COMMIT","session":"rlC"}'
+    Assert-Case 'rl-commit-c' (Post-Json '/sql' $f) '"ok":1'
+    $rD = Wait-BgJson $pD $outD 3000
+    Assert-Case 'rl-row-waiter-woken-and-updated' $rD '"ok":1'
+    $f = Write-Case 'rl-cd.json' '{"sql":"COMMIT","session":"rlD"}'
+    Assert-Case 'rl-commit-d' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'rl-q1-after.json' '{"sql":"SELECT id,score FROM students WHERE id = 1"}'
+    Assert-Case 'rl-row-waiter-result-visible' (Post-Json '/sql' $f) '"rows":["1,74"]'
+
+    # 防脏读：未提交行对点查、范围扫描、全表扫描均阻塞
+    $f = Write-Case 'rl-be.json' '{"sql":"BEGIN","session":"rlF"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'rl-ue.json' '{"sql":"UPDATE students SET score = 83 WHERE id = 3","session":"rlF"}'
+    Assert-Case 'rl-uncommitted-row-e' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'rl-q3-own.json' '{"sql":"SELECT id,score FROM students WHERE id = 3","session":"rlF"}'
+    Assert-Case 'rl-own-row-visible' (Post-Json '/sql' $f) '"rows":["3,83"]'
+    $f = Write-Case 'rl-q3-point.json' '{"sql":"SELECT id,score FROM students WHERE id = 3","session":"rlG"}'
+    Assert-Case 'rl-dirty-read-point-blocked' (Post-Json '/sql' $f) '锁等待超时'
+    $f = Write-Case 'rl-q3-range.json' '{"sql":"SELECT id,score FROM students WHERE id BETWEEN 2 AND 4","session":"rlG"}'
+    Assert-Case 'rl-dirty-read-range-blocked' (Post-Json '/sql' $f) '锁等待超时'
+    $f = Write-Case 'rl-q3-scan.json' '{"sql":"SELECT id,score FROM students","session":"rlG"}'
+    Assert-Case 'rl-dirty-read-scan-blocked' (Post-Json '/sql' $f) '锁等待超时'
+    $f = Write-Case 'rl-ce.json' '{"sql":"COMMIT","session":"rlF"}'
+    Assert-Case 'rl-commit-e' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'rl-q3-after.json' '{"sql":"SELECT id,score FROM students WHERE id = 3"}'
+    Assert-Case 'rl-uncommitted-row-visible-after-commit' (Post-Json '/sql' $f) '"rows":["3,83"]'
+
+    # 保存点行级回滚：只还原保存点后的行，保留保存点前同事务的修改
+    $f = Write-Case 'rl-bi.json' '{"sql":"BEGIN","session":"rlH"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'rl-uh1.json' '{"sql":"UPDATE students SET score = 86 WHERE id = 6","session":"rlH"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'rl-sp.json' '{"sql":"SAVEPOINT rs1","session":"rlH"}'
+    Assert-Case 'rl-savepoint' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'rl-uh2.json' '{"sql":"UPDATE students SET score = 87 WHERE id = 6","session":"rlH"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'rl-uh3.json' '{"sql":"UPDATE students SET score = 88 WHERE id = 7","session":"rlH"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'rl-rbsp.json' '{"sql":"ROLLBACK TO SAVEPOINT rs1","session":"rlH"}'
+    Assert-Case 'rl-rollback-to-savepoint' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'rl-q6-sp.json' '{"sql":"SELECT id,score FROM students WHERE id = 6","session":"rlH"}'
+    Assert-Case 'rl-savepoint-keeps-pre-row' (Post-Json '/sql' $f) '"rows":["6,86"]'
+    $f = Write-Case 'rl-q7-sp.json' '{"sql":"SELECT id,score FROM students WHERE id = 7","session":"rlH"}'
+    Assert-Case 'rl-savepoint-restores-row' (Post-Json '/sql' $f) '"rows":["7,60"]'
+    $f = Write-Case 'rl-ci.json' '{"sql":"COMMIT","session":"rlH"}'
+    Assert-Case 'rl-commit-h' (Post-Json '/sql' $f) '"ok":1'
+
+    # 崩溃恢复：同页两个并发行更新，已提交行重放保留，未提交行用 UNDO_ROW 单独还原
+    $f = Write-Case 'rl-bj.json' '{"sql":"BEGIN","session":"rlJ"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'rl-uj.json' '{"sql":"UPDATE students SET score = 91 WHERE id = 4","session":"rlJ"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'rl-bk.json' '{"sql":"BEGIN","session":"rlK"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'rl-uk.json' '{"sql":"UPDATE students SET score = 92 WHERE id = 5","session":"rlK"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'rl-cj.json' '{"sql":"COMMIT","session":"rlJ"}'
+    Assert-Case 'rl-crash-commit-j' (Post-Json '/sql' $f) '"ok":1'
+    Stop-Process -Id $proc.Id -Force
+    Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
+    $proc = $null
+    Start-HealthyServe $rldb
+    $f = Write-Case 'rl-q4-crash.json' '{"sql":"SELECT id,score FROM students WHERE id = 4"}'
+    Assert-Case 'rl-crash-keeps-committed-row' (Post-Json '/sql' $f) '"rows":["4,91"]'
+    $f = Write-Case 'rl-q5-crash.json' '{"sql":"SELECT id,score FROM students WHERE id = 5"}'
+    Assert-Case 'rl-crash-undoes-uncommitted-row' (Post-Json '/sql' $f) '"rows":["5,60"]'
+    $f = Write-Case 'rl-q3-crash.json' '{"sql":"SELECT id,score FROM students WHERE id = 3"}'
+    Assert-Case 'rl-crash-keeps-earlier-commit' (Post-Json '/sql' $f) '"rows":["3,83"]'
 
     Write-Host ""
     Write-Host "REGRESS PASS ($passed cases)"

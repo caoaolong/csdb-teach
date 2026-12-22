@@ -177,19 +177,19 @@ page 0        40B 页头 + 40B 库头（CSDBD004 / version=4 / 表数 / 目录�
 - 删除行打墓碑（`id <= 0`），槽位进空闲槽链；`insert` 优先复用空闲槽，再考虑新页。
 - 缓冲池（`bufpool.c`）：进程级共享 64 帧 CLOCK 缓存，所有 `pager` 句柄复用；页帧记录 `data / clean / dirty / txn_id / no_redo`。事务内单条语句只改缓存并写 `REDO_PAGE`（`pg->log_dirty`），不立即写数据页；脏页在淘汰、显式 `flush`、CHECKPOINT 或进程退出 `atexit` 时刷盘，写盘前保证对应 redo 已 `fsync`（WAL）。截断/原子替换文件时失效对应页帧。`pager` 的 `FILE*` 关闭 stdio 缓冲，避免与缓冲池刷盘句柄读到旧页。
 - Redo：`<库>.csdb-redo`，只记页级物理差异字节段（REDO_PAGE）与 TXN_BEGIN/COMMIT/ABORT、CHECKPOINT。数据页落盘前必须先追加 REDO_PAGE 并 `fsync`；LSN 是记录结束处的逻辑字节位置。CHECKPOINT（`redo_checkpoint`）按每批 16 页分批刷该库全部脏页，追加 CHECKPOINT 记录；仅当全部脏页刷完、无活动事务时才压缩日志（重置 `base_lsn` 并截断到 32B 文件头）并清空 undo。`redo_maybe_checkpoint` 在脏页 ≥ 48 或 redo ≥ 1MB 且当前无活动事务时自动触发 CHECKPOINT。
-- Undo：`<库>.csdb-undo`，只保存未提交事务的整页前像（同事务同页只记一次），页被修改前先落盘并 `fsync`；多活动事务下按 `txn_id` 隔离，COMMIT/ROLLBACK 只通过 `undo_remove_txn` 删除本事务记录、保留其它活动事务前像；无活动事务的检查点才整体清空，只保留 32B 文件头。
-- 并发控制（`lock.h/lock.c`）：进程级锁管理器 `lock_mgr_t`（函数指针对象），锁粒度是 `(db_path, page_no)`，支持共享锁 S 与排他锁 X；数据页/索引页读取加 S 锁，修改页（`pager_write` / `pager_mark_dirty` / `pager_init_page` / `pager_restore_page` 及 B+ 树、记录、目录写路径）加 X 锁，元数据页读取不加锁、写入加 X 锁；`LOCK_PAGE_EXTENT` 伪页锁串行化文件增长。事务句柄以 `txn_id` 为锁所有者，严格 2PL：锁持有到 COMMIT/ROLLBACK 统一释放；非事务 pager 句柄通过 `new_owner()` 申请唯一临时 owner，`pager_close` 只释放本句柄请求的页锁。冲突时登记等待者并在条件变量上睡眠（默认等锁超时 1000ms），等待期间通过 `engine_gate_leave_for_wait()` 临时让出存储闸门，让持锁会话的 COMMIT/ROLLBACK 或其它会话继续执行；释放锁时广播唤醒等待者，成功后自动继续本语句。等待前用 wait-for graph（等待者 → 持锁者，DFS 判环）做死锁检测，检测到环时当前请求者被选为牺牲者并回滚其事务，返回“检测到死锁，当前事务被选为牺牲者并回滚”；超时返回“锁等待超时（目标页正被其他会话锁定）”；S→X 升级若仍有其它持有者同样按死锁处理。
+- Undo：`<库>.csdb-undo`，保存未提交事务的前像：结构性页修改记整页前像 `UNDO_PAGE`（同事务同页只记一次），行级 UPDATE 记行片段前像 `UNDO_ROW`（页内偏移 + 长度 + 旧字节，同事务同页同片段只记一次）；页/行被修改前先落盘并 `fsync`。多活动事务下按 `txn_id` 隔离，COMMIT/ROLLBACK 只通过 `undo_remove_txn` 删除本事务记录、保留其它活动事务前像；无活动事务的检查点才整体清空，只保留 32B 文件头。回滚（含保存点回滚）先还原整页前像再按行前像写回行片段，避免同页并发事务的其它行修改被整页覆盖；崩溃恢复同样分两遍应用整页/行前像。
+- 并发控制（`lock.h/lock.c`）：进程级锁管理器 `lock_mgr_t`（函数指针对象），锁键为 `(db_path, page_no, slot)`：页锁 `slot=LOCK_SLOT_NONE`，行锁用真实槽位。页 S 与页 S 兼容、页 S 与行锁兼容、页 X 与同页所有行锁冲突；行锁仅同槽位冲突（S/S 兼容，任一 X 互斥），不同槽位互不阻塞。普通 UPDATE 走 `pager_write_row`：只取行 X 不取页 X，只捕获 `UNDO_ROW`；点查/范围/全表扫描读取有效行前取行 S 防脏读；B+ 树分裂/合并、页分配、INSERT/DELETE 的结构写仍取页 X 与 `LOCK_PAGE_EXTENT` 伪页锁。事务句柄以 `txn_id` 为锁所有者，严格 2PL：锁持有到 COMMIT/ROLLBACK 统一释放；非事务 pager 句柄通过 `new_owner()` 申请唯一临时 owner，`pager_close` 只释放本句柄请求的锁。冲突时登记等待者并在条件变量上睡眠（默认等锁超时 1000ms），等待期间通过 `engine_gate_leave_for_wait()` 临时让出存储闸门，让持锁会话的 COMMIT/ROLLBACK 或其它会话继续执行；释放锁时广播唤醒等待者，成功后自动继续本语句。等待前用 wait-for graph（DFS 判环）做死锁检测，检测到环时当前请求者被选为牺牲者并回滚其事务，返回“检测到死锁，当前事务被选为牺牲者并回滚”；超时返回“锁等待超时（目标页正被其他会话锁定）”；S→X 升级若仍有其它持有者同样按死锁处理。
 - 服务端并发模型（`serve.c` + `gate.h/gate.c`）：mongoose 事件循环只负责收发 HTTP，`/sql` 与 `/graphql` 请求复制参数后交给 16 线程固定工作线程池异步执行，结果用 `mg_wakeup` 回到事件循环再写响应；每个会话有独立互斥量保证同一会话请求串行（事务句柄不会被并发改写），不同会话可并行进入。所有存储引擎调用持有进程级 `engine_gate`，使缓冲池、事务登记、redo/undo 文件与锁表无需各自加锁；唯一让出闸门的位置是等锁。等待者栈上仍使用的页帧通过 `pinned`（`pager_get` 等锁期间）和 `lock_mgr->has_any_holder()`（只保护正在等的所有者持有的页）禁止淘汰。
 - 事务模型：最多 8 个活动事务，事务状态收在 `txn_t` 对象里，由调用方（服务端会话表）持有句柄；事务内每条语句只写脏页 redo 并留脏页在缓冲池，不逐语句刷数据页、也不打 CHECKPOINT。COMMIT 只保证 redo 提交点落盘：先补齐尚未写日志的脏页 redo，再写 TXN_COMMIT，随后只删除本事务 undo 并释放本事务全部页锁，数据页留待后续淘汰或 CHECKPOINT 刷盘；自动提交语句通过隐式事务执行同样的加锁/undo/提交流程，并按阈值触发 `redo_maybe_checkpoint`。`ROLLBACK` 用 undo 前像整页还原（跳过本事务新页）、截断本事务新页、释放本事务锁并做一次完整 CHECKPOINT；`CHECKPOINT` 需在事务外显式执行（`STMT_CHECKPOINT`）。Redo 日志中 TXN_BEGIN/COMMIT/ABORT 按 `txn_id` 配对，TXN_GROW 记录事务首次扩展文件页的起始页号；进程崩溃后启动时 `redo_recover` 重放已提交页变化、按 undo 还原所有未提交事务并只截断未提交事务新页，最后补 ABORT/CHECKPOINT。
 
 ## 测试
 
 ```powershell
-# 全链路回归：构建 + 小库导入 + 起服务 + SQL/GraphQL + fm 校验（275 例）
+# 全链路回归：构建 + 小库导入 + 起服务 + SQL/GraphQL + fm 校验（305 例）
 powershell -ExecutionPolicy Bypass -File scripts\regress.ps1 -Port 18093
 ```
 
-覆盖：范围查询与比较符、`LIKE`、`DISTINCT`、投影/排序/LIMIT、`AND/OR` 组合、聚合/GROUP BY/HAVING/聚合排序、事务保存点、缓冲池脏页延迟落盘与淘汰回滚、COMMIT 不刷页（redo 重放/崩溃恢复）、自动提交延迟落盘与显式 `CHECKPOINT`、多活动事务与页级 S/X 锁（同页写写阻塞超时/不同页并行、防脏读、COMMIT 释放锁后可见、按事务清理 undo、双事务崩溃只回滚未提交事务）、多线程真实等锁（等待期间其它会话查询不受阻、提交唤醒等待者无需重试、死锁检测并回滚牺牲者、超时语义保留）、DDL（建表/删表/隔离/DESCRIBE）、CRUD、GraphQL 单表与多表、fm 元数据与下探、B+ 树借条与合并、页校验和损坏拒绝。
+覆盖：范围查询与比较符、`LIKE`、`DISTINCT`、投影/排序/LIMIT、`AND/OR` 组合、聚合/GROUP BY/HAVING/聚合排序、事务保存点、缓冲池脏页延迟落盘与淘汰回滚、COMMIT 不刷页（redo 重放/崩溃恢复）、自动提交延迟落盘与显式 `CHECKPOINT`、多活动事务与页级 S/X 锁（同页写写阻塞超时/不同页并行、防脏读、COMMIT 释放锁后可见、按事务清理 undo、双事务崩溃只回滚未提交事务）、多线程真实等锁（等待期间其它会话查询不受阻、提交唤醒等待者无需重试、死锁检测并回滚牺牲者、超时语义保留）、行级锁（同页不同行并发 UPDATE、同行写写等待并唤醒、点查/范围/全表扫描防脏读、行级 Undo 回滚不覆盖同页其它行、保存点行级回滚、同页并发行更新崩溃恢复）、DDL（建表/删表/隔离/DESCRIBE）、CRUD、GraphQL 单表与多表、fm 元数据与下探、B+ 树借条与合并、页校验和损坏拒绝。
 
 工具自带单元测试：
 
@@ -207,7 +207,7 @@ powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 
 ## 已知限制（教学定位）
 
-- **并发控制是页级锁 + 进程级存储闸门**：已支持最多 8 个活动事务、16 线程异步请求、页级 S/X 锁、条件变量等待队列和 wait-for graph 死锁检测；但锁粒度仍偏粗——同一数据页/索引页上的并发读写会被阻塞，小表（单页）实际等价于串行。存储执行仍由进程级 `engine_gate` 串行化，多个请求只有在等锁时才真正并行推进，不是多核并行存储引擎；同会话请求由会话锁串行。死锁检测固定选择“当前发起冲突请求的事务”作为牺牲者并回滚整个事务（不做回滚代价评估），也不支持 `NOWAIT`；工作线程池固定 16 个，超过 16 个请求同时等锁会占满线程池。没有 MVCC/隔离级别、行锁、间隙锁；保存点前像只保存在事务内存中（不写独立日志），崩溃时仍按 Undo 回滚整个未提交事务。
+- **并发控制是行级锁 MVP + 进程级存储闸门**：已支持最多 8 个活动事务、16 线程异步请求、页/行 S/X 锁、条件变量等待队列和 wait-for graph 死锁检测。UPDATE 已有行已行级并发（同页不同行互不阻塞），但 INSERT/DELETE 及 B+ 树分裂/合并、页分配仍持页 X 或 EXTENT 锁，不是完全并发的行级 DML；没有间隙锁/MVCC/可切换隔离级别，扫描仍按读已提交加行 S（未提交行会阻塞读，不是快照读）。同页多事务写入时缓冲池页帧 `txn_id` 与 `REDO_PAGE` 差异段归属仍按整页记录，极端并发下 redo 归属存在边界窗口（崩溃恢复依赖行前像 Undo 校正未提交行），尚未做到 redo 行级归属。存储执行仍由进程级 `engine_gate` 串行化，多个请求只有在等锁时才真正并行推进，不是多核并行存储引擎；同会话请求由会话锁串行。死锁检测固定选择“当前发起冲突请求的事务”作为牺牲者并回滚整个事务（不做回滚代价评估），也不支持 `NOWAIT`；工作线程池固定 16 个，超过 16 个请求同时等锁会占满线程池。保存点前像只保存在事务内存中（不写独立日志），崩溃时仍按 Undo 回滚整个未提交事务。
 - **DDL 不支持事务**：`CREATE/DROP TABLE` 必须在事务外执行；不带列定义的 `CREATE TABLE` 仍只建表名，沿用 280B/11 列学生结构。
 - **通用表查询能力有限**：自定义列的表目前只支持 `SELECT *`（可带 `LIMIT`）、`DESCRIBE` 和 `INSERT`；列投影/WHERE/聚合/ORDER BY/UPDATE/DELETE/GraphQL 仍面向固定 11 列学生表，通用表上的 `INSERT` 按列数位置取值（不支持部分列名清单）。
 - **只索引主键**：非 id 列过滤走全表扫描；没有二级索引、JOIN、子查询。聚合支持 `GROUP BY` 单列、`HAVING` 聚合谓词，以及按分组键或 SELECT 聚合值排序；暂不支持多列分组、`GROUP BY` 表达式、`ROLLUP`、`DISTINCT` 与聚合/GROUP BY 混用，也不能按未出现在 SELECT 中的聚合排序。`LIKE` 不支持 `ESCAPE` 和字符集排序规则；`AVG` 保留两位小数，整数 `SUM` 可能溢出。
@@ -218,11 +218,12 @@ powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 ## 下一步
 
 - 查询层：两表 JOIN（嵌套循环起步）、条件 UPDATE/DELETE，或非 id 列二级索引 + 优化器选索引；继续补 SQL 时可考虑 `IN`、多列 `GROUP BY` 与聚合别名排序。
-- 并发控制：从页级锁升级到行锁/MVCC，支持隔离级别；死锁牺牲者选择引入事务修改页数/行数代价评估与 `NOWAIT`/锁等待统计，或把工作线程池改为请求级非阻塞锁等待。
+- 并发控制：MVCC / 快照隔离或可切换隔离级别；把行锁扩展到 DELETE/INSERT 与索引键范围（间隙锁）；死锁牺牲者选择引入代价评估与 `NOWAIT`/锁等待统计；把工作线程池改为请求级非阻塞锁等待，并将 redo 页差异归属细化到事务/行级。
 
 ## 版本
 
-- **v6.1-wait-deadlock**（当前）：多线程异步服务 + 锁等待队列 + 死锁检测。mongoose 事件循环与 16 线程工作线程池分离（`mg_wakeup` 回传响应），会话级互斥量 + 进程级 `engine_gate` 保护共享状态；等锁时让出闸门并睡眠在条件变量上，释放锁广播唤醒，默认超时改为 1000ms；非事务 pager 改用唯一临时锁 owner，避免并发自动提交共享 owner=0 误释放；缓冲池淘汰跳过等锁线程 pinned/持锁页帧。锁管理器新增 `new_owner / has_any_holder`，等待前用 wait-for graph DFS 检测环，死锁时当前请求者作为牺牲者返回错误并由服务端回滚事务。新增 18 例回归（真实等锁被提交唤醒、等待期间其它会话不被阻塞、死锁检测与牺牲者回滚、超时保留），回归 257 → 275 例；JDBC 新增双连接并发冒烟 `JdbcConcurrentSmoke`（真实等待/提交唤醒/死锁回滚）并接入 `jdbc-smoke.ps1`。
+- **v6.2-row-lock**（当前）：行级锁（Record Lock）MVP。锁管理器锁键从 `(db_path,page_no)` 扩展为 `(db_path,page_no,slot)`（页锁 `LOCK_SLOT_NONE`），兼容矩阵为页 S 与行锁兼容、页 X 排斥同页全部行锁、不同槽位互不冲突；pager 新增 `lock_row / write_row / restore_row`，普通 UPDATE 改走行 X 锁与行级写路径，不再取页 X / 捕获整页前像；点查、范围与全表扫描读取有效行前取行 S 防脏读；Undo 新增变长 `UNDO_ROW` 行片段前像（页内偏移 + 长度），事务/保存点回滚与崩溃恢复均按“先整页、后行前像”两遍还原，避免同页其它并发事务的行修改被整页覆盖；`undo_remove_txn` 支持变长记录清理。新增 30 例行锁回归（`rl-*`：同页不同行并发写、同行等待唤醒、点查/范围/全表防脏读、行级回滚隔离、保存点行级回滚、同页并发行更新崩溃恢复），回归 275 → 305 例；JDBC 双冒烟通过。已知边界：INSERT/DELETE 与 B+ 树结构写仍为页级锁，redo 页归属仍按整页记录。
+- **v6.1-wait-deadlock**：多线程异步服务 + 锁等待队列 + 死锁检测。mongoose 事件循环与 16 线程工作线程池分离（`mg_wakeup` 回传响应），会话级互斥量 + 进程级 `engine_gate` 保护共享状态；等锁时让出闸门并睡眠在条件变量上，释放锁广播唤醒，默认超时改为 1000ms；非事务 pager 改用唯一临时锁 owner，避免并发自动提交共享 owner=0 误释放；缓冲池淘汰跳过等锁线程 pinned/持锁页帧。锁管理器新增 `new_owner / has_any_holder`，等待前用 wait-for graph DFS 检测环，死锁时当前请求者作为牺牲者返回错误并由服务端回滚事务。新增 18 例回归（真实等锁被提交唤醒、等待期间其它会话不被阻塞、死锁检测与牺牲者回滚、超时保留），回归 257 → 275 例；JDBC 新增双连接并发冒烟 `JdbcConcurrentSmoke`（真实等待/提交唤醒/死锁回滚）并接入 `jdbc-smoke.ps1`。
 - **v6.0-concurrency**：多活动事务（上限 8）与页级 S/X 锁。新增 `lock.h/lock.c` 锁管理器对象（`db_path+page_no` 粒度、`LOCK_PAGE_EXTENT` 文件增长伪锁、100ms 等锁超时、S→X 升级冲突检测）；`txn_t` 以 txn_id 作为锁所有者，COMMIT/ROLLBACK 只清本事务 undo 并释放本事务锁（严格 2PL）；`undo_remove_txn` 按事务重写 undo 文件；`redo_recover` 按 txn_id 追踪交错事务并依据 `REDO_TXN_GROW` 只截断未提交事务新页；`pager` 读数据/索引页加 S 锁、写路径预加 X 锁，B+ 树/记录/目录写页前先锁；自动提交 DML 与 schema 表 INSERT 改为隐式事务；服务端同会话重复 BEGIN 拒绝、锁错误透出。新增并发回归 24 例（多活动事务、同页写写阻塞、不同页并行、防脏读、本会话读己写、提交释放锁、undo 按事务保留、双事务崩溃恢复），回归 233 → 257 例。
 - **v5.3-checkpoint-decouple**：COMMIT 与 CHECKPOINT 解耦。缓冲池新增 `dirty_count` / `flush_batch`（每批最多 16 页，先保 redo 再写页并 fsync），分页器暴露 `pager_dirty_count` / `pager_flush_path_batch`；`redo_checkpoint` 分批刷完所有脏页后仅在无活动事务且无剩余脏页时压缩 redo 并清空 undo，新增 `redo_maybe_checkpoint`（脏页 ≥ 48 或 redo ≥ 1MB 且无活动事务时自动触发）；`txn_commit` 只补齐 redo 并写提交点、清空 undo，不再强制刷数据页或压缩日志，自动提交语句（exec/schema）改走 `redo_maybe_checkpoint`；新增 SQL `CHECKPOINT` 语句（事务内拒绝）。回归 215 → 233 例。
 - **v5.2-bufpool**：新增进程级缓冲池 `bufpool.c`（64 帧 CLOCK 缓存、页级 `data/clean/dirty`、按事务记录脏页归属），`pager_t` 句柄改为共享缓冲池视图；语句结束用 `log_dirty` 只写 `REDO_PAGE` 不刷数据页，脏页在淘汰/显式 flush/CHECKPOINT/退出时按 WAL（先 redo fsync 再写页）刷盘；回滚/保存点回滚同步还原缓存页，文件截断/替换失效页帧。补齐脏页延迟落盘、提交刷盘、缓冲池崩溃恢复与超过 64 页淘汰回滚测试，回归 193 → 215 例。

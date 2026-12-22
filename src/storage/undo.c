@@ -126,6 +126,44 @@ int undo_append(const char *db_path, uint32_t txn_id, uint32_t page_no,
     return 0;
 }
 
+int undo_append_row(const char *db_path, uint32_t txn_id, uint32_t page_no,
+                    uint32_t page_off, const void *bytes, uint32_t len)
+{
+    if (db_path == NULL || db_path[0] == '\0' || bytes == NULL || len == 0 ||
+        len > PAGE_SIZE || page_off + len > PAGE_SIZE)
+    {
+        return 1;
+    }
+    char path[PATH_CAP];
+    FILE *fp = NULL;
+    if (ensure_undo_open(db_path, path, &fp) != 0)
+    {
+        return 1;
+    }
+    if (fseeko(fp, 0, SEEK_END) != 0)
+    {
+        fclose(fp);
+        return 1;
+    }
+    undo_rec_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.type = UNDO_ROW;
+    rec.txn_id = txn_id;
+    rec.page_no = page_no;
+    rec.len = len;
+    rec.lsn = page_off;
+    rec.reserved = 0;
+    if (fwrite(&rec, sizeof(rec), 1, fp) != 1 ||
+        fwrite(bytes, len, 1, fp) != 1 ||
+        fflush(fp) != 0 || file_fsync(fp) != 0)
+    {
+        fclose(fp);
+        return 1;
+    }
+    fclose(fp);
+    return 0;
+}
+
 int undo_reset(const char *db_path)
 {
     if (db_path == NULL || db_path[0] == '\0')
@@ -209,7 +247,7 @@ int undo_remove_txn(const char *db_path, uint32_t txn_id)
         rc = 1;
     }
     long long pos = (long long)UNDO_HDR_SIZE;
-    while (rc == 0 && pos + (long long)UNDO_REC_HDR_SIZE + PAGE_SIZE <= size)
+    while (rc == 0 && pos + (long long)UNDO_REC_HDR_SIZE <= size)
     {
         if (fseeko(fp, pos, SEEK_SET) != 0)
         {
@@ -217,26 +255,32 @@ int undo_remove_txn(const char *db_path, uint32_t txn_id)
             break;
         }
         undo_rec_t rec;
-        if (fread(&rec, sizeof(rec), 1, fp) != 1 || rec.type != UNDO_PAGE ||
-            rec.len != PAGE_SIZE)
+        if (fread(&rec, sizeof(rec), 1, fp) != 1 ||
+            (rec.type != UNDO_PAGE && rec.type != UNDO_ROW) ||
+            rec.len == 0 || rec.len > PAGE_SIZE ||
+            pos + (long long)UNDO_REC_HDR_SIZE + (long long)rec.len > size)
         {
             break; /* 尾部半条记录：丢弃 */
         }
-        unsigned char image[PAGE_SIZE];
-        if (fread(image, PAGE_SIZE, 1, fp) != 1)
+        if (rec.type == UNDO_PAGE && rec.len != PAGE_SIZE)
+        {
+            break;
+        }
+        unsigned char payload[PAGE_SIZE];
+        if (fread(payload, 1, rec.len, fp) != rec.len)
         {
             break;
         }
         if (rec.txn_id != txn_id)
         {
             if (fwrite(&rec, sizeof(rec), 1, tf) != 1 ||
-                fwrite(image, PAGE_SIZE, 1, tf) != 1)
+                fwrite(payload, 1, rec.len, tf) != rec.len)
             {
                 rc = 1;
                 break;
             }
         }
-        pos += (long long)UNDO_REC_HDR_SIZE + PAGE_SIZE;
+        pos += (long long)UNDO_REC_HDR_SIZE + (long long)rec.len;
     }
     if (rc == 0 && (fflush(tf) != 0 || file_fsync(tf) != 0))
     {

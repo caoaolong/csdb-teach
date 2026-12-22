@@ -9,6 +9,7 @@
 #include "btree.h"
 #include "catalog.h"
 #include "engine.h"
+#include "lock.h"
 #include "exec.h"
 #include "page.h"
 #include "pager.h"
@@ -408,6 +409,12 @@ int exec_query_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct time
         return -1;
     }
 
+    /* 读取前持行 S 锁：挡住其他事务对同一行的未提交写（防脏读） */
+    if (pg->lock_row(pg, loc.page, loc.slot, LOCK_SHARED) != 0)
+    {
+        pg->close(pg);
+        return -1;
+    }
     student_t r;
     long long off = db_slot_to_off(loc.page, loc.slot, hdr.row_size);
     if (off < 0 || pg->read(pg, off, &r, sizeof(r)) != 0)
@@ -459,6 +466,11 @@ int exec_scan_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct times
             }
             if (r->id == st->qid)
             {
+                if (pg->lock_row(pg, page, (uint16_t)s, LOCK_SHARED) != 0)
+                {
+                    pg->close(pg);
+                    return -1;
+                }
                 emit_row(r, cb, ctx);
                 found = 1;
                 break;
@@ -507,6 +519,11 @@ int exec_scan_all_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct t
             if (r->id <= 0)
             {
                 continue;
+            }
+            if (pg->lock_row(pg, page, (uint16_t)s, LOCK_SHARED) != 0)
+            {
+                pg->close(pg);
+                return -1;
             }
             if (st->has_pred2 && st->or_flag)
             {
@@ -608,6 +625,11 @@ int exec_range_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct time
                     if (st->limit > 0 && emitted >= (uint64_t)st->limit)
                     {
                         stop = 1;
+                        break;
+                    }
+                    if (pg->lock_row(pg, rec.page, rec.slot, LOCK_SHARED) != 0)
+                    {
+                        rc = -1;
                         break;
                     }
                     long long off = db_slot_to_off(rec.page, rec.slot, hdr.row_size);
@@ -1143,6 +1165,12 @@ int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
         EXEC_END(impl, -1, 0);
     }
 
+    /* 行级写锁：同页其他行仍可被并发修改；等锁期间不持页 X 锁 */
+    if (pg->lock_row(pg, loc.page, loc.slot, LOCK_EXCLUSIVE) != 0)
+    {
+        pg->close(pg);
+        EXEC_END(impl, -1, 0);
+    }
     long long off = db_slot_to_off(loc.page, loc.slot, hdr.row_size);
     student_t cur;
     if (off < 0 || pg->read(pg, off, &cur, sizeof(cur)) != 0)
@@ -1157,8 +1185,10 @@ int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
         EXEC_END(impl, 1, 0);
     }
 
-    /* 只改非主键列，索引不受影响；脏页留缓冲池，先写 REDO_PAGE，CHECKPOINT 时再落盘 */
-    if (pg->write(pg, off + (long long)st->assign.off, st->assign.val, st->assign.size) != 0 ||
+    /* 只改非主键列，索引不受影响；走行级写路径（行 X 锁 + UNDO_ROW），不取页 X 锁 */
+    uint32_t page_off = page_slot_off(loc.slot, hdr.row_size) + st->assign.off;
+    if (pg->write_row(pg, loc.page, loc.slot, page_off,
+                      st->assign.val, st->assign.size) != 0 ||
         pg->log_dirty(pg) != 0)
     {
         perror("更新失败");

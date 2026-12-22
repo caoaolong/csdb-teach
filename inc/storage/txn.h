@@ -21,7 +21,10 @@ typedef struct txn_mgr txn_mgr_t;
 typedef struct txn_undo_entry
 {
     uint32_t page_no;
-    unsigned char *img; /* PAGE_SIZE 字节修改前镜像 */
+    uint16_t kind;   /* 0 = 整页前像；1 = 行片段前像 */
+    uint16_t offset; /* 行片段在页内的字节偏移 */
+    uint32_t len;    /* 前像字节数 */
+    unsigned char *img;
 } undo_entry_t;
 
 typedef struct txn_savepoint txn_savepoint_t;
@@ -47,6 +50,8 @@ struct txn
     int (*rollback)(struct txn *txn);
     int (*capture_page)(struct txn *txn, const char *db_path, uint32_t page_no,
                         const unsigned char *before);
+    int (*capture_row)(struct txn *txn, const char *db_path, uint32_t page_no,
+                       uint32_t page_off, const unsigned char *before, uint32_t len);
     int (*is_active)(const struct txn *txn);
     uint32_t (*get_id)(const struct txn *txn);
     int (*savepoint)(struct txn *txn, const char *name);
@@ -77,6 +82,11 @@ uint32_t txn_get_id(const txn_t *txn);
  * txn 为 NULL/未激活直接返回 0；WAL 写失败返回 -1（调用方应中止该语句）。 */
 int txn_capture_page(txn_t *txn, const char *db_path, uint32_t page_no,
                      const unsigned char *before);
+
+/* 行级前像：页内偏移 page_off 起 len 字节，写入 UNDO_ROW 并 fsync；
+ * 同一事务内同一 (page,offset,len) 只捕获一次，回滚时先还原整页再还原行片段。 */
+int txn_capture_row(txn_t *txn, const char *db_path, uint32_t page_no,
+                    uint32_t page_off, const unsigned char *before, uint32_t len);
 
 /* 保存点：保存点是事务内的命名回滚点，不写独立日志；记录当时的文件页数，
  * 并在此后首次改页时按保存点分别保存该页前像（内存）。

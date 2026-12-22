@@ -3,8 +3,8 @@
 
 #include <stdint.h>
 
-/* 页级锁管理器（v6.1，教学版 2PL + 等锁队列 + 死锁检测）：
- *   - 锁对象是 (db_path, page_no)，支持共享锁 S / 排他锁 X；
+/* 页级锁管理器（v6.2，行级锁 MVP + 等锁队列 + 死锁检测）：
+ *   - 锁对象是 (db_path, page_no) 页锁或 (db_path, page_no, slot) 行锁，支持 S / X；
  *   - 事务持有锁直到 COMMIT / ROLLBACK（严格 2PL）；自动提交/DDL 的 pager 句柄
  *     向 new_owner() 申请唯一临时 owner，语句结束（pager_close）时只释放自己的锁；
  *   - 冲突时登记等待者并在条件变量上睡眠，同时调用 engine_gate_leave_for_wait()
@@ -18,6 +18,8 @@
 #define LOCK_EXCLUSIVE 2
 
 #define LOCK_PAGE_EXTENT 0xFFFFFFFEu
+/* 行锁的 slot 取值；页锁使用 LOCK_SLOT_NONE */
+#define LOCK_SLOT_NONE 0xFFFFFFFFu
 
 #define LOCK_OK 0
 #define LOCK_WAIT_TIMEOUT 2
@@ -27,10 +29,16 @@ typedef struct lock_mgr lock_mgr_t;
 
 struct lock_mgr
 {
-    /* 请求锁：成功 0；等待超时返回 2；检测到死锁返回 3（当前 owner 为牺牲者）；
-     * 参数错误返回 -1。last_error 给出原因。 */
+    /* 请求页锁：成功 0；等待超时返回 2；检测到死锁返回 3（当前 owner 为牺牲者）；
+     * 参数错误返回 -1。last_error 给出原因。
+     * 页锁兼容矩阵：页 S 只排斥页 X，与行锁兼容；页 X 排斥该页所有页/行锁。 */
     int (*acquire)(lock_mgr_t *mgr, const char *db_path, uint32_t page_no,
                    uint32_t owner, int mode);
+    /* 请求行锁 (db_path, page_no, slot)：
+     *   不同 slot 的行锁互相兼容；同 slot 的 S/X 冲突；页 X 与行锁冲突；页 S 与行锁兼容。
+     * 返回值同 acquire。 */
+    int (*acquire_row)(lock_mgr_t *mgr, const char *db_path, uint32_t page_no,
+                       uint16_t slot, uint32_t owner, int mode);
     /* 释放某个 owner（事务 id 或 pager 临时 owner）持有的全部锁，并唤醒等待者 */
     void (*release_owner)(lock_mgr_t *mgr, uint32_t owner);
     /* 只释放某个 owner 在某库路径上的锁，并唤醒等待者 */

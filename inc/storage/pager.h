@@ -31,6 +31,14 @@ struct pager
     int (*mark_dirty)(struct pager *pg, uint32_t page_no);
     /* 显式请求页级 X 锁（修改页内容前调用；事务持锁到 COMMIT/ROLLBACK） */
     int (*lock_x)(struct pager *pg, uint32_t page_no);
+    /* 显式请求行级 S/X 锁 (page_no, slot)；事务持锁到 COMMIT/ROLLBACK */
+    int (*lock_row)(struct pager *pg, uint32_t page_no, uint16_t slot, int mode);
+    /* 行级改写：只取行 X 锁，不取页 X 锁；只记录该行片段 undo（UNDO_ROW） */
+    int (*write_row)(struct pager *pg, uint32_t page_no, uint16_t slot,
+                     uint32_t page_off, const void *buf, size_t len);
+    /* 回滚行片段前像：页内偏移 page_off 起覆盖 len 字节并标脏 */
+    int (*restore_row)(struct pager *pg, uint32_t page_no, uint32_t page_off,
+                       const unsigned char *image, uint32_t len);
     int (*flush)(struct pager *pg);
     /* 只为脏页写 REDO_PAGE（fsync），不把数据页写回磁盘；用于语句结束/提交前 */
     int (*log_dirty)(struct pager *pg);
@@ -64,6 +72,11 @@ int pager_get(pager_t *pg, uint32_t page_no, unsigned char **page_out);
 
 int pager_mark_dirty(pager_t *pg, uint32_t page_no);
 int pager_lock_x(pager_t *pg, uint32_t page_no);
+int pager_lock_row(pager_t *pg, uint32_t page_no, uint16_t slot, int mode);
+int pager_write_row(pager_t *pg, uint32_t page_no, uint16_t slot,
+                    uint32_t page_off, const void *buf, size_t len);
+int pager_restore_row(pager_t *pg, uint32_t page_no, uint32_t page_off,
+                      const unsigned char *image, uint32_t len);
 
 /* 刷脏页并 fsync（日志写 REDO_PAGE 后写数据页） */
 int pager_flush(pager_t *pg);

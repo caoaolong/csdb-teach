@@ -14,6 +14,7 @@ typedef struct
 {
     char *db;
     uint32_t page_no;
+    uint32_t slot; /* LOCK_SLOT_NONE = 页锁；否则为行锁 */
     uint32_t owner;
     int mode;
 } lock_entry_t;
@@ -22,6 +23,7 @@ typedef struct
 {
     char *db;
     uint32_t page_no;
+    uint32_t slot;
     uint32_t owner;
     int mode;
 } lock_waiter_t;
@@ -60,12 +62,14 @@ static int path_same(const char *a, const char *b)
     return (a != NULL && b != NULL && strcmp(a, b) == 0);
 }
 
-static lock_entry_t *find_entry_locked(const char *db, uint32_t page_no, uint32_t owner)
+static lock_entry_t *find_entry_locked(const char *db, uint32_t page_no, uint32_t slot,
+                                       uint32_t owner)
 {
     for (size_t i = 0; i < g_state.nentries; i++)
     {
         lock_entry_t *e = &g_state.entries[i];
-        if (e->owner == owner && e->page_no == page_no && path_same(e->db, db))
+        if (e->owner == owner && e->page_no == page_no && e->slot == slot &&
+            path_same(e->db, db))
         {
             return e;
         }
@@ -75,12 +79,34 @@ static lock_entry_t *find_entry_locked(const char *db, uint32_t page_no, uint32_
 
 static int modes_conflict(int a, int b)
 {
-    return a == LOCK_EXCLUSIVE || b == LOCK_EXCLUSIVE;
+    return (a == LOCK_SHARED || a == LOCK_EXCLUSIVE) &&
+           (b == LOCK_SHARED || b == LOCK_EXCLUSIVE) &&
+           (a == LOCK_EXCLUSIVE || b == LOCK_EXCLUSIVE);
 }
 
-/* 检查 owner 请求 (page, mode) 是否与其它持有者冲突（调用方持有 mu） */
+/* 新请求 (slot,mode) 与已有锁条目 e 是否冲突；页 S 与行锁兼容，页 X 排斥整页 */
+static int key_conflicts(int req_slot, int req_mode, const lock_entry_t *e)
+{
+    if (req_slot == (int)LOCK_SLOT_NONE || e->slot == LOCK_SLOT_NONE)
+    {
+        if (req_slot == (int)LOCK_SLOT_NONE && e->slot == LOCK_SLOT_NONE)
+        {
+            return modes_conflict(req_mode, e->mode);
+        }
+        /* 页锁与行锁：只有页 X 与行锁冲突 */
+        int page_mode = req_slot == (int)LOCK_SLOT_NONE ? req_mode : e->mode;
+        return page_mode == LOCK_EXCLUSIVE;
+    }
+    if (req_slot != (int)e->slot)
+    {
+        return 0; /* 不同行互不冲突 */
+    }
+    return modes_conflict(req_mode, e->mode);
+}
+
+/* 检查 owner 请求 (page,slot,mode) 是否与其它持有者冲突（调用方持有 mu） */
 static int conflicts_with_others_locked(const char *db, uint32_t page_no,
-                                        uint32_t owner, int mode)
+                                        uint32_t slot, uint32_t owner, int mode)
 {
     for (size_t i = 0; i < g_state.nentries; i++)
     {
@@ -89,7 +115,7 @@ static int conflicts_with_others_locked(const char *db, uint32_t page_no,
         {
             continue;
         }
-        if (modes_conflict(mode, e->mode))
+        if (key_conflicts((int)slot, mode, e))
         {
             return 1;
         }
@@ -133,7 +159,7 @@ static int dfs_reaches_locked(uint32_t cur, uint32_t target, int depth)
         {
             continue;
         }
-        if (!modes_conflict(w->mode, e->mode))
+        if (!key_conflicts((int)w->slot, w->mode, e))
         {
             continue;
         }
@@ -145,8 +171,8 @@ static int dfs_reaches_locked(uint32_t cur, uint32_t target, int depth)
     return 0;
 }
 
-/* 当前 requester 请求 (db,page,mode) 是否会与已有等待关系构成环 */
-static int would_deadlock_locked(const char *db, uint32_t page_no,
+/* 当前 requester 请求 (db,page,slot,mode) 是否会与已有等待关系构成环 */
+static int would_deadlock_locked(const char *db, uint32_t page_no, uint32_t slot,
                                  uint32_t requester, int mode)
 {
     for (size_t i = 0; i < g_state.nentries; i++)
@@ -156,7 +182,7 @@ static int would_deadlock_locked(const char *db, uint32_t page_no,
         {
             continue;
         }
-        if (!modes_conflict(mode, e->mode))
+        if (!key_conflicts((int)slot, mode, e))
         {
             continue;
         }
@@ -168,7 +194,8 @@ static int would_deadlock_locked(const char *db, uint32_t page_no,
     return 0;
 }
 
-static int add_entry_locked(const char *db, uint32_t page_no, uint32_t owner, int mode)
+static int add_entry_locked(const char *db, uint32_t page_no, uint32_t slot,
+                            uint32_t owner, int mode)
 {
     if (g_state.nentries == g_state.capentries)
     {
@@ -190,12 +217,14 @@ static int add_entry_locked(const char *db, uint32_t page_no, uint32_t owner, in
     lock_entry_t *e = &g_state.entries[g_state.nentries++];
     e->db = dup;
     e->page_no = page_no;
+    e->slot = slot;
     e->owner = owner;
     e->mode = mode;
     return 0;
 }
 
-static int add_waiter_locked(const char *db, uint32_t page_no, uint32_t owner, int mode)
+static int add_waiter_locked(const char *db, uint32_t page_no, uint32_t slot,
+                             uint32_t owner, int mode)
 {
     if (g_state.nwaiters == g_state.capwaiters)
     {
@@ -217,6 +246,7 @@ static int add_waiter_locked(const char *db, uint32_t page_no, uint32_t owner, i
     lock_waiter_t *w = &g_state.waiters[g_state.nwaiters++];
     w->db = dup;
     w->page_no = page_no;
+    w->slot = slot;
     w->owner = owner;
     w->mode = mode;
     return 0;
@@ -252,8 +282,8 @@ static void deadline_after_ms(struct timespec *out, int ms)
     }
 }
 
-static int mgr_acquire(lock_mgr_t *mgr, const char *db, uint32_t page_no,
-                       uint32_t owner, int mode)
+static int mgr_acquire_common(lock_mgr_t *mgr, const char *db, uint32_t page_no,
+                              uint32_t slot, uint32_t owner, int mode)
 {
     (void)mgr;
     if (db == NULL || db[0] == '\0' || owner == 0 ||
@@ -264,7 +294,7 @@ static int mgr_acquire(lock_mgr_t *mgr, const char *db, uint32_t page_no,
 
     pthread_mutex_lock(&g_state.mu);
 
-    lock_entry_t *own = find_entry_locked(db, page_no, owner);
+    lock_entry_t *own = find_entry_locked(db, page_no, slot, owner);
     if (own != NULL)
     {
         if (own->mode == mode || own->mode == LOCK_EXCLUSIVE)
@@ -273,7 +303,7 @@ static int mgr_acquire(lock_mgr_t *mgr, const char *db, uint32_t page_no,
             return LOCK_OK;
         }
         /* S -> X 升级：若还有其它持有者，升级必然互相等待，按死锁处理 */
-        if (conflicts_with_others_locked(db, page_no, owner, mode))
+        if (conflicts_with_others_locked(db, page_no, slot, owner, mode))
         {
             set_error_locked("锁升级冲突（死锁），当前事务被选为牺牲者并回滚");
             pthread_mutex_unlock(&g_state.mu);
@@ -284,22 +314,22 @@ static int mgr_acquire(lock_mgr_t *mgr, const char *db, uint32_t page_no,
         return LOCK_OK;
     }
 
-    if (!conflicts_with_others_locked(db, page_no, owner, mode))
+    if (!conflicts_with_others_locked(db, page_no, slot, owner, mode))
     {
-        int rc = add_entry_locked(db, page_no, owner, mode);
+        int rc = add_entry_locked(db, page_no, slot, owner, mode);
         pthread_mutex_unlock(&g_state.mu);
         return rc == 0 ? LOCK_OK : -1;
     }
 
     /* 冲突：先做死锁检测，再把本请求登记进等待队列（每个 owner 只登记一条） */
-    if (would_deadlock_locked(db, page_no, owner, mode))
+    if (would_deadlock_locked(db, page_no, slot, owner, mode))
     {
         set_error_locked("检测到死锁，当前事务被选为牺牲者并回滚");
         pthread_mutex_unlock(&g_state.mu);
         return LOCK_DEADLOCK;
     }
     remove_waiter_locked(owner);
-    if (add_waiter_locked(db, page_no, owner, mode) != 0)
+    if (add_waiter_locked(db, page_no, slot, owner, mode) != 0)
     {
         pthread_mutex_unlock(&g_state.mu);
         return -1;
@@ -311,10 +341,10 @@ static int mgr_acquire(lock_mgr_t *mgr, const char *db, uint32_t page_no,
 
     for (;;)
     {
-        if (!conflicts_with_others_locked(db, page_no, owner, mode))
+        if (!conflicts_with_others_locked(db, page_no, slot, owner, mode))
         {
             remove_waiter_locked(owner);
-            int rc = add_entry_locked(db, page_no, owner, mode);
+            int rc = add_entry_locked(db, page_no, slot, owner, mode);
             pthread_mutex_unlock(&g_state.mu);
             return rc == 0 ? LOCK_OK : -1;
         }
@@ -332,7 +362,7 @@ static int mgr_acquire(lock_mgr_t *mgr, const char *db, uint32_t page_no,
         engine_gate_leave_for_wait();
         pthread_mutex_lock(&g_state.mu);
 
-        if (!conflicts_with_others_locked(db, page_no, owner, mode))
+        if (!conflicts_with_others_locked(db, page_no, slot, owner, mode))
         {
             /* 让出闸门期间锁已释放：先重新拿回闸门，再在下一轮把锁真正加到表里 */
             pthread_mutex_unlock(&g_state.mu);
@@ -346,7 +376,7 @@ static int mgr_acquire(lock_mgr_t *mgr, const char *db, uint32_t page_no,
         engine_gate_reenter_after_wait();
         pthread_mutex_lock(&g_state.mu);
 
-        if (rc == ETIMEDOUT && conflicts_with_others_locked(db, page_no, owner, mode))
+        if (rc == ETIMEDOUT && conflicts_with_others_locked(db, page_no, slot, owner, mode))
         {
             remove_waiter_locked(owner);
             set_error_locked("锁等待超时（目标页正被其他会话锁定）");
@@ -354,6 +384,18 @@ static int mgr_acquire(lock_mgr_t *mgr, const char *db, uint32_t page_no,
             return LOCK_WAIT_TIMEOUT;
         }
     }
+}
+
+static int mgr_acquire(lock_mgr_t *mgr, const char *db, uint32_t page_no,
+                       uint32_t owner, int mode)
+{
+    return mgr_acquire_common(mgr, db, page_no, LOCK_SLOT_NONE, owner, mode);
+}
+
+static int mgr_acquire_row(lock_mgr_t *mgr, const char *db, uint32_t page_no,
+                           uint16_t slot, uint32_t owner, int mode)
+{
+    return mgr_acquire_common(mgr, db, page_no, (uint32_t)slot, owner, mode);
 }
 
 static void release_entries_locked(uint32_t owner, const char *db_path, int by_path)
@@ -561,6 +603,7 @@ static void lock_mgr_init_once(void)
     g_state.timeout_ms = 1000;
     g_state.next_owner = 0x20000000u;
     g_lock_mgr.acquire = mgr_acquire;
+    g_lock_mgr.acquire_row = mgr_acquire_row;
     g_lock_mgr.release_owner = mgr_release_owner;
     g_lock_mgr.release_owner_path = mgr_release_owner_path;
     g_lock_mgr.new_owner = mgr_new_owner;

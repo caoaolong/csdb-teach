@@ -902,52 +902,91 @@ int redo_recover(const char *db_path)
                     rc_ok = 1;
                 }
             }
-            long long upos = (long long)UNDO_HDR_SIZE;
+            /* 两遍扫描：先整页前像（UNDO_PAGE），再行片段前像（UNDO_ROW）；
+             * 同一事务可能先改行后做整页结构写，最后应用行前像才能恢复正确旧值。 */
             unsigned char image[PAGE_SIZE];
-            while (rc_ok == 0 && upos + (long long)UNDO_REC_HDR_SIZE <= usize)
+            for (int pass = 0; pass < 2 && rc_ok == 0; pass++)
             {
-                if (fseeko(uf, upos, SEEK_SET) != 0)
+                long long upos = (long long)UNDO_HDR_SIZE;
+                unsigned char payload[PAGE_SIZE];
+                while (rc_ok == 0 && upos + (long long)UNDO_REC_HDR_SIZE <= usize)
                 {
-                    rc_ok = 1;
-                    break;
-                }
-                undo_rec_t rec;
-                if (fread(&rec, sizeof(rec), 1, uf) != 1 || rec.type != UNDO_PAGE ||
-                    rec.len != PAGE_SIZE ||
-                    upos + (long long)UNDO_REC_HDR_SIZE + PAGE_SIZE > usize)
-                {
-                    break;
-                }
-                if (fread(image, 1, PAGE_SIZE, uf) != PAGE_SIZE)
-                {
-                    break;
-                }
-                upos += (long long)UNDO_REC_HDR_SIZE + (long long)PAGE_SIZE;
-                int belongs = 0;
-                int skip_new_page = 0;
-                for (size_t i = 0; i < ninst; i++)
-                {
-                    if (!insts[i].committed && !insts[i].aborted &&
-                        insts[i].txn_id == rec.txn_id)
+                    if (fseeko(uf, upos, SEEK_SET) != 0)
                     {
-                        belongs = 1;
-                        if (insts[i].grew && rec.page_no >= insts[i].grow_npage)
-                        {
-                            skip_new_page = 1; /* 该事务新分配的页交给截断 */
-                        }
+                        rc_ok = 1;
                         break;
                     }
-                }
-                if (!belongs || skip_new_page)
-                {
-                    continue;
-                }
-                long long off = (long long)rec.page_no * (long long)PAGE_SIZE;
-                if (fseeko(dbf, off, SEEK_SET) != 0 ||
-                    fwrite(image, PAGE_SIZE, 1, dbf) != 1)
-                {
-                    rc_ok = 1;
-                    break;
+                    undo_rec_t rec;
+                    if (fread(&rec, sizeof(rec), 1, uf) != 1)
+                    {
+                        break;
+                    }
+                    int want = (pass == 0) ? (int)UNDO_PAGE : (int)UNDO_ROW;
+                    if ((int)rec.type != want || rec.len == 0 || rec.len > PAGE_SIZE ||
+                        upos + (long long)UNDO_REC_HDR_SIZE + (long long)rec.len > usize)
+                    {
+                        break;
+                    }
+                    if (fread(payload, 1, rec.len, uf) != rec.len)
+                    {
+                        break;
+                    }
+                    upos += (long long)UNDO_REC_HDR_SIZE + (long long)rec.len;
+                    if ((int)rec.type == (int)UNDO_PAGE && rec.len != PAGE_SIZE)
+                    {
+                        continue;
+                    }
+                    int belongs = 0;
+                    int skip_new_page = 0;
+                    for (size_t i = 0; i < ninst; i++)
+                    {
+                        if (!insts[i].committed && !insts[i].aborted &&
+                            insts[i].txn_id == rec.txn_id)
+                        {
+                            belongs = 1;
+                            if (insts[i].grew && rec.page_no >= insts[i].grow_npage)
+                            {
+                                skip_new_page = 1; /* 该事务新分配的页交给截断 */
+                            }
+                            break;
+                        }
+                    }
+                    if (!belongs || skip_new_page)
+                    {
+                        continue;
+                    }
+                    long long off = (long long)rec.page_no * (long long)PAGE_SIZE;
+                    if ((int)rec.type == (int)UNDO_PAGE)
+                    {
+                        if (fseeko(dbf, off, SEEK_SET) != 0 ||
+                            fwrite(payload, PAGE_SIZE, 1, dbf) != 1)
+                        {
+                            rc_ok = 1;
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        if (rec.lsn + rec.len > PAGE_SIZE)
+                        {
+                            continue;
+                        }
+                        if (fseeko(dbf, off, SEEK_SET) != 0 ||
+                            fread(image, 1, PAGE_SIZE, dbf) != PAGE_SIZE)
+                        {
+                            rc_ok = 1;
+                            break;
+                        }
+                        memcpy(image + rec.lsn, payload, rec.len);
+                        page_hdr_t *ph = page_hdr(image);
+                        ph->checksum = page_checksum(image);
+                        if (fseeko(dbf, off, SEEK_SET) != 0 ||
+                            fwrite(image, PAGE_SIZE, 1, dbf) != 1)
+                        {
+                            rc_ok = 1;
+                            break;
+                        }
+                    }
                 }
             }
             fclose(uf);

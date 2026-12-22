@@ -21,6 +21,9 @@ static void pager_bind_ops(pager_t *pg)
     pg->get = pager_get;
     pg->mark_dirty = pager_mark_dirty;
     pg->lock_x = pager_lock_x;
+    pg->lock_row = pager_lock_row;
+    pg->write_row = pager_write_row;
+    pg->restore_row = pager_restore_row;
     pg->flush = pager_flush;
     pg->log_dirty = pager_log_dirty;
     pg->ensure = pager_ensure;
@@ -363,16 +366,35 @@ int pager_lock_x(pager_t *pg, uint32_t page_no)
     return pager_lock_page(pg, page_no, LOCK_EXCLUSIVE);
 }
 
-int pager_mark_dirty(pager_t *pg, uint32_t page_no)
+int pager_lock_row(pager_t *pg, uint32_t page_no, uint16_t slot, int mode)
 {
-    if (pg == NULL || !pg->writable)
+    if (pg == NULL)
     {
         return -1;
     }
-    if (pg->lock_x(pg, page_no) != 0)
+    if (pg->no_lock)
     {
-        return -1;
+        return 0;
     }
+    lock_mgr_t *lm = lock_mgr_default();
+    /* 行锁等待期间会释放存储闸门；pinned 保护调用方可能仍持有的页指针 */
+    bufpool_frame_t *fr = pg->pool->find(pg->pool, pg->path, page_no);
+    if (fr != NULL)
+    {
+        fr->pinned++;
+    }
+    int rc = lm->acquire_row(lm, pg->path, page_no, slot, pager_lock_owner(pg), mode);
+    if (fr != NULL)
+    {
+        fr->pinned--;
+    }
+    return rc == 0 ? 0 : -1;
+}
+
+/* 标脏公共逻辑：capture_full=1 时捕获整页前像（结构修改）；
+ * capture_full=0 时不捕获整页（行级改写已单独捕获 UNDO_ROW）。 */
+static int mark_dirty_common(pager_t *pg, uint32_t page_no, int capture_full)
+{
     bufpool_t *pool = pg->pool;
     bufpool_frame_t *fr = pool->find(pool, pg->path, page_no);
     if (fr == NULL)
@@ -386,7 +408,8 @@ int pager_mark_dirty(pager_t *pg, uint32_t page_no)
         h->frag_bytes = (uint16_t)((IDX_REC_CAP - h->n_slots) * IDX_REC_SIZE);
     }
     /* 事务内第一次改这页：把载入/上次日志后的干净镜像交给 undo 日志（模块内去重） */
-    if (pg->txn != NULL && pg->txn->capture_page(pg->txn, pg->path, page_no, fr->clean) != 0)
+    if (capture_full && pg->txn != NULL && pg->txn->is_active(pg->txn) &&
+        pg->txn->capture_page(pg->txn, pg->path, page_no, fr->clean) != 0)
     {
         fprintf(stderr, "写撤销日志失败（事务将中止）\n");
         return -1;
@@ -397,6 +420,73 @@ int pager_mark_dirty(pager_t *pg, uint32_t page_no)
                      : 0;
     fr->no_redo = pg->no_redo;
     return 0;
+}
+
+int pager_mark_dirty(pager_t *pg, uint32_t page_no)
+{
+    if (pg == NULL || !pg->writable)
+    {
+        return -1;
+    }
+    if (pg->lock_x(pg, page_no) != 0)
+    {
+        return -1;
+    }
+    return mark_dirty_common(pg, page_no, 1);
+}
+
+int pager_write_row(pager_t *pg, uint32_t page_no, uint16_t slot,
+                    uint32_t page_off, const void *buf, size_t len)
+{
+    if (pg == NULL || buf == NULL || len == 0 || page_off + len > PAGE_SIZE ||
+        !pg->writable)
+    {
+        return -1;
+    }
+    if (pg->lock_row(pg, page_no, slot, LOCK_EXCLUSIVE) != 0)
+    {
+        return -1;
+    }
+    if (pg->ensure(pg, page_no + 1) != 0)
+    {
+        return -1;
+    }
+    unsigned char *page = NULL;
+    if (pg->get(pg, page_no, &page) != 0)
+    {
+        return -1;
+    }
+    if (pg->txn != NULL && pg->txn->is_active(pg->txn) &&
+        pg->txn->capture_row != NULL &&
+        pg->txn->capture_row(pg->txn, pg->path, page_no, page_off,
+                             page + page_off, (uint32_t)len) != 0)
+    {
+        fprintf(stderr, "写行撤销日志失败（事务将中止）\n");
+        return -1;
+    }
+    memcpy(page + page_off, buf, len);
+    return mark_dirty_common(pg, page_no, 0);
+}
+
+int pager_restore_row(pager_t *pg, uint32_t page_no, uint32_t page_off,
+                      const unsigned char *image, uint32_t len)
+{
+    if (pg == NULL || image == NULL || len == 0 || page_off + len > PAGE_SIZE ||
+        !pg->writable)
+    {
+        return -1;
+    }
+    if (pg->ensure(pg, page_no + 1) != 0)
+    {
+        return -1;
+    }
+    unsigned char *page = NULL;
+    if (pg->get(pg, page_no, &page) != 0)
+    {
+        return -1;
+    }
+    memcpy(page + page_off, image, len);
+    return mark_dirty_common(pg, page_no, 0);
 }
 
 int pager_restore_page(pager_t *pg, uint32_t page_no, const unsigned char *image)

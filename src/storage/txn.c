@@ -34,6 +34,9 @@ struct txn_mgr
 typedef struct
 {
     uint32_t page_no;
+    uint16_t kind;   /* 0 = 整页；1 = 行片段 */
+    uint16_t offset;
+    uint32_t len;
     unsigned char *img;
 } sp_page_t;
 
@@ -249,6 +252,7 @@ static int mgr_begin(txn_mgr_t *m, const char *db_path, txn_t **out)
     t->commit = txn_commit;
     t->rollback = txn_rollback;
     t->capture_page = txn_capture_page;
+    t->capture_row = txn_capture_row;
     t->is_active = txn_is_active;
     t->get_id = txn_get_id;
     t->savepoint = txn_savepoint;
@@ -294,7 +298,7 @@ int txn_capture_page(txn_t *t, const char *db_path, uint32_t page_no,
     int have_undo = 0;
     for (size_t i = 0; i < t->n; i++)
     {
-        if (t->undo[i].page_no == page_no)
+        if (t->undo[i].kind == 0 && t->undo[i].page_no == page_no)
         {
             have_undo = 1; /* 本事务已捕获过该页的最初镜像 */
             break;
@@ -329,6 +333,9 @@ int txn_capture_page(txn_t *t, const char *db_path, uint32_t page_no,
             t->cap = ncap;
         }
         t->undo[t->n].page_no = page_no;
+        t->undo[t->n].kind = 0;
+        t->undo[t->n].offset = 0;
+        t->undo[t->n].len = PAGE_SIZE;
         t->undo[t->n].img = img;
         t->n++;
     }
@@ -345,7 +352,7 @@ int txn_capture_page(txn_t *t, const char *db_path, uint32_t page_no,
         int found = 0;
         for (size_t i = 0; i < sp->n; i++)
         {
-            if (sp->pages[i].page_no == page_no)
+            if (sp->pages[i].kind == 0 && sp->pages[i].page_no == page_no)
             {
                 found = 1;
                 break;
@@ -374,6 +381,113 @@ int txn_capture_page(txn_t *t, const char *db_path, uint32_t page_no,
             sp->cap = ncap;
         }
         sp->pages[sp->n].page_no = page_no;
+        sp->pages[sp->n].kind = 0;
+        sp->pages[sp->n].offset = 0;
+        sp->pages[sp->n].len = PAGE_SIZE;
+        sp->pages[sp->n].img = spimg;
+        sp->n++;
+    }
+    return 0;
+}
+
+int txn_capture_row(txn_t *t, const char *db_path, uint32_t page_no,
+                    uint32_t page_off, const unsigned char *before, uint32_t len)
+{
+    if (t == NULL || !t->active || before == NULL || len == 0 ||
+        len > PAGE_SIZE || page_off + len > PAGE_SIZE)
+    {
+        return 0;
+    }
+    if (db_path != NULL && t->path[0] != '\0' && strcmp(db_path, t->path) != 0)
+    {
+        return 0;
+    }
+    int have_undo = 0;
+    for (size_t i = 0; i < t->n; i++)
+    {
+        if (t->undo[i].kind == 1 && t->undo[i].page_no == page_no &&
+            t->undo[i].offset == (uint16_t)page_off && t->undo[i].len == len)
+        {
+            have_undo = 1;
+            break;
+        }
+    }
+    if (!have_undo)
+    {
+        unsigned char *img = (unsigned char *)malloc(len);
+        if (img == NULL)
+        {
+            return -1;
+        }
+        memcpy(img, before, len);
+        if (undo_append_row(t->path, t->id, page_no, page_off, img, len) != 0)
+        {
+            free(img);
+            return -1;
+        }
+        if (t->n == t->cap)
+        {
+            size_t ncap = t->cap == 0 ? 32 : t->cap * 2;
+            undo_entry_t *g = (undo_entry_t *)realloc(t->undo, ncap * sizeof(*g));
+            if (g == NULL)
+            {
+                free(img);
+                return -1;
+            }
+            t->undo = g;
+            t->cap = ncap;
+        }
+        t->undo[t->n].page_no = page_no;
+        t->undo[t->n].kind = 1;
+        t->undo[t->n].offset = (uint16_t)page_off;
+        t->undo[t->n].len = len;
+        t->undo[t->n].img = img;
+        t->n++;
+    }
+
+    for (size_t s = 0; s < t->nsavepoints; s++)
+    {
+        txn_savepoint_t *sp = &t->savepoints[s];
+        if (page_no >= sp->npage)
+        {
+            continue;
+        }
+        int found = 0;
+        for (size_t i = 0; i < sp->n; i++)
+        {
+            if (sp->pages[i].kind == 1 && sp->pages[i].page_no == page_no &&
+                sp->pages[i].offset == (uint16_t)page_off && sp->pages[i].len == len)
+            {
+                found = 1;
+                break;
+            }
+        }
+        if (found)
+        {
+            continue;
+        }
+        unsigned char *spimg = (unsigned char *)malloc(len);
+        if (spimg == NULL)
+        {
+            return -1;
+        }
+        memcpy(spimg, before, len);
+        if (sp->n == sp->cap)
+        {
+            size_t ncap = sp->cap == 0 ? 8 : sp->cap * 2;
+            sp_page_t *g = (sp_page_t *)realloc(sp->pages, ncap * sizeof(*g));
+            if (g == NULL)
+            {
+                free(spimg);
+                return -1;
+            }
+            sp->pages = g;
+            sp->cap = ncap;
+        }
+        sp->pages[sp->n].page_no = page_no;
+        sp->pages[sp->n].kind = 1;
+        sp->pages[sp->n].offset = (uint16_t)page_off;
+        sp->pages[sp->n].len = len;
         sp->pages[sp->n].img = spimg;
         sp->n++;
     }
@@ -438,9 +552,10 @@ int txn_rollback_to_savepoint(txn_t *t, const char *name)
     else
     {
         pg->no_lock = 1; /* 还原页由本事务自己持有 X 锁，不重复请求锁 */
-        for (size_t i = 0; i < sp->n; i++)
+        /* 先应用整页前像，再应用行片段前像（同一事务可能既改行又做页结构修改） */
+        for (size_t i = 0; i < sp->n && rc == 0; i++)
         {
-            if (sp->pages[i].page_no >= sp->npage)
+            if (sp->pages[i].kind != 0 || sp->pages[i].page_no >= sp->npage)
             {
                 continue;
             }
@@ -448,7 +563,20 @@ int txn_rollback_to_savepoint(txn_t *t, const char *name)
             {
                 fprintf(stderr, "回滚到保存点：还原第 %u 页失败\n", sp->pages[i].page_no);
                 rc = -1;
-                break;
+            }
+        }
+        for (size_t i = 0; i < sp->n && rc == 0; i++)
+        {
+            if (sp->pages[i].kind != 1 || sp->pages[i].page_no >= sp->npage)
+            {
+                continue;
+            }
+            if (pg->restore_row(pg, sp->pages[i].page_no, sp->pages[i].offset,
+                                sp->pages[i].img, sp->pages[i].len) != 0)
+            {
+                fprintf(stderr, "回滚到保存点：还原第 %u 页行片段失败\n",
+                        sp->pages[i].page_no);
+                rc = -1;
             }
         }
         if (rc == 0 && pg->flush(pg) != 0)
@@ -564,8 +692,13 @@ int txn_rollback(txn_t *t)
     {
         pg->no_lock = 1; /* 回滚还原由本事务自己持有锁，不再请求锁 */
         uint32_t new_start = t->grew ? t->grow_npage : 0xFFFFFFFFu;
-        for (size_t i = 0; i < t->n; i++)
+        /* 先整页、后行片段：整页前像可能包含本事务先前的行修改 */
+        for (size_t i = 0; i < t->n && rc == 0; i++)
         {
+            if (t->undo[i].kind != 0)
+            {
+                continue;
+            }
             if (new_start != 0xFFFFFFFFu && t->undo[i].page_no >= new_start)
             {
                 continue; /* 事务中新分配的页：截断回收 */
@@ -574,7 +707,23 @@ int txn_rollback(txn_t *t)
             {
                 fprintf(stderr, "回滚：还原第 %u 页失败\n", t->undo[i].page_no);
                 rc = -1;
-                break;
+            }
+        }
+        for (size_t i = 0; i < t->n && rc == 0; i++)
+        {
+            if (t->undo[i].kind != 1)
+            {
+                continue;
+            }
+            if (new_start != 0xFFFFFFFFu && t->undo[i].page_no >= new_start)
+            {
+                continue;
+            }
+            if (pg->restore_row(pg, t->undo[i].page_no, t->undo[i].offset,
+                                t->undo[i].img, t->undo[i].len) != 0)
+            {
+                fprintf(stderr, "回滚：还原第 %u 页行片段失败\n", t->undo[i].page_no);
+                rc = -1;
             }
         }
         if (rc == 0 && pg->flush(pg) != 0)
