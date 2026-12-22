@@ -18,9 +18,12 @@
 
 typedef enum
 {
-    ROW_COL_INT = 1,  /* 整数列（学生表 id/age/score，通用表 int 列） */
-    ROW_COL_TEXT = 2  /* 文本列（其余列；通用表 decimal/varchar/char/date 也按文本存） */
+    ROW_COL_INT = 1,     /* 整数列（学生表 id/age/score，通用表 int 列） */
+    ROW_COL_TEXT = 2,    /* 文本列（学生表其余列；通用表 varchar/char/date） */
+    ROW_COL_DECIMAL = 3  /* 定点小数（通用表 decimal/numeric，按文本存、比较与聚合按数值） */
 } row_col_kind_t;
+
+#define ROW_COL_IS_NUMERIC(k) ((k) == ROW_COL_INT || (k) == ROW_COL_DECIMAL)
 
 typedef struct
 {
@@ -70,6 +73,12 @@ int row_view_is_null(const row_desc_t *d, const unsigned char *row, int col);
 
 /* 取整数（整数列/整数文本）：0 成功；1 为 NULL；-1 列非法或解析失败 */
 int row_view_get_int(const row_desc_t *d, const unsigned char *row, int col, int64_t *out);
+
+/* 取小数（decimal 列按数值解析；整数列也可转 double）：0 成功；1 为 NULL；-1 列非法或解析失败 */
+int row_view_get_decimal(const row_desc_t *d, const unsigned char *row, int col, double *out);
+
+/* 第 col 列是否为数值列（int / decimal）；越界返回 0 */
+int row_desc_col_is_numeric(const row_desc_t *d, int col);
 
 /* 取文本（文本列原样，整数列转十进制文本）：0 成功；1 为 NULL；-1 列非法/缓冲不足 */
 int row_view_get_text(const row_desc_t *d, const unsigned char *row, int col, char *out, size_t cap);

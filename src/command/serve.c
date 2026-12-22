@@ -845,7 +845,8 @@ static int sql_collect_row(const row_view_t *rv, void *ctx)
         for (int i = 0; i < c->st->nproj; i++)
         {
             char cell[2200];
-            if (row_view_cell_csv(d, rv->row, c->st->proj[i], cell, sizeof(cell)) != 0)
+            int col = row_desc_col_index(d, c->st->proj_name[i]);
+            if (col < 0 || row_view_cell_csv(d, rv->row, col, cell, sizeof(cell)) != 0)
             {
                 return -1;
             }
@@ -912,13 +913,26 @@ static const char *filter_op_sym(filter_op_t op)
     return "?";
 }
 
-/* 谓词值：整型直接打印，文本加单引号 */
-static void pred_value_text(char *buf, size_t cap, int col,
-                            int64_t ival, const char *sval)
+/* 谓词值：整型直接打印，数字字面量原样，文本加单引号（d 可为 NULL，回退学生表列类型） */
+static void pred_value_text(char *buf, size_t cap, const row_desc_t *d, int col,
+                            int val_num, int64_t ival, const char *sval)
 {
-    if (stmt_col_is_int(col))
+    int is_int;
+    if (d != NULL && col >= 0 && col < d->ncols)
+    {
+        is_int = (d->cols[col].kind == ROW_COL_INT);
+    }
+    else
+    {
+        is_int = stmt_col_is_int(col);
+    }
+    if (is_int)
     {
         snprintf(buf, cap, "%lld", (long long)ival);
+    }
+    else if (val_num)
+    {
+        snprintf(buf, cap, "%s", sval != NULL ? sval : "");
     }
     else
     {
@@ -926,7 +940,7 @@ static void pred_value_text(char *buf, size_t cap, int col,
     }
 }
 
-static void agg_label_parts(int func, int col, char *out, size_t cap)
+static void agg_label_parts(int func, const char *colname, char *out, size_t cap)
 {
     const char *fn = "AGG";
     switch (func)
@@ -938,23 +952,23 @@ static void agg_label_parts(int func, int col, char *out, size_t cap)
     case AGG_MAX:   fn = "MAX"; break;
     default: break;
     }
-    if (col < 0)
+    if (colname == NULL || colname[0] == '\0')
     {
         snprintf(out, cap, "%s(*)", fn);
     }
     else
     {
-        snprintf(out, cap, "%s(%s)", fn, stmt_col_name(col));
+        snprintf(out, cap, "%s(%s)", fn, colname);
     }
 }
 
 static void agg_label(const stmt_t *st, int i, char *out, size_t cap)
 {
-    agg_label_parts(st->agg_func[i], st->agg_col[i], out, cap);
+    agg_label_parts(st->agg_func[i], st->agg_col_name[i], out, cap);
 }
 
-/* 依据语句字段生成计划行；返回 0 成功，-1 内存不足 */
-static int explain_build(const stmt_t *st, rows_t *r)
+/* 依据语句字段生成计划行；返回 0 成功，-1 内存不足。d 为解析后的目标表描述符（可空） */
+static int explain_build(const stmt_t *st, const row_desc_t *d, rows_t *r)
 {
     char line[640];
     char val[300];
@@ -966,9 +980,10 @@ static int explain_build(const stmt_t *st, rows_t *r)
     }
     else if (st->is_filter)
     {
-        pred_value_text(val, sizeof(val), st->filter_col, st->filter_int, st->filter_str);
+        pred_value_text(val, sizeof(val), d, st->filter_col, st->filter_val_num,
+                        st->filter_int, st->filter_str);
         snprintf(line, sizeof(line), "SCAN filter on %s %s %s",
-                 stmt_col_name(st->filter_col), filter_op_sym(st->filter_op), val);
+                 st->filter_col_name, filter_op_sym(st->filter_op), val);
         if (rows_push(r, line) != 0) return -1;
     }
     else if (st->is_range)
@@ -1002,11 +1017,11 @@ static int explain_build(const stmt_t *st, rows_t *r)
     /* AND/OR 第二谓词 */
     if (st->has_pred2)
     {
-        pred_value_text(val, sizeof(val), st->pred2.col,
+        pred_value_text(val, sizeof(val), d, st->pred2.col, st->pred2.val_num,
                         st->pred2.ival, st->pred2.sval);
         snprintf(line, sizeof(line), "FILTER %s %s %s %s",
                  st->or_flag ? "OR" : "AND",
-                 stmt_col_name(st->pred2.col),
+                 st->pred2.col_name,
                  filter_op_sym(st->pred2.op), val);
         if (rows_push(r, line) != 0) return -1;
     }
@@ -1014,13 +1029,13 @@ static int explain_build(const stmt_t *st, rows_t *r)
     /* GROUP BY / HAVING */
     if (st->has_group)
     {
-        snprintf(line, sizeof(line), "GROUP BY %s", stmt_col_name(st->group_col));
+        snprintf(line, sizeof(line), "GROUP BY %s", st->group_col_name);
         if (rows_push(r, line) != 0) return -1;
     }
     if (st->having.active)
     {
         char hl[96];
-        agg_label_parts(st->having.func, st->having.col, hl, sizeof(hl));
+        agg_label_parts(st->having.func, st->having.col_name, hl, sizeof(hl));
         if (st->having.text_val)
         {
             snprintf(line, sizeof(line), "HAVING %s %s '%s'", hl,
@@ -1061,7 +1076,7 @@ static int explain_build(const stmt_t *st, rows_t *r)
         for (int i = 0; i < st->nproj && pos < sizeof(line); i++)
         {
             n = snprintf(line + pos, sizeof(line) - pos, "%s%s",
-                         i > 0 ? ", " : "", stmt_col_name(st->proj[i]));
+                         i > 0 ? ", " : "", st->proj_name[i]);
             if (n < 0) break;
             pos += (size_t)n;
         }
@@ -1079,17 +1094,29 @@ static int explain_build(const stmt_t *st, rows_t *r)
 
     if (st->has_order)
     {
-        if (st->order_is_agg)
+        size_t pos = 0;
+        line[0] = '\0';
+        int n = snprintf(line, sizeof(line), "ORDER BY ");
+        pos += (n > 0) ? (size_t)n : 0;
+        for (int i = 0; i < st->norder && pos < sizeof(line); i++)
         {
+            const stmt_order_t *o = &st->order[i];
             char ol[96];
-            agg_label_parts(st->order_agg_func, st->order_agg_col, ol, sizeof(ol));
-            snprintf(line, sizeof(line), "ORDER BY %s %s", ol,
-                     st->order_desc ? "DESC" : "ASC");
-        }
-        else
-        {
-            snprintf(line, sizeof(line), "ORDER BY %s %s",
-                     stmt_col_name(st->order_col), st->order_desc ? "DESC" : "ASC");
+            if (o->order_is_agg)
+            {
+                agg_label_parts(o->order_agg_func, o->agg_col_name, ol, sizeof(ol));
+            }
+            else
+            {
+                snprintf(ol, sizeof(ol), "%s", o->col_name);
+            }
+            n = snprintf(line + pos, sizeof(line) - pos, "%s%s %s",
+                         i > 0 ? ", " : "", ol, o->desc ? "DESC" : "ASC");
+            if (n < 0)
+            {
+                break;
+            }
+            pos += (size_t)n;
         }
         if (rows_push(r, line) != 0) return -1;
     }
@@ -1113,7 +1140,7 @@ static int agg_columns_json(const stmt_t *st, char *out, size_t cap)
         char lab[96];
         if (st->nsel > 0 && !st->sel_is_agg[i])
         {
-            snprintf(lab, sizeof(lab), "%s", stmt_col_name(st->sel_ref[i]));
+            snprintf(lab, sizeof(lab), "%s", st->sel_col_name[i]);
         }
         else
         {
@@ -1383,13 +1410,15 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
 
     if (st.type == STMT_QUERY)
     {
-        /* v7.0：通用 schema 表的查询已并入统一行视图执行器（见 exec.c），
-         * 但解析器目前仍按固定 11 列映射列名（动态列名解析属第 3 步），
-         * 因此通用表只放行与列下标无关的形态：SELECT * [WHERE id ...]
-         * [ORDER BY id] [LIMIT n] [DISTINCT]；其它形态明确报错，避免按学生表误读。 */
+        /* v7.0 第3步：解析器只存列名，这里打开目标表拿 row_desc_t，把列名按目标表 schema
+         * 解析成列下标（学生表与通用表同一套路径），非法列/类型在这里直接报错。
+         * 通用表与列下标无关的“只放行 SELECT *”限制已移除。 */
         const char *gname = (st.table[0] != '\0') ? st.table : "students";
         pager_t *gpg = pager_open_txn(db_path, 0, txn);
         int gen_table = 0;
+        int have_desc = 0;
+        row_desc_t q_desc;
+        memset(&q_desc, 0, sizeof(q_desc));
         char gen_cols[768];
         gen_cols[0] = '\0';
         if (gpg != NULL)
@@ -1398,19 +1427,19 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
             db_table_t gtbl;
             if (db_lib_load(gpg, &glib) == 0 &&
                 db_table_lookup(gpg, &glib, gname, &gtbl) == 0 &&
-                gtbl.hdr.version == DB_TABLE_VERSION_SCHEMA)
+                row_desc_load(gpg, &gtbl.hdr, &q_desc) == 0)
             {
-                gen_table = 1;
-                table_schema_t gsch;
-                if (schema_load(gpg, gtbl.hdr.meta_page, &gsch) == 0)
+                have_desc = 1;
+                if (gtbl.hdr.version == DB_TABLE_VERSION_SCHEMA)
                 {
+                    gen_table = 1;
                     size_t gpos = 0;
                     int gn = snprintf(gen_cols, sizeof(gen_cols), "[");
                     gpos += (size_t)gn;
-                    for (int i = 0; i < (int)gsch.ncols; i++)
+                    for (int i = 0; i < q_desc.ncols; i++)
                     {
                         gn = snprintf(gen_cols + gpos, sizeof(gen_cols) - gpos, "%s\"%s\"",
-                                      i > 0 ? "," : "", gsch.cols[i].name);
+                                      i > 0 ? "," : "", q_desc.cols[i].name);
                         if (gn < 0 || (size_t)gn >= sizeof(gen_cols) - gpos)
                         {
                             gpos = 0;
@@ -1426,26 +1455,22 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
             }
             gpg->close(gpg);
         }
-        if (gen_table)
+        stmt_t qst = st;
+        if (have_desc)
         {
-            int gen_ok = (st.nproj == 0 && !st.is_filter && !st.has_pred2 &&
-                          !st.is_aggregate && !st.has_group);
-            if (gen_ok && st.has_order && st.order_col != 0)
+            char rerr[256];
+            if (stmt_resolve(&qst, &q_desc, rerr, sizeof(rerr)) != 0)
             {
-                gen_ok = 0; /* 只有 ORDER BY id 的列语义是确定的 */
-            }
-            if (!gen_ok)
-            {
-                return json_err("通用表暂不支持该查询形态（列投影/非 id 过滤/聚合/复合条件将在 v7.0 第3步支持；当前支持 SELECT * [WHERE id ...] [ORDER BY id] [LIMIT n]）");
+                return json_err(rerr);
             }
         }
 
         /* EXPLAIN：只生成计划，不执行 */
-        if (st.explain)
+        if (qst.explain)
         {
             rows_t pr;
             memset(&pr, 0, sizeof(pr));
-            if (explain_build(&st, &pr) != 0)
+            if (explain_build(&qst, have_desc ? &q_desc : NULL, &pr) != 0)
             {
                 free(pr.buf);
                 return json_err("内存不足");
@@ -1456,11 +1481,11 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
         }
 
         /* 聚合 / GROUP BY：每组一行（无分组时单行，HAVING 可过滤为 0 行） */
-        if (st.is_aggregate)
+        if (qst.is_aggregate)
         {
             rows_t ar;
             memset(&ar, 0, sizeof(ar));
-            int arc = exec_aggregate_cb(db_path, txn, &st, t0, agg_csv_push, &ar);
+            int arc = exec_aggregate_cb(db_path, txn, &qst, t0, agg_csv_push, &ar);
             clock_gettime(CLOCK_MONOTONIC, &t1);
             ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
                  (t1.tv_nsec - t0.tv_nsec) / 1e6;
@@ -1470,14 +1495,14 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
                 return json_db_err("聚合查询失败（表不存在 / 索引损坏 / IO 错误）");
             }
             char cols[1024];
-            if (agg_columns_json(&st, cols, sizeof(cols)) != 0)
+            if (agg_columns_json(&qst, cols, sizeof(cols)) != 0)
             {
                 free(ar.buf);
                 return json_err("内存不足");
             }
             char extra[80];
             snprintf(extra, sizeof(extra), "%s查询用时 %.3f ms",
-                     st.has_group ? "分组聚合" : "聚合", ms);
+                     qst.has_group ? "分组聚合" : "聚合", ms);
             char *out = json_ok_cols(&ar, extra, cols);
             free(ar.buf);
             return (out != NULL) ? out : json_err("内存不足");
@@ -1485,9 +1510,9 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
 
         sql_collect_t sc;
         memset(&sc, 0, sizeof(sc));
-        sc.st = &st;
-        stmt_t distinct_scan = st;
-        if (st.distinct && st.limit > 0)
+        sc.st = &qst;
+        stmt_t distinct_scan = qst;
+        if (qst.distinct && qst.limit > 0)
         {
             /* 原始行 LIMIT 会让去重后数量不足；排序/扫描全部候选，去重时再截断 */
             distinct_scan.limit = 0;
@@ -1495,7 +1520,7 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
         int rc = exec_query_cb(db_path, txn, &distinct_scan, t0, sql_collect_row, &sc);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-        if (rc == 1 && st.has_where)
+        if (rc == 1 && qst.has_where)
         {
             sql_collect_free(&sc);
             return json_err("未找到该 ID 的行");
@@ -1507,17 +1532,17 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
         }
         char extra[64];
         snprintf(extra, sizeof(extra), "查询用时 %.3f ms", ms);
-        char cols[256];
+        char cols[768];
         const char *cols_json = NULL;
-        if (st.nproj > 0)
+        if (qst.nproj > 0)
         {
             size_t pos = 0;
             int n = snprintf(cols, sizeof(cols), "[");
             pos += (size_t)n;
-            for (int i = 0; i < st.nproj; i++)
+            for (int i = 0; i < qst.nproj; i++)
             {
                 n = snprintf(cols + pos, sizeof(cols) - pos, "%s\"%s\"",
-                             i > 0 ? "," : "", stmt_col_name(st.proj[i]));
+                             i > 0 ? "," : "", qst.proj_name[i]);
                 if (n < 0 || (size_t)n >= sizeof(cols) - pos)
                 {
                     sql_collect_free(&sc);
@@ -2360,6 +2385,46 @@ static void apply_table(stmt_t *st, const gql_req_t *req)
              req->table[0] != '\0' ? req->table : "students");
 }
 
+/* v7.0 第3步：GraphQL 字段选择集按目标表 schema 校验（解析期只收字段名）。
+ * 返回 0 通过（表不存在也返回 0，交给执行器报查询失败）；返回 1 表示字段非法。 */
+static int gql_validate_fields(const char *db_path, txn_t *txn, const char *table,
+                               const gql_req_t *req, char *err, size_t cap)
+{
+    if (req->nfields == 0)
+    {
+        return 0;
+    }
+    pager_t *pg = pager_open_txn(db_path, 0, txn);
+    if (pg == NULL)
+    {
+        return 0;
+    }
+    db_lib_t lib;
+    db_table_t tbl;
+    row_desc_t d;
+    int rc = 0;
+    if (db_lib_load(pg, &lib) == 0 &&
+        db_table_lookup(pg, &lib, table, &tbl) == 0 &&
+        row_desc_load(pg, &tbl.hdr, &d) == 0)
+    {
+        for (int i = 0; i < req->nfields; i++)
+        {
+            if (strcmp(req->fields[i], "__typename") == 0)
+            {
+                continue;
+            }
+            if (row_desc_col_index(&d, req->fields[i]) < 0)
+            {
+                snprintf(err, cap, "未知字段 %s", req->fields[i]);
+                rc = 1;
+                break;
+            }
+        }
+    }
+    pg->close(pg);
+    return rc;
+}
+
 static char *server_exec_graphql_locked(server_t *server, const char *query,
                                         const char *vars_json, session_slot_t *sess)
 {
@@ -2400,6 +2465,11 @@ static char *server_exec_graphql_locked(server_t *server, const char *query,
         stmt_t st;
         /* 响应根字段跟随查询根字段名 */
         const char *resp_root = req.table[0] != '\0' ? req.table : "students";
+        char ferr[96];
+        if (gql_validate_fields(db_path, txn, resp_root, &req, ferr, sizeof(ferr)) != 0)
+        {
+            return gql_error(ferr);
+        }
         int rc;
         if (req.has_first && req.first == 0 && !req.has_id)
         {
@@ -2480,6 +2550,13 @@ static char *server_exec_graphql_locked(server_t *server, const char *query,
     }
     if (req.root == GQL_STUDENT)
     {
+        char ferr[96];
+        if (gql_validate_fields(db_path, txn,
+                                req.table[0] != '\0' ? req.table : "students",
+                                &req, ferr, sizeof(ferr)) != 0)
+        {
+            return gql_error(ferr);
+        }
         stmt_t st;
         if (stmt_parse_query(idbuf, &st) != 0)
         {

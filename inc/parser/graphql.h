@@ -48,7 +48,7 @@ typedef struct
     int64_t max_id;
     int has_first;
     int first;
-    char fields[12][24];
+    char fields[16][32];      /* v7.0 第3步：字段名上限与 stmt 列上限对齐（执行期按表 schema 校验） */
     int nfields;
     gql_pair_t pairs[16];
     int npairs;

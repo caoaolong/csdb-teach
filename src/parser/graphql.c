@@ -531,11 +531,8 @@ static int parse_selection(glex_t *lx, gql_req_t *req)
     }
     while (lx->kind == GT_IDENT)
     {
-        if (!is_col(lx->text) && strcmp(lx->text, "__typename") != 0)
-        {
-            fprintf(stderr, "GraphQL 错误：未知字段 %s\n", lx->text);
-            return 1;
-        }
+        /* v7.0 第3步：字段选择集延迟校验——解析期只收集字段名（上限 16、列名 31），
+         * 执行期按目标表 schema（学生表 / 通用表）校验字段是否存在并投影 */
         int dup = 0;
         for (int i = 0; i < req->nfields; i++)
         {
@@ -545,9 +542,14 @@ static int parse_selection(glex_t *lx, gql_req_t *req)
                 break;
             }
         }
-        if (!dup && req->nfields < 12)
+        if (!dup)
         {
-            snprintf(req->fields[req->nfields], sizeof(req->fields[0]), "%.23s", lx->text);
+            if (req->nfields >= STMT_MAX_COLS)
+            {
+                fprintf(stderr, "GraphQL 错误：字段选择过多（最多 %d 个）\n", STMT_MAX_COLS);
+                return 1;
+            }
+            snprintf(req->fields[req->nfields], sizeof(req->fields[0]), "%.31s", lx->text);
             req->nfields++;
         }
         lex_next(lx);

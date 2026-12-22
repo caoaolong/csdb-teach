@@ -50,7 +50,15 @@ int row_desc_schema(row_desc_t *d, const table_schema_t *s)
     for (int i = 0; i < d->ncols; i++)
     {
         const gcol_def_t *c = &s->cols[i];
-        uint8_t kind = (c->type == GCOL_INT) ? ROW_COL_INT : ROW_COL_TEXT;
+        uint8_t kind = ROW_COL_TEXT;
+        if (c->type == GCOL_INT)
+        {
+            kind = ROW_COL_INT;
+        }
+        else if (c->type == GCOL_DECIMAL)
+        {
+            kind = ROW_COL_DECIMAL;
+        }
         set_col(d, i, c->name, kind, !c->not_null, c->off, c->width);
     }
     return 0;
@@ -186,6 +194,10 @@ int row_view_get_int(const row_desc_t *d, const unsigned char *row, int col, int
         return -1;
     }
     /* 通用表：整数以十进制文本存于定长列 */
+    if (c->kind != ROW_COL_INT)
+    {
+        return -1;
+    }
     char raw[32];
     size_t w = c->width;
     if (w >= sizeof(raw))
@@ -244,6 +256,89 @@ int row_view_get_text(const row_desc_t *d, const unsigned char *row, int col, ch
     return 0;
 }
 
+int row_desc_col_is_numeric(const row_desc_t *d, int col)
+{
+    return d != NULL && col >= 0 && col < d->ncols && ROW_COL_IS_NUMERIC(d->cols[col].kind);
+}
+
+/* 定长文本槽里的十进制数解析成 double：槽内可能带 0 填充，只取到首个 NUL/空白 */
+static int parse_dec_slot(const unsigned char *p, size_t width, double *out)
+{
+    char raw[64];
+    if (width >= sizeof(raw))
+    {
+        return -1;
+    }
+    memcpy(raw, p, width);
+    raw[width] = '\0';
+    char *end = NULL;
+    double v = strtod(raw, &end);
+    if (end == raw)
+    {
+        return -1;
+    }
+    while (*end == ' ' || *end == '\t')
+    {
+        end++;
+    }
+    if (*end != '\0')
+    {
+        return -1;
+    }
+    if (out != NULL)
+    {
+        *out = v;
+    }
+    return 0;
+}
+
+int row_view_get_decimal(const row_desc_t *d, const unsigned char *row, int col, double *out)
+{
+    if (d == NULL || row == NULL || col < 0 || col >= d->ncols)
+    {
+        return -1;
+    }
+    if (row_view_is_null(d, row, col))
+    {
+        return 1;
+    }
+    const row_col_t *c = &d->cols[col];
+    if (c->kind == ROW_COL_INT)
+    {
+        int64_t v = 0;
+        if (row_view_get_int(d, row, col, &v) != 0)
+        {
+            return -1;
+        }
+        if (out != NULL)
+        {
+            *out = (double)v;
+        }
+        return 0;
+    }
+    if (c->kind == ROW_COL_DECIMAL || d->is_schema)
+    {
+        return parse_dec_slot(row + c->off, c->width, out);
+    }
+    /* 学生表文本列不是数值列 */
+    char buf[1100];
+    if (row_view_get_text(d, row, col, buf, sizeof(buf)) != 0)
+    {
+        return -1;
+    }
+    char *end = NULL;
+    double v = strtod(buf, &end);
+    if (end == buf || *end != '\0')
+    {
+        return -1;
+    }
+    if (out != NULL)
+    {
+        *out = v;
+    }
+    return 0;
+}
+
 static int text_cmp_width(const unsigned char *a, size_t wa, const unsigned char *b, size_t wb)
 {
     size_t n = (wa > wb) ? wa : wb;
@@ -280,6 +375,16 @@ int row_view_cmp(const row_desc_t *d, const unsigned char *ra, const unsigned ch
             return text_cmp_width(ra + c->off, c->width, rb + c->off, c->width);
         }
         return (va > vb) - (va < vb);
+    }
+    if (c->kind == ROW_COL_DECIMAL)
+    {
+        double da = 0.0, db = 0.0;
+        if (parse_dec_slot(ra + c->off, c->width, &da) == 0 &&
+            parse_dec_slot(rb + c->off, c->width, &db) == 0)
+        {
+            return (da > db) - (da < db);
+        }
+        return text_cmp_width(ra + c->off, c->width, rb + c->off, c->width);
     }
     return text_cmp_width(ra + c->off, c->width, rb + c->off, c->width);
 }

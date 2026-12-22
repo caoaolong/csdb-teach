@@ -172,13 +172,21 @@ static int vec_collect(const row_view_t *rv, void *ctx)
 }
 
 static const row_desc_t *g_sort_desc;
-static int g_sort_col;
-static int g_sort_reverse;
+static const stmt_order_t *g_sort_order;
+static int g_sort_norder;
 
 static int cmp_row_bytes(const void *pa, const void *pb)
 {
-    int c = row_view_cmp(g_sort_desc, (const unsigned char *)pa, (const unsigned char *)pb, g_sort_col);
-    return g_sort_reverse ? -c : c;
+    for (int i = 0; i < g_sort_norder; i++)
+    {
+        int c = row_view_cmp(g_sort_desc, (const unsigned char *)pa, (const unsigned char *)pb,
+                             g_sort_order[i].col);
+        if (c != 0)
+        {
+            return g_sort_order[i].desc ? -c : c;
+        }
+    }
+    return 0;
 }
 
 /* SQL LIKE：% 匹配任意长度（含空），_ 匹配一个 UTF-8 字符；其余按字符精确匹配 */
@@ -273,6 +281,22 @@ static int pred_match_value(const row_desc_t *d, const unsigned char *row, int i
         int cmp = (v > ival) - (v < ival);
         return apply_filter_op(cmp, op);
     }
+    if (d->cols[idx].kind == ROW_COL_DECIMAL)
+    {
+        double v = 0.0;
+        if (row_view_get_decimal(d, row, idx, &v) != 0)
+        {
+            return 0;
+        }
+        char *end = NULL;
+        double t = strtod(sval, &end);
+        if (end == sval || *end != '\0')
+        {
+            return 0;
+        }
+        int cmp = (v > t) - (v < t);
+        return apply_filter_op(cmp, op);
+    }
     if (row_view_get_text(d, row, idx, buf, sizeof(buf)) != 0)
     {
         return 0;
@@ -313,18 +337,32 @@ static int first_cond_match(const row_desc_t *d, const unsigned char *row, const
     return id == st->qid;
 }
 
-/* AND 第二谓词过滤转发 */
+/* AND 第二谓词过滤转发：v7.0 第3步起第二谓词列名在回调拿到首行描述符后解析一次 */
 typedef struct
 {
     exec_row_cb cb;
     void *ctx;
     const stmt_pred_t *pred;
+    stmt_pred_t rp;
+    int resolved;
+    int bad;
 } pred_ctx_t;
 
 static int pred_collect(const row_view_t *rv, void *ctx)
 {
     pred_ctx_t *c = (pred_ctx_t *)ctx;
-    if (!pred_match_value(rv->desc, rv->row, c->pred->col, c->pred->op, c->pred->ival, c->pred->sval))
+    if (!c->resolved)
+    {
+        char err[192];
+        if (stmt_resolve_pred(rv->desc, c->pred, &c->rp, err, sizeof(err)) != 0)
+        {
+            fprintf(stderr, "%s\n", err);
+            c->bad = 1;
+            return -1;
+        }
+        c->resolved = 1;
+    }
+    if (!pred_match_value(rv->desc, rv->row, c->rp.col, c->rp.op, c->rp.ival, c->rp.sval))
     {
         return 0;
     }
@@ -358,25 +396,23 @@ int exec_query_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct time
         memset(&vec, 0, sizeof(vec));
         stmt_t inner = *st;
         inner.has_order = 0;
+        inner.norder = 0;
         inner.limit = 0;
         int rc = exec_query_cb(db_path, txn, &inner, t0, vec_collect, &vec);
         if (rc == 0 && vec.n > 0)
         {
-            g_sort_desc = &vec.desc;
-            g_sort_col = st->order_col;
-            if (vec.desc.is_schema && st->order_col == 0)
+            /* 收集到的行带有描述符：按目标表 schema 解析 ORDER BY 列名（支持多列、每列独立 ASC/DESC） */
+            stmt_t rs = *st;
+            char rerr[192];
+            if (stmt_resolve(&rs, &vec.desc, rerr, sizeof(rerr)) != 0)
             {
-                /* 解析器把 id 映射成学生表列 0；通用表按列名解析到真正的主键列 */
-                int pk = row_desc_pk_col(&vec.desc);
-                if (pk < 0)
-                {
-                    free(vec.v);
-                    fprintf(stderr, "表没有 int 类型的主键列 id\n");
-                    return -1;
-                }
-                g_sort_col = pk;
+                fprintf(stderr, "%s\n", rerr);
+                free(vec.v);
+                return -1;
             }
-            g_sort_reverse = st->order_desc;
+            g_sort_desc = &vec.desc;
+            g_sort_order = rs.order;
+            g_sort_norder = rs.norder;
             if (vec.n > 1)
             {
                 qsort(vec.v, vec.n, vec.row_size, cmp_row_bytes);
@@ -412,8 +448,10 @@ int exec_query_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct time
         pc.cb = cb;
         pc.ctx = ctx;
         pc.pred = &st->pred2;
+        pc.resolved = 0;
+        pc.bad = 0;
         int rc = exec_query_cb(db_path, txn, &base, t0, pred_collect, &pc);
-        return (rc == 1) ? 0 : rc;
+        return (pc.bad || rc < 0) ? -1 : ((rc == 1) ? 0 : rc);
     }
     if (!st->has_where)
     {
@@ -583,6 +621,16 @@ int exec_scan_all_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct t
         pg->close(pg);
         return -1;
     }
+    /* v7.0 第3步：过滤列/第二谓词列名按目标表 schema 解析 */
+    stmt_t rs = *st;
+    char rerr[192];
+    if (stmt_resolve(&rs, &desc, rerr, sizeof(rerr)) != 0)
+    {
+        fprintf(stderr, "%s\n", rerr);
+        pg->close(pg);
+        return -1;
+    }
+    const stmt_t *sst = &rs;
     uint32_t page = hdr.data_first;
     uint64_t emitted = 0;
     int rc = 0;
@@ -598,7 +646,7 @@ int exec_scan_all_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct t
         uint32_t next = h->next_page;
         for (uint32_t s = 0; s < h->n_slots; s++)
         {
-            if (st->limit > 0 && emitted >= (uint64_t)st->limit)
+            if (sst->limit > 0 && emitted >= (uint64_t)sst->limit)
             {
                 break;
             }
@@ -612,16 +660,16 @@ int exec_scan_all_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct t
                 pg->close(pg);
                 return -1;
             }
-            if (st->has_pred2 && st->or_flag)
+            if (sst->has_pred2 && sst->or_flag)
             {
-                if (!first_cond_match(&desc, row, st, pk) &&
-                    !pred_match_value(&desc, row, st->pred2.col, st->pred2.op,
-                                      st->pred2.ival, st->pred2.sval))
+                if (!first_cond_match(&desc, row, sst, pk) &&
+                    !pred_match_value(&desc, row, sst->pred2.col, sst->pred2.op,
+                                      sst->pred2.ival, sst->pred2.sval))
                 {
                     continue;
                 }
             }
-            else if (st->is_filter && !filter_match(&desc, row, st))
+            else if (sst->is_filter && !filter_match(&desc, row, sst))
             {
                 continue;
             }
@@ -633,14 +681,14 @@ int exec_scan_all_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct t
             }
             emitted++;
         }
-        if (st->limit > 0 && emitted >= (uint64_t)st->limit)
+        if (sst->limit > 0 && emitted >= (uint64_t)sst->limit)
         {
             break;
         }
         page = next;
     }
     pg->close(pg);
-    if (st->is_filter)
+    if (sst->is_filter)
     {
         fprintf(stderr, "查询用时: %.3f ms (过滤扫描 %llu 行)\n", elapsed_ms(&t0),
                 (unsigned long long)emitted);
@@ -774,15 +822,17 @@ typedef struct
 {
     int func;        /* agg_func_t */
     int col;         /* 列下标；-1 = COUNT(*) */
-    int is_int;
+    int kind;        /* row_col_kind_t；-1 表示无列（COUNT(*)） */
     uint64_t n;      /* 累计行数（COUNT / AVG 分母） */
-    int64_t sum;     /* SUM/AVG 整数和 */
+    int64_t sum;     /* SUM/AVG 整数和（INT 列） */
+    double dsum;     /* SUM/AVG 小数和（DECIMAL 列） */
     int has_mm;      /* MIN/MAX 是否已有值 */
-    int64_t imin, imax;
-    char smin[1100], smax[1100];
+    int64_t imin, imax; /* INT 列 MIN/MAX */
+    double dmin, dmax;  /* DECIMAL 列 MIN/MAX（数值比较） */
+    char smin[1100], smax[1100]; /* 文本列 MIN/MAX；DECIMAL 存原始文本用于输出 */
 } agg_acc_t;
 
-#define AGG_MAX_METRICS 12 /* SELECT 最多 11 项 + HAVING 额外一项 */
+#define AGG_MAX_METRICS (STMT_MAX_COLS + 1) /* SELECT 最多 16 项 + HAVING 额外一项 */
 
 typedef struct
 {
@@ -791,9 +841,34 @@ typedef struct
     int having_idx; /* HAVING 左值对应的指标下标；-1 表示无 HAVING */
 } agg_ctx_t;
 
+static int agg_col_kind(const row_desc_t *d, int col)
+{
+    if (d == NULL || col < 0 || col >= d->ncols)
+    {
+        return -1;
+    }
+    return d->cols[col].kind;
+}
+
 static int agg_col_is_int(const row_desc_t *d, int col)
 {
-    return d != NULL && col >= 0 && col < d->ncols && d->cols[col].kind == ROW_COL_INT;
+    return agg_col_kind(d, col) == ROW_COL_INT;
+}
+
+static int agg_col_is_num(const row_desc_t *d, int col)
+{
+    int k = agg_col_kind(d, col);
+    return k == ROW_COL_INT || k == ROW_COL_DECIMAL;
+}
+
+static double agg_dec_field(const row_desc_t *d, const unsigned char *row, int col)
+{
+    double v = 0.0;
+    if (row_view_get_decimal(d, row, col, &v) != 0)
+    {
+        return 0.0;
+    }
+    return v;
 }
 
 static int64_t agg_int_field(const row_desc_t *d, const unsigned char *row, int col)
@@ -829,7 +904,7 @@ static int agg_metric(agg_ctx_t *c, const row_desc_t *d, int func, int col)
     memset(&c->a[i], 0, sizeof(c->a[i]));
     c->a[i].func = func;
     c->a[i].col = col;
-    c->a[i].is_int = (col >= 0) && agg_col_is_int(d, col);
+    c->a[i].kind = (col >= 0) ? agg_col_kind(d, col) : -1;
     return i;
 }
 
@@ -849,11 +924,18 @@ static int agg_accum_row(const row_view_t *rv, void *ctx)
         a->n++;
         if (a->func == AGG_SUM || a->func == AGG_AVG)
         {
-            a->sum += agg_int_field(d, row, a->col);
+            if (a->kind == ROW_COL_DECIMAL)
+            {
+                a->dsum += agg_dec_field(d, row, a->col);
+            }
+            else
+            {
+                a->sum += agg_int_field(d, row, a->col);
+            }
         }
         else if (a->func == AGG_MIN || a->func == AGG_MAX)
         {
-            if (a->is_int)
+            if (a->kind == ROW_COL_INT)
             {
                 int64_t v = agg_int_field(d, row, a->col);
                 if (!a->has_mm)
@@ -863,6 +945,34 @@ static int agg_accum_row(const row_view_t *rv, void *ctx)
                 }
                 else if (v < a->imin) a->imin = v;
                 else if (v > a->imax) a->imax = v;
+            }
+            else if (a->kind == ROW_COL_DECIMAL)
+            {
+                double v = agg_dec_field(d, row, a->col);
+                char field[1100];
+                const char *s = (row_view_get_text(d, row, a->col, field, sizeof(field)) == 0)
+                                    ? field
+                                    : "";
+                if (!a->has_mm)
+                {
+                    a->dmin = a->dmax = v;
+                    snprintf(a->smin, sizeof(a->smin), "%s", s);
+                    snprintf(a->smax, sizeof(a->smax), "%s", s);
+                    a->has_mm = 1;
+                }
+                else
+                {
+                    if (v < a->dmin)
+                    {
+                        a->dmin = v;
+                        snprintf(a->smin, sizeof(a->smin), "%s", s);
+                    }
+                    if (v > a->dmax)
+                    {
+                        a->dmax = v;
+                        snprintf(a->smax, sizeof(a->smax), "%s", s);
+                    }
+                }
             }
             else
             {
@@ -900,17 +1010,25 @@ static void agg_finalize_cell(const agg_acc_t *a, char *cell, size_t cap)
         break;
     case AGG_SUM:
         if (a->n > 0)
-            snprintf(cell, cap, "%lld", (long long)a->sum);
+        {
+            if (a->kind == ROW_COL_DECIMAL)
+                snprintf(cell, cap, "%.2f", a->dsum);
+            else
+                snprintf(cell, cap, "%lld", (long long)a->sum);
+        }
         break;
     case AGG_AVG:
         if (a->n > 0)
-            snprintf(cell, cap, "%.2f", (double)a->sum / (double)a->n);
+        {
+            double sum = (a->kind == ROW_COL_DECIMAL) ? a->dsum : (double)a->sum;
+            snprintf(cell, cap, "%.2f", sum / (double)a->n);
+        }
         break;
     case AGG_MIN:
     case AGG_MAX:
         if (a->has_mm)
         {
-            if (a->is_int)
+            if (a->kind == ROW_COL_INT)
             {
                 int64_t v = (a->func == AGG_MIN) ? a->imin : a->imax;
                 snprintf(cell, cap, "%lld", (long long)v);
@@ -947,11 +1065,22 @@ static int agg_having_ok(const agg_ctx_t *c, const stmt_t *st)
     switch (h->func)
     {
     case AGG_COUNT: v = (double)a->n; break;
-    case AGG_SUM:   v = (double)a->sum; break;
-    case AGG_AVG:   v = a->n > 0 ? (double)a->sum / (double)a->n : 0.0; break;
+    case AGG_SUM:
+        v = (a->kind == ROW_COL_DECIMAL) ? a->dsum : (double)a->sum;
+        break;
+    case AGG_AVG:
+        if (a->n > 0)
+        {
+            v = (a->kind == ROW_COL_DECIMAL) ? a->dsum / (double)a->n
+                                             : (double)a->sum / (double)a->n;
+        }
+        break;
     case AGG_MIN:
     case AGG_MAX:
-        v = (double)((h->func == AGG_MIN) ? a->imin : a->imax);
+        if (a->kind == ROW_COL_DECIMAL)
+            v = (h->func == AGG_MIN) ? a->dmin : a->dmax;
+        else
+            v = (double)((h->func == AGG_MIN) ? a->imin : a->imax);
         break;
     default: break;
     }
@@ -1040,40 +1169,62 @@ static double agg_metric_num(const agg_acc_t *a, int func)
     switch (func)
     {
     case AGG_COUNT: return (double)a->n;
-    case AGG_SUM:   return (double)a->sum;
-    case AGG_AVG:   return a->n > 0 ? (double)a->sum / (double)a->n : 0.0;
+    case AGG_SUM:
+        return (a->kind == ROW_COL_DECIMAL) ? a->dsum : (double)a->sum;
+    case AGG_AVG:
+        if (a->n == 0)
+        {
+            return 0.0;
+        }
+        return (a->kind == ROW_COL_DECIMAL) ? a->dsum / (double)a->n
+                                            : (double)a->sum / (double)a->n;
     case AGG_MIN:
-    case AGG_MAX:   return (double)((func == AGG_MIN) ? a->imin : a->imax);
+    case AGG_MAX:
+        if (a->kind == ROW_COL_DECIMAL)
+            return (func == AGG_MIN) ? a->dmin : a->dmax;
+        return (double)((func == AGG_MIN) ? a->imin : a->imax);
     default:        return 0.0;
     }
 }
 
-/* 分组输出记录：CSV 行 + 排序键 */
+/* 分组输出记录：CSV 行 + 多列排序键（v7.0 第3步支持多列 ORDER BY，每列独立 ASC/DESC） */
+typedef struct
+{
+    int is_str;
+    double num;
+    char str[1100];
+} group_sort_key_t;
+
 typedef struct
 {
     char csv[4096];
-    int sort_str;
-    double num;
-    char str[1100];
+    group_sort_key_t keys[STMT_MAX_ORDER];
 } group_rec_t;
 
-static int g_group_desc;
-static int g_group_sort_str;
+static int g_group_norder;
+static int g_group_desc[STMT_MAX_ORDER];
 
 static int cmp_group_rec(const void *pa, const void *pb)
 {
     const group_rec_t *a = (const group_rec_t *)pa;
     const group_rec_t *b = (const group_rec_t *)pb;
-    int c;
-    if (g_group_sort_str)
+    for (int i = 0; i < g_group_norder; i++)
     {
-        c = strcmp(a->str, b->str);
+        int c;
+        if (a->keys[i].is_str && b->keys[i].is_str)
+        {
+            c = strcmp(a->keys[i].str, b->keys[i].str);
+        }
+        else
+        {
+            c = (a->keys[i].num > b->keys[i].num) - (a->keys[i].num < b->keys[i].num);
+        }
+        if (c != 0)
+        {
+            return g_group_desc[i] ? -c : c;
+        }
     }
-    else
-    {
-        c = (a->num > b->num) - (a->num < b->num);
-    }
-    return g_group_desc ? -c : c;
+    return 0;
 }
 
 int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0,
@@ -1084,11 +1235,32 @@ int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct 
         return -1;
     }
 
+    /* 目标表描述符：即使候选行为空（空集聚合）也可用于按 schema 解析列名 */
+    db_header_t hdr0;
+    row_desc_t desc;
+    pager_t *pg0 = open_db(db_path, txn, st, 0, &hdr0, &desc);
+    if (pg0 == NULL)
+    {
+        return -2;
+    }
+    pg0->close(pg0);
+
+    /* v7.0 第3步：列名按目标表 schema 解析（分组列 / 聚合参数 / HAVING / 多列 ORDER BY / 普通列项） */
+    stmt_t rs = *st;
+    char rerr[192];
+    if (stmt_resolve(&rs, &desc, rerr, sizeof(rerr)) != 0)
+    {
+        fprintf(stderr, "%s\n", rerr);
+        return -1;
+    }
+    const stmt_t *sst = &rs;
+
     /* 先吃掉全部候选行：清排序/限量/投影，避免扫描提前截断（统一行视图按行宽收集） */
     row_vec_t vec;
     memset(&vec, 0, sizeof(vec));
     stmt_t inner = *st;
     inner.has_order = 0;
+    inner.norder = 0;
     inner.limit = 0;
     inner.nproj = 0;
 
@@ -1107,14 +1279,17 @@ int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct 
     char line[4096];
 #define VEC_ROW(vv, idx) ((vv).v + (size_t)(idx) * (vv).row_size)
 
-    if (st->has_group)
+    if (sst->has_group)
     {
         /* 先按分组键排序连续分段，计算全部组并过滤 HAVING，再按最终排序键排序、LIMIT */
         if (vec.n > 1)
         {
-            g_sort_desc = &vec.desc;
-            g_sort_col = st->group_col;
-            g_sort_reverse = 0;
+            stmt_order_t gorder;
+            memset(&gorder, 0, sizeof(gorder));
+            gorder.col = sst->group_col;
+            g_sort_desc = &desc;
+            g_sort_order = &gorder;
+            g_sort_norder = 1;
             qsort(vec.v, vec.n, vec.row_size, cmp_row_bytes);
         }
 
@@ -1131,59 +1306,68 @@ int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct 
         {
             size_t j = i + 1;
             while (j < vec.n &&
-                   group_key_equal(&vec.desc, VEC_ROW(vec, i), VEC_ROW(vec, j), st->group_col))
+                   group_key_equal(&desc, VEC_ROW(vec, i), VEC_ROW(vec, j), sst->group_col))
             {
                 j++;
             }
             agg_ctx_t c;
-            agg_ctx_init(&c, st, &vec.desc);
+            agg_ctx_init(&c, sst, &desc);
             for (size_t k = i; k < j; k++)
             {
                 row_view_t rv;
-                rv.desc = &vec.desc;
+                rv.desc = &desc;
                 rv.row = VEC_ROW(vec, k);
                 agg_accum_row(&rv, &c);
             }
-            if (agg_having_ok(&c, st))
+            if (agg_having_ok(&c, sst))
             {
                 group_rec_t *r = &groups[ngroups];
                 memset(r, 0, sizeof(*r));
-                if (agg_format_row(st, &c, &vec.desc, VEC_ROW(vec, i), r->csv, sizeof(r->csv)) != 0)
+                if (agg_format_row(sst, &c, &desc, VEC_ROW(vec, i), r->csv, sizeof(r->csv)) != 0)
                 {
                     free(groups);
                     free(vec.v);
                     return -2;
                 }
 
-                if (st->has_order && st->order_is_agg)
+                for (int oi = 0; oi < sst->norder; oi++)
                 {
-                    int mi = agg_find_metric(&c, st->order_agg_func, st->order_agg_col);
-                    const agg_acc_t *m = (mi >= 0) ? &c.a[mi] : NULL;
-                    int text_metric = m != NULL &&
-                                      (m->func == AGG_MIN || m->func == AGG_MAX) &&
-                                      !agg_col_is_int(&vec.desc, m->col);
-                    r->sort_str = text_metric;
-                    if (text_metric)
+                    const stmt_order_t *o = &sst->order[oi];
+                    group_sort_key_t *k = &r->keys[oi];
+                    if (o->order_is_agg)
                     {
-                        snprintf(r->str, sizeof(r->str), "%s",
-                                 m->func == AGG_MIN ? m->smin : m->smax);
+                        int mi = agg_find_metric(&c, o->order_agg_func, o->order_agg_col);
+                        const agg_acc_t *m = (mi >= 0) ? &c.a[mi] : NULL;
+                        int text_metric = m != NULL &&
+                                          (m->func == AGG_MIN || m->func == AGG_MAX) &&
+                                          m->kind == ROW_COL_TEXT;
+                        if (text_metric)
+                        {
+                            k->is_str = 1;
+                            snprintf(k->str, sizeof(k->str), "%s",
+                                     m->func == AGG_MIN ? m->smin : m->smax);
+                        }
+                        else if (m != NULL)
+                        {
+                            k->num = agg_metric_num(m, o->order_agg_func);
+                        }
                     }
-                    else if (m != NULL)
+                    else if (agg_col_is_int(&desc, o->col))
                     {
-                        r->num = agg_metric_num(m, m->func);
+                        k->num = (double)agg_int_field(&desc, VEC_ROW(vec, i), o->col);
                     }
-                }
-                else if (agg_col_is_int(&vec.desc, st->group_col))
-                {
-                    r->num = (double)agg_int_field(&vec.desc, VEC_ROW(vec, i), st->group_col);
-                }
-                else
-                {
-                    r->sort_str = 1;
-                    if (row_view_get_text(&vec.desc, VEC_ROW(vec, i), st->group_col,
-                                          r->str, sizeof(r->str)) != 0)
+                    else if (agg_col_is_num(&desc, o->col))
                     {
-                        r->str[0] = '\0';
+                        k->num = agg_dec_field(&desc, VEC_ROW(vec, i), o->col);
+                    }
+                    else
+                    {
+                        k->is_str = 1;
+                        if (row_view_get_text(&desc, VEC_ROW(vec, i), o->col,
+                                              k->str, sizeof(k->str)) != 0)
+                        {
+                            k->str[0] = '\0';
+                        }
                     }
                 }
                 ngroups++;
@@ -1191,22 +1375,17 @@ int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct 
             i = j;
         }
 
-        g_group_desc = st->has_order ? st->order_desc : 0;
-        g_group_sort_str = 0;
-        for (size_t i = 0; i < ngroups; i++)
+        g_group_norder = sst->has_order ? sst->norder : 0;
+        for (int i = 0; i < g_group_norder; i++)
         {
-            if (groups[i].sort_str)
-            {
-                g_group_sort_str = 1;
-                break;
-            }
+            g_group_desc[i] = sst->order[i].desc;
         }
-        if (ngroups > 1)
+        if (ngroups > 1 && g_group_norder > 0)
         {
             qsort(groups, ngroups, sizeof(groups[0]), cmp_group_rec);
         }
 
-        int limit = st->limit > 0 ? st->limit : 0;
+        int limit = sst->limit > 0 ? sst->limit : 0;
         for (size_t i = 0; i < ngroups; i++)
         {
             if (limit > 0 && emitted >= limit)
@@ -1227,16 +1406,16 @@ int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct 
     {
         /* 无 GROUP BY：整体一组；空集也输出一行（COUNT=0，其余 NULL），除非 HAVING 过滤 */
         agg_ctx_t c;
-        agg_ctx_init(&c, st, &vec.desc);
+        agg_ctx_init(&c, sst, &desc);
         for (size_t i = 0; i < vec.n; i++)
         {
             row_view_t rv;
-            rv.desc = &vec.desc;
+            rv.desc = &desc;
             rv.row = VEC_ROW(vec, i);
             agg_accum_row(&rv, &c);
         }
-        if (agg_having_ok(&c, st) &&
-            agg_format_row(st, &c, &vec.desc, vec.n > 0 ? VEC_ROW(vec, 0) : NULL,
+        if (agg_having_ok(&c, sst) &&
+            agg_format_row(sst, &c, &desc, vec.n > 0 ? VEC_ROW(vec, 0) : NULL,
                            line, sizeof(line)) == 0)
         {
             if (cb != NULL && cb(line, ctx) != 0)

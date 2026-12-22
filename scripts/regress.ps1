@@ -1442,12 +1442,12 @@ try {
     Assert-Case 'gt-point-miss' (Post-Json '/sql' $f) '未找到该 ID 的行'
     $f = Write-Case 'gt-explain.json' '{"sql":"EXPLAIN SELECT * FROM gt WHERE id = 2"}'
     Assert-Case 'gt-explain-uses-pk-index' (Post-Json '/sql' $f) 'INDEX point lookup on primary key (id = 2)'
-    $f = Write-Case 'gt-unsup-proj.json' '{"sql":"SELECT name FROM gt"}'
-    Assert-Case 'gt-unsupported-projection' (Post-Json '/sql' $f) '通用表暂不支持该查询形态'
-    $f = Write-Case 'gt-unsup-agg.json' '{"sql":"SELECT COUNT(*) FROM gt"}'
-    Assert-Case 'gt-unsupported-aggregate' (Post-Json '/sql' $f) '通用表暂不支持该查询形态'
-    $f = Write-Case 'gt-unsup-filter.json' '{"sql":"SELECT * FROM gt WHERE age > 20"}'
-    Assert-Case 'gt-unsupported-filter' (Post-Json '/sql' $f) '通用表暂不支持该查询形态'
+    $f = Write-Case 'gt-proj.json' '{"sql":"SELECT name FROM gt"}'
+    Assert-Case 'gt-projection-name' (Post-Json '/sql' $f) '"rows":["alice","bob",""]'
+    $f = Write-Case 'gt-agg.json' '{"sql":"SELECT COUNT(*) FROM gt"}'
+    Assert-Case 'gt-aggregate-count' (Post-Json '/sql' $f) '"rows":["3"]'
+    $f = Write-Case 'gt-filter.json' '{"sql":"SELECT * FROM gt WHERE age > 20"}'
+    Assert-Case 'gt-filter-age' (Post-Json '/sql' $f) '"rows":["2,bob,21,80.0"]'
     $f = Write-Case 'gt-unsup-update.json' '{"sql":"UPDATE gt SET name = ''zz'' WHERE id = 2"}'
     Assert-Case 'gt-update-not-supported-yet' (Post-Json '/sql' $f) '更新失败'
     $f = Write-Case 'gt-unsup-delete.json' '{"sql":"DELETE FROM gt WHERE id = 2"}'
@@ -1473,7 +1473,7 @@ try {
     Assert-Case 'gt-txn-commit' (Post-Json '/sql' $f) '已提交'
     $f = Write-Case 'gt-t2-q11.json' '{"sql":"SELECT * FROM gt WHERE id = 11"}'
     Assert-Case 'gt-txn-commit-keeps-row' (Post-Json '/sql' $f) '"rows":["11,keep,31,66.5"]'
-    # 主键列不在第一列：解析器把 id 映射成学生表列 0，执行器按列名落到真正的主键列
+    # 主键列不在第一列：执行期按列名解析到真正的主键列
     $f = Write-Case 'gt2-create.json' '{"sql":"CREATE TABLE gt2 (name varchar(8), id int, score decimal(3,0))"}'
     Assert-Case 'gt2-create' (Post-Json '/sql' $f) '已创建表 gt2（3 列'
     $f = Write-Case 'gt2-ins1.json' '{"sql":"INSERT INTO gt2 VALUES (''aa'', 2, 88)"}'
@@ -1536,6 +1536,183 @@ try {
     Assert-Case 'gt-drop' (Post-Json '/sql' $f) '已删除表 gt'
     $f = Write-Case 'gt-after-drop.json' '{"sql":"SELECT * FROM gt WHERE id = 1"}'
     Assert-Case 'gt-dropped-not-queryable' (Post-Json '/sql' $f) '"ok":0'
+
+    # (14) v7.0 第 3 步：解析器列名延迟到执行期按表 schema 解析，通用表列投影 / 任意列 WHERE/LIKE /
+    # 聚合 / GROUP BY / HAVING / 多列 ORDER BY / GraphQL 通用字段投影全部放开
+    $f = Write-Case 'q3-create.json' '{"sql":"CREATE TABLE q3 (id int, name varchar(12), age int, score decimal(5,1), major varchar(8))"}'
+    Assert-Case 'q3-create' (Post-Json '/sql' $f) '已创建表 q3'
+    $q3Rows = @(
+        '{"sql":"INSERT INTO q3 VALUES (1, ''alice'', 20, 90.5, ''m'')"}',
+        '{"sql":"INSERT INTO q3 VALUES (2, ''bob'', 21, 80.0, ''m'')"}',
+        '{"sql":"INSERT INTO q3 VALUES (3, ''carol'', 20, 75.5, ''g'')"}',
+        '{"sql":"INSERT INTO q3 VALUES (4, ''dave'', 22, NULL, ''g'')"}',
+        '{"sql":"INSERT INTO q3 VALUES (5, ''eve'', 21, 88.0, ''m'')"}'
+    )
+    $qi = 0
+    foreach ($body in $q3Rows) {
+        $qi++
+        $f = Write-Case ("q3-ins-$qi.json") $body
+        Assert-Case "q3-insert-$qi" (Post-Json '/sql' $f) '"ok":1'
+    }
+    # 列投影（含列顺序与 id 点查组合）
+    $f = Write-Case 'q3-proj.json' '{"sql":"SELECT name, age FROM q3 ORDER BY id"}'
+    $q3 = Post-Json '/sql' $f
+    Assert-Case 'q3-projection-columns' $q3 '"columns":["name","age"]'
+    Assert-Case 'q3-projection-rows' $q3 '"rows":["alice,20","bob,21","carol,20","dave,22","eve,21"]'
+    $f = Write-Case 'q3-proj-point.json' '{"sql":"SELECT score, id FROM q3 WHERE id = 1"}'
+    Assert-Case 'q3-projection-on-point-lookup' (Post-Json '/sql' $f) '"rows":["90.5,1"]'
+    $f = Write-Case 'q3-proj-null.json' '{"sql":"SELECT name, score FROM q3 WHERE id = 4"}'
+    Assert-Case 'q3-projection-null-field' (Post-Json '/sql' $f) '"rows":["dave,"]'
+    # 任意列 WHERE / LIKE（整型、文本、decimal 数值比较，NULL 不匹配）
+    $f = Write-Case 'q3-flt-age.json' '{"sql":"SELECT name FROM q3 WHERE age = 20 ORDER BY name DESC"}'
+    $q3 = Post-Json '/sql' $f
+    Assert-Case 'q3-filter-int-columns' $q3 '"columns":["name"]'
+    Assert-Case 'q3-filter-int-rows' $q3 '"rows":["carol","alice"]'
+    $f = Write-Case 'q3-flt-score-ge.json' '{"sql":"SELECT id FROM q3 WHERE score >= 80 ORDER BY id"}'
+    Assert-Case 'q3-filter-decimal-ge' (Post-Json '/sql' $f) '"rows":["1","2","5"]'
+    $f = Write-Case 'q3-flt-score-gt9.json' '{"sql":"SELECT id FROM q3 WHERE score > 9 ORDER BY id"}'
+    Assert-Case 'q3-filter-decimal-numeric-not-lex' (Post-Json '/sql' $f) '"rows":["1","2","3","5"]'
+    $f = Write-Case 'q3-flt-like-prefix.json' '{"sql":"SELECT id FROM q3 WHERE name LIKE ''a%''"}'
+    Assert-Case 'q3-filter-like-prefix' (Post-Json '/sql' $f) '"rows":["1"]'
+    $f = Write-Case 'q3-flt-like-under.json' '{"sql":"SELECT id FROM q3 WHERE name LIKE ''_ob''"}'
+    Assert-Case 'q3-filter-like-underscore' (Post-Json '/sql' $f) '"rows":["2"]'
+    $f = Write-Case 'q3-flt-text-gt.json' '{"sql":"SELECT id FROM q3 WHERE name > ''c'' ORDER BY id"}'
+    Assert-Case 'q3-filter-text-gt' (Post-Json '/sql' $f) '"rows":["3","4","5"]'
+    $f = Write-Case 'q3-flt-null.json' '{"sql":"SELECT COUNT(*) FROM q3 WHERE score > 0"}'
+    Assert-Case 'q3-filter-null-excluded' (Post-Json '/sql' $f) '"rows":["4"]'
+    $f = Write-Case 'q3-flt-and-like.json' '{"sql":"SELECT id FROM q3 WHERE age >= 20 AND name LIKE ''%e'' ORDER BY id"}'
+    Assert-Case 'q3-filter-and-like' (Post-Json '/sql' $f) '"rows":["1","4","5"]'
+    $f = Write-Case 'q3-flt-or.json' '{"sql":"SELECT id FROM q3 WHERE age = 22 OR name = ''bob'' ORDER BY id"}'
+    Assert-Case 'q3-filter-or' (Post-Json '/sql' $f) '"rows":["2","4"]'
+    $f = Write-Case 'q3-flt-range-and.json' '{"sql":"SELECT id FROM q3 WHERE id BETWEEN 1 AND 3 AND age = 20 ORDER BY id"}'
+    Assert-Case 'q3-filter-range-and' (Post-Json '/sql' $f) '"rows":["1","3"]'
+    # 延迟解析的类型校验
+    $f = Write-Case 'q3-bad-where.json' '{"sql":"SELECT id FROM q3 WHERE bogus = 1"}'
+    Assert-Case 'q3-where-unknown-column' (Post-Json '/sql' $f) '未知列 bogus'
+    $f = Write-Case 'q3-bad-and.json' '{"sql":"SELECT id FROM q3 WHERE age = 20 AND bogus = 1"}'
+    Assert-Case 'q3-and-unknown-column' (Post-Json '/sql' $f) '未知列 bogus'
+    $f = Write-Case 'q3-like-int.json' '{"sql":"SELECT id FROM q3 WHERE age LIKE ''2%''"}'
+    Assert-Case 'q3-like-on-int-rejected' (Post-Json '/sql' $f) 'LIKE 只支持文本列'
+    $f = Write-Case 'q3-like-dec.json' '{"sql":"SELECT id FROM q3 WHERE score LIKE ''9%''"}'
+    Assert-Case 'q3-like-on-decimal-rejected' (Post-Json '/sql' $f) 'LIKE 只支持文本列'
+    $f = Write-Case 'q3-int-str.json' '{"sql":"SELECT id FROM q3 WHERE age = ''20''"}'
+    Assert-Case 'q3-int-needs-numeric-literal' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'q3-sum-text.json' '{"sql":"SELECT SUM(name) FROM q3"}'
+    Assert-Case 'q3-sum-text-rejected' (Post-Json '/sql' $f) 'SUM/AVG 只支持数值列'
+    $f = Write-Case 'q3-bad-proj.json' '{"sql":"SELECT bogus FROM q3"}'
+    Assert-Case 'q3-projection-unknown-column' (Post-Json '/sql' $f) '未知列 bogus'
+    # 多列 ORDER BY（每列独立 ASC/DESC）
+    $f = Write-Case 'q3-ord-multi.json' '{"sql":"SELECT id, age, score FROM q3 WHERE score > 0 ORDER BY age DESC, score ASC"}'
+    Assert-Case 'q3-order-multi-mixed' (Post-Json '/sql' $f) '"rows":["2,21,80.0","5,21,88.0","3,20,75.5","1,20,90.5"]'
+    $f = Write-Case 'q3-ord-multi3.json' '{"sql":"SELECT id, major, age FROM q3 ORDER BY major ASC, age DESC, id ASC"}'
+    Assert-Case 'q3-order-three-columns' (Post-Json '/sql' $f) '"rows":["4,g,22","3,g,20","2,m,21","5,m,21","1,m,20"]'
+    $f = Write-Case 'q3-ord-range.json' '{"sql":"SELECT id FROM q3 WHERE id BETWEEN 1 AND 4 ORDER BY age ASC, id DESC"}'
+    Assert-Case 'q3-order-on-range-scan' (Post-Json '/sql' $f) '"rows":["3","1","2","4"]'
+    $f = Write-Case 'q3-ord-bad.json' '{"sql":"SELECT id FROM q3 ORDER BY age ASC, bogus DESC"}'
+    Assert-Case 'q3-order-unknown-second-column' (Post-Json '/sql' $f) '未知列 bogus'
+    $f = Write-Case 'q3-ord-explain.json' '{"sql":"EXPLAIN SELECT id FROM q3 ORDER BY age DESC, name ASC"}'
+    Assert-Case 'q3-order-multi-explain' (Post-Json '/sql' $f) 'ORDER BY age DESC, name ASC'
+    # 聚合（NULL 不参与 COUNT(col)/SUM/AVG/MIN/MAX；decimal 按数值聚合）
+    $f = Write-Case 'q3-agg.json' '{"sql":"SELECT COUNT(*), COUNT(score), AVG(age), SUM(score), MIN(score), MAX(score) FROM q3"}'
+    $q3 = Post-Json '/sql' $f
+    Assert-Case 'q3-agg-columns' $q3 '"columns":["COUNT(*)","COUNT(score)","AVG(age)","SUM(score)","MIN(score)","MAX(score)"]'
+    Assert-Case 'q3-agg-values' $q3 '"rows":["5,4,20.80,334.00,75.5,90.5"]'
+    $f = Write-Case 'q3-agg-text.json' '{"sql":"SELECT MIN(name), MAX(name) FROM q3"}'
+    Assert-Case 'q3-agg-minmax-text' (Post-Json '/sql' $f) '"rows":["alice,eve"]'
+    $f = Write-Case 'q3-agg-empty.json' '{"sql":"SELECT COUNT(*), SUM(score), AVG(score) FROM q3 WHERE name LIKE ''z%''"}'
+    Assert-Case 'q3-agg-empty-set' (Post-Json '/sql' $f) '"rows":["0,,"]'
+    $f = Write-Case 'q3-agg-having-text.json' '{"sql":"SELECT MIN(name), MAX(name) FROM q3 HAVING MAX(name) > ''c''"}'
+    Assert-Case 'q3-agg-having-text' (Post-Json '/sql' $f) '"rows":["alice,eve"]'
+    # GROUP BY / HAVING（通用表）
+    $f = Write-Case 'q3-grp-count.json' '{"sql":"SELECT age, COUNT(*) FROM q3 GROUP BY age ORDER BY age"}'
+    $q3 = Post-Json '/sql' $f
+    Assert-Case 'q3-group-columns' $q3 '"columns":["age","COUNT(*)"]'
+    Assert-Case 'q3-group-count' $q3 '"rows":["20,2","21,2","22,1"]'
+    $f = Write-Case 'q3-grp-avg.json' '{"sql":"SELECT major, COUNT(*), AVG(score) FROM q3 GROUP BY major ORDER BY major"}'
+    Assert-Case 'q3-group-avg-decimal-null' (Post-Json '/sql' $f) '"rows":["g,2,75.50","m,3,86.17"]'
+    $f = Write-Case 'q3-grp-sum.json' '{"sql":"SELECT major, SUM(score) FROM q3 GROUP BY major ORDER BY major"}'
+    Assert-Case 'q3-group-sum-decimal' (Post-Json '/sql' $f) '"rows":["g,75.50","m,258.50"]'
+    $f = Write-Case 'q3-grp-having-count.json' '{"sql":"SELECT age, COUNT(*) FROM q3 GROUP BY age HAVING COUNT(*) >= 2 ORDER BY age DESC"}'
+    Assert-Case 'q3-group-having-count' (Post-Json '/sql' $f) '"rows":["21,2","20,2"]'
+    $f = Write-Case 'q3-grp-having-avg.json' '{"sql":"SELECT major, COUNT(*) FROM q3 GROUP BY major HAVING AVG(score) > 80"}'
+    Assert-Case 'q3-group-having-avg-decimal' (Post-Json '/sql' $f) '"rows":["m,3"]'
+    $f = Write-Case 'q3-grp-where.json' '{"sql":"SELECT major, COUNT(*) FROM q3 WHERE age = 20 GROUP BY major ORDER BY major"}'
+    Assert-Case 'q3-group-where-filter' (Post-Json '/sql' $f) '"rows":["g,1","m,1"]'
+    $f = Write-Case 'q3-grp-order-multi.json' '{"sql":"SELECT age, COUNT(*), AVG(score) FROM q3 GROUP BY age ORDER BY COUNT(*) DESC, age ASC"}'
+    Assert-Case 'q3-group-order-multi' (Post-Json '/sql' $f) '"rows":["20,2,83.00","21,2,84.00","22,1,"]'
+    $f = Write-Case 'q3-grp-order-sum.json' '{"sql":"SELECT major, COUNT(*), SUM(score) FROM q3 GROUP BY major ORDER BY SUM(score) DESC, major ASC"}'
+    Assert-Case 'q3-group-order-agg-decimal' (Post-Json '/sql' $f) '"rows":["m,3,258.50","g,2,75.50"]'
+    $f = Write-Case 'q3-grp-order-mixed.json' '{"sql":"SELECT age, COUNT(*) FROM q3 GROUP BY age ORDER BY COUNT(*) DESC, age DESC"}'
+    Assert-Case 'q3-group-order-two-keys-desc' (Post-Json '/sql' $f) '"rows":["21,2","20,2","22,1"]'
+    $f = Write-Case 'q3-grp-order-limit.json' '{"sql":"SELECT major, COUNT(*) FROM q3 GROUP BY major ORDER BY COUNT(*) DESC LIMIT 1"}'
+    Assert-Case 'q3-group-order-before-limit' (Post-Json '/sql' $f) '"rows":["m,3"]'
+    $f = Write-Case 'q3-having-nogroup.json' '{"sql":"SELECT AVG(score) FROM q3 HAVING AVG(score) > 80"}'
+    Assert-Case 'q3-having-no-group-decimal' (Post-Json '/sql' $f) '"rows":["83.50"]'
+    $f = Write-Case 'q3-grp-badcol.json' '{"sql":"SELECT name, COUNT(*) FROM q3 GROUP BY age"}'
+    Assert-Case 'q3-group-non-key-column-rejected' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'q3-grp-badorder.json' '{"sql":"SELECT age, COUNT(*) FROM q3 GROUP BY age ORDER BY SUM(age)"}'
+    Assert-Case 'q3-group-order-unselected-agg-rejected' (Post-Json '/sql' $f) '"ok":0'
+    $f = Write-Case 'q3-distinct-order.json' '{"sql":"SELECT DISTINCT age FROM q3 ORDER BY age DESC LIMIT 2"}'
+    Assert-Case 'q3-distinct-order-limit' (Post-Json '/sql' $f) '"rows":["22","21"]'
+    # EXPLAIN 通用表（延迟解析后的列名/类型）
+    $f = Write-Case 'q3-exp-filter.json' '{"sql":"EXPLAIN SELECT name FROM q3 WHERE age >= 20 ORDER BY age DESC, name ASC"}'
+    $q3 = Post-Json '/sql' $f
+    Assert-Case 'q3-explain-filter' $q3 'SCAN filter on age >= 20'
+    Assert-Case 'q3-explain-project' $q3 'PROJECT name'
+    Assert-Case 'q3-explain-order-multi' $q3 'ORDER BY age DESC, name ASC'
+    $f = Write-Case 'q3-exp-group.json' '{"sql":"EXPLAIN SELECT age, COUNT(*) FROM q3 GROUP BY age HAVING COUNT(*) > 1 ORDER BY COUNT(*) DESC, age ASC"}'
+    $q3 = Post-Json '/sql' $f
+    Assert-Case 'q3-explain-group' $q3 'GROUP BY age'
+    Assert-Case 'q3-explain-having' $q3 'HAVING COUNT(*) > 1'
+    Assert-Case 'q3-explain-group-order' $q3 'ORDER BY COUNT(*) DESC, age ASC'
+    $f = Write-Case 'q3-exp-decimal.json' '{"sql":"EXPLAIN SELECT id FROM q3 WHERE score > 80"}'
+    Assert-Case 'q3-explain-decimal-filter' (Post-Json '/sql' $f) 'SCAN filter on score > 80'
+    # 列名/列下标上限 11 -> 16：16 列通用表投影/过滤/聚合/GraphQL
+    $f = Write-Case 'wide-create.json' '{"sql":"CREATE TABLE wide (c1 int, c2 int, c3 int, c4 int, c5 int, c6 int, c7 int, c8 int, c9 int, c10 int, c11 int, c12 int, c13 int, c14 int, c15 int, c16 varchar(4))"}'
+    Assert-Case 'wide-create-16-columns' (Post-Json '/sql' $f) '已创建表 wide（16 列'
+    $f = Write-Case 'wide-ins.json' '{"sql":"INSERT INTO wide VALUES (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,''x'')"}'
+    Assert-Case 'wide-insert-16-values' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'wide-proj.json' '{"sql":"SELECT c16, c15, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14 FROM wide ORDER BY c15 DESC, c1 ASC"}'
+    $q3 = Post-Json '/sql' $f
+    Assert-Case 'wide-projection-16-columns' $q3 '"columns":["c16","c15","c1","c2","c3","c4","c5","c6","c7","c8","c9","c10","c11","c12","c13","c14"]'
+    Assert-Case 'wide-projection-16-values' $q3 '"rows":["x,15,1,2,3,4,5,6,7,8,9,10,11,12,13,14"]'
+    $f = Write-Case 'wide-filter.json' '{"sql":"SELECT c16 FROM wide WHERE c16 = ''x''"}'
+    Assert-Case 'wide-filter-last-column' (Post-Json '/sql' $f) '"rows":["x"]'
+    $f = Write-Case 'wide-agg.json' '{"sql":"SELECT COUNT(*), SUM(c15), MAX(c14) FROM wide"}'
+    Assert-Case 'wide-aggregate-high-column' (Post-Json '/sql' $f) '"rows":["1,15,14"]'
+    # 无主键通用表也能列投影/过滤
+    $f = Write-Case 'gt-nopk-proj.json' '{"sql":"SELECT name, age FROM gt_nopk WHERE age = 1"}'
+    Assert-Case 'gt-nopk-projection-filter' (Post-Json '/sql' $f) '"rows":["x,1"]'
+    $f = Write-Case 'gt-nopk-like.json' '{"sql":"SELECT name FROM gt_nopk WHERE name LIKE ''x%''"}'
+    Assert-Case 'gt-nopk-like' (Post-Json '/sql' $f) '"rows":["x"]'
+    # GraphQL 通用表字段投影（解析期只收字段名，执行期按表 schema 校验并投影）
+    $f = Write-Case 'gql-q3-all.json' '{"query":"{ q3 { id name score } }"}'
+    $gq = Post-Json '/graphql' $f
+    Assert-Case 'gql-generic-projection' $gq '"name":"alice"'
+    Assert-Case 'gql-generic-decimal-string' $gq '"score":"90.5"'
+    Assert-Case 'gql-generic-null-field' $gq '"score":null'
+    $f = Write-Case 'gql-q3-id.json' '{"query":"{ q3(id: 3) { name score } }"}'
+    Assert-Case 'gql-generic-point-projection' (Post-Json '/graphql' $f) '"name":"carol"'
+    $f = Write-Case 'gql-q3-range.json' '{"query":"{ q3(minId: 4, maxId: 5) { id name } }"}'
+    $gq = Post-Json '/graphql' $f
+    Assert-Case 'gql-generic-range-first' $gq '"name":"dave"'
+    Assert-Case 'gql-generic-range-last' $gq '"name":"eve"'
+    $f = Write-Case 'gql-q3-first.json' '{"query":"{ q3(first: 2) { name age } }"}'
+    Assert-Case 'gql-generic-first-limit' (Post-Json '/graphql' $f) '"age":21'
+    $f = Write-Case 'gql-q3-typename.json' '{"query":"{ q3 { __typename id } }"}'
+    Assert-Case 'gql-generic-typename' (Post-Json '/graphql' $f) '"__typename":"Row"'
+    $f = Write-Case 'gql-wide16.json' '{"query":"{ wide { c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 } }"}'
+    $gq = Post-Json '/graphql' $f
+    Assert-Case 'gql-wide-16-fields-first' $gq '"c1":1'
+    Assert-Case 'gql-wide-16-fields-last' $gq '"c16":"x"'
+    $f = Write-Case 'gql-q3-badfield.json' '{"query":"{ q3 { id bogus } }"}'
+    Assert-Case 'gql-generic-unknown-field' (Post-Json '/graphql' $f) '未知字段 bogus'
+    $f = Write-Case 'gql-students-badfield.json' '{"query":"{ students { id bogus } }"}'
+    Assert-Case 'gql-student-unknown-field-deferred' (Post-Json '/graphql' $f) '未知字段 bogus'
+    $f = Write-Case 'q3-drop.json' '{"sql":"DROP TABLE q3"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'wide-drop.json' '{"sql":"DROP TABLE wide"}'
+    Post-Json '/sql' $f | Out-Null
 
     Write-Host ""
     Write-Host "REGRESS PASS ($passed cases)"

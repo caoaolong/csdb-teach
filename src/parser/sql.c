@@ -276,7 +276,7 @@ static int parse_limit_tail(lexer_t *lx, int *limit)
     return 0;
 }
 
-/* AND/OR 第二谓词（当前须为连接词关键字） */
+/* AND/OR 第二谓词：v7.0 第3步起只存列名与原始值，列类型/下标由执行期 stmt_resolve 解析 */
 static int parse_pred2(lexer_t *lx, stmt_t *out)
 {
     int is_or = kw_is(lx->text, "or");
@@ -286,12 +286,7 @@ static int parse_pred2(lexer_t *lx, stmt_t *out)
         fprintf(stderr, "SQL 错误：AND/OR 后需要列名\n");
         return 1;
     }
-    int idx = stmt_col_index(lx->text);
-    if (idx < 0)
-    {
-        fprintf(stderr, "SQL 错误：AND/OR 未知列 %s\n", lx->text);
-        return 1;
-    }
+    snprintf(out->pred2.col_name, sizeof(out->pred2.col_name), "%.31s", lx->text);
     lex_next(lx);
     filter_op_t op;
     if (lx->kind == T_EQ)
@@ -312,40 +307,86 @@ static int parse_pred2(lexer_t *lx, stmt_t *out)
         return 1;
     }
     lex_next(lx);
-    if (op == FILT_LIKE && stmt_col_is_int(idx))
+    if (lx->kind != T_NUM && lx->kind != T_STR && lx->kind != T_IDENT)
     {
-        fprintf(stderr, "SQL 错误：LIKE 只支持文本列\n");
+        fprintf(stderr, "SQL 错误：AND/OR 后需要值\n");
         return 1;
     }
     out->has_pred2 = 1;
     out->or_flag = is_or;
-    out->pred2.col = idx;
+    out->pred2.col = -1;
     out->pred2.op = op;
     out->pred2.ival = 0;
-    out->pred2.sval[0] = '\0';
-    if (stmt_col_is_int(idx))
+    out->pred2.val_num = (lx->kind == T_NUM) ? 1 : 0;
+    snprintf(out->pred2.sval, sizeof(out->pred2.sval), "%.255s", lx->text);
+    lex_next(lx);
+    return 0;
+}
+
+/* 单个 ORDER BY 项：聚合表达式或列名，只存名字；尾随 ASC/DESC 写入 desc */
+static int parse_order_item(lexer_t *lx, stmt_order_t *o)
+{
+    memset(o, 0, sizeof(*o));
+    o->col = -1;
+    o->order_agg_col = -1;
+    agg_func_t oaf = agg_keyword(lx->text);
+    if (oaf != AGG_NONE)
     {
-        int64_t v = 0;
-        if (parse_num_val(lx, &v) != 0)
+        /* ORDER BY COUNT(*) / AVG(score) ...（分组聚合排序） */
+        lex_next(lx); /* 函数名 */
+        if (lx->kind != T_LPAREN)
         {
+            fprintf(stderr, "SQL 错误：ORDER BY 聚合后需要 (\n");
             return 1;
         }
-        out->pred2.ival = v;
+        lex_next(lx);
+        if (oaf == AGG_COUNT && lx->kind == T_STAR)
+        {
+            lex_next(lx);
+        }
+        else
+        {
+            if (lx->kind != T_IDENT)
+            {
+                fprintf(stderr, "SQL 错误：ORDER BY 聚合需要列参数\n");
+                return 1;
+            }
+            snprintf(o->agg_col_name, sizeof(o->agg_col_name), "%.31s", lx->text);
+            lex_next(lx);
+        }
+        if (lx->kind != T_RPAREN)
+        {
+            fprintf(stderr, "SQL 错误：ORDER BY 聚合缺少 )\n");
+            return 1;
+        }
+        lex_next(lx);
+        o->order_is_agg = 1;
+        o->order_agg_func = (int)oaf;
     }
     else
     {
-        if (lx->kind != T_NUM && lx->kind != T_STR && lx->kind != T_IDENT)
+        if (lx->kind != T_IDENT)
         {
-            fprintf(stderr, "SQL 错误：AND/OR 后需要值\n");
+            fprintf(stderr, "SQL 错误：ORDER BY 后需要列名或聚合函数\n");
             return 1;
         }
-        snprintf(out->pred2.sval, sizeof(out->pred2.sval), "%.255s", lx->text);
+        snprintf(o->col_name, sizeof(o->col_name), "%.31s", lx->text);
+        lex_next(lx);
+    }
+    o->desc = 0;
+    if (lx->kind == T_IDENT && kw_is(lx->text, "desc"))
+    {
+        o->desc = 1;
+        lex_next(lx);
+    }
+    else if (lx->kind == T_IDENT && kw_is(lx->text, "asc"))
+    {
         lex_next(lx);
     }
     return 0;
 }
 
-/* 可选 ORDER BY 尾（无则不动 out） */
+/* 可选 ORDER BY 尾（多列，无则不动 out） */
 static int parse_order_tail(lexer_t *lx, stmt_t *out)
 {
     if (lx->kind != T_IDENT || !kw_is(lx->text, "order"))
@@ -359,78 +400,36 @@ static int parse_order_tail(lexer_t *lx, stmt_t *out)
         return 1;
     }
     lex_next(lx);
-    if (lx->kind != T_IDENT)
+    int n = 0;
+    for (;;)
     {
-        fprintf(stderr, "SQL 错误：ORDER BY 后需要列名或聚合函数\n");
-        return 1;
+        if (lx->kind != T_IDENT)
+        {
+            fprintf(stderr, "SQL 错误：ORDER BY 后需要列名或聚合函数\n");
+            return 1;
+        }
+        if (n >= STMT_MAX_ORDER)
+        {
+            fprintf(stderr, "SQL 错误：ORDER BY 最多 %d 列\n", STMT_MAX_ORDER);
+            return 1;
+        }
+        if (parse_order_item(lx, &out->order[n]) != 0)
+        {
+            return 1;
+        }
+        n++;
+        if (lx->kind != T_COMMA)
+        {
+            break;
+        }
+        lex_next(lx);
     }
-    agg_func_t oaf = agg_keyword(lx->text);
     out->has_order = 1;
-    if (oaf != AGG_NONE)
-    {
-        /* ORDER BY COUNT(*) / AVG(score) ...（分组聚合排序） */
-        lex_next(lx); /* 函数名 */
-        if (lx->kind != T_LPAREN)
-        {
-            fprintf(stderr, "SQL 错误：ORDER BY 聚合后需要 (\n");
-            return 1;
-        }
-        lex_next(lx);
-        int ocol = -1;
-        if (oaf == AGG_COUNT && lx->kind == T_STAR)
-        {
-            lex_next(lx);
-        }
-        else
-        {
-            if (lx->kind != T_IDENT)
-            {
-                fprintf(stderr, "SQL 错误：ORDER BY 聚合需要列参数\n");
-                return 1;
-            }
-            ocol = stmt_col_index(lx->text);
-            if (ocol < 0)
-            {
-                fprintf(stderr, "SQL 错误：ORDER BY 未知列 %s\n", lx->text);
-                return 1;
-            }
-            lex_next(lx);
-        }
-        if (lx->kind != T_RPAREN)
-        {
-            fprintf(stderr, "SQL 错误：ORDER BY 聚合缺少 )\n");
-            return 1;
-        }
-        lex_next(lx);
-        out->order_is_agg = 1;
-        out->order_agg_func = (int)oaf;
-        out->order_agg_col = ocol;
-    }
-    else
-    {
-        int idx = stmt_col_index(lx->text);
-        if (idx < 0)
-        {
-            fprintf(stderr, "SQL 错误：ORDER BY 未知列 %s\n", lx->text);
-            return 1;
-        }
-        lex_next(lx);
-        out->order_col = idx;
-    }
-    out->order_desc = 0;
-    if (lx->kind == T_IDENT && kw_is(lx->text, "desc"))
-    {
-        out->order_desc = 1;
-        lex_next(lx);
-    }
-    else if (lx->kind == T_IDENT && kw_is(lx->text, "asc"))
-    {
-        lex_next(lx);
-    }
+    out->norder = n;
     return 0;
 }
 
-/* HAVING <聚合> <比较符> <值>（GROUP BY 之后，ORDER BY 之前） */
+/* HAVING <聚合> <比较符> <值>（GROUP BY 之后，ORDER BY 之前）；列名/阈值类型推迟到执行期解析 */
 static int parse_having(lexer_t *lx, stmt_t *out)
 {
     if (lx->kind != T_IDENT || !kw_is(lx->text, "having"))
@@ -456,7 +455,8 @@ static int parse_having(lexer_t *lx, stmt_t *out)
         return 1;
     }
     lex_next(lx);
-    int col = -1;
+    char colname[GEN_NAME_LEN];
+    colname[0] = '\0';
     if (af == AGG_COUNT && lx->kind == T_STAR)
     {
         lex_next(lx);
@@ -468,17 +468,7 @@ static int parse_having(lexer_t *lx, stmt_t *out)
             fprintf(stderr, "SQL 错误：HAVING 聚合需要列参数（COUNT 可用 *）\n");
             return 1;
         }
-        col = stmt_col_index(lx->text);
-        if (col < 0)
-        {
-            fprintf(stderr, "SQL 错误：HAVING 未知列 %s\n", lx->text);
-            return 1;
-        }
-        if ((af == AGG_SUM || af == AGG_AVG) && !stmt_col_is_int(col))
-        {
-            fprintf(stderr, "SQL 错误：SUM/AVG 只支持数值列\n");
-            return 1;
-        }
+        snprintf(colname, sizeof(colname), "%.31s", lx->text);
         lex_next(lx);
     }
     if (lx->kind != T_RPAREN)
@@ -505,37 +495,22 @@ static int parse_having(lexer_t *lx, stmt_t *out)
         return 1;
     }
     lex_next(lx);
+    if (lx->kind != T_NUM && lx->kind != T_STR && lx->kind != T_IDENT)
+    {
+        fprintf(stderr, "SQL 错误：HAVING 阈值非法\n");
+        return 1;
+    }
 
     stmt_having_t *h = &out->having;
     memset(h, 0, sizeof(*h));
     h->active = 1;
     h->func = (int)af;
-    h->col = col;
+    snprintf(h->col_name, sizeof(h->col_name), "%s", colname);
+    h->col = -1;
     h->op = op;
-
-    int text_agg = (af == AGG_MIN || af == AGG_MAX) && col >= 0 &&
-                   !stmt_col_is_int(col);
-    if (text_agg)
-    {
-        if (lx->kind != T_STR && lx->kind != T_IDENT)
-        {
-            fprintf(stderr, "SQL 错误：HAVING 文本聚合需要字符串值\n");
-            return 1;
-        }
-        h->text_val = 1;
-        snprintf(h->sval, sizeof(h->sval), "%.255s", lx->text);
-        lex_next(lx);
-    }
-    else
-    {
-        if (lx->kind != T_NUM)
-        {
-            fprintf(stderr, "SQL 错误：HAVING 阈值须为数字\n");
-            return 1;
-        }
-        h->dval = strtod(lx->text, NULL);
-        lex_next(lx);
-    }
+    h->raw_is_num = (lx->kind == T_NUM) ? 1 : 0;
+    snprintf(h->raw_val, sizeof(h->raw_val), "%.255s", lx->text);
+    lex_next(lx);
     return 0;
 }
 
@@ -556,12 +531,7 @@ static int parse_group_having_tail(lexer_t *lx, stmt_t *out)
             fprintf(stderr, "SQL 错误：GROUP BY 后需要列名\n");
             return 1;
         }
-        int gc = stmt_col_index(lx->text);
-        if (gc < 0)
-        {
-            fprintf(stderr, "SQL 错误：GROUP BY 未知列 %s\n", lx->text);
-            return 1;
-        }
+        snprintf(out->group_col_name, sizeof(out->group_col_name), "%.31s", lx->text);
         lex_next(lx);
         if (lx->kind == T_COMMA)
         {
@@ -569,7 +539,7 @@ static int parse_group_having_tail(lexer_t *lx, stmt_t *out)
             return 1;
         }
         out->has_group = 1;
-        out->group_col = gc;
+        out->group_col = -1;
     }
     if (parse_having(lx, out) != 0)
     {
@@ -583,7 +553,8 @@ static int parse_select(sql_parser_t *parser)
     lexer_t *lx = &parser->lexer;
     stmt_t *out = parser->stmt;
 
-    /* SELECT [DISTINCT] (*|列清单|聚合清单) FROM students ... */
+    /* SELECT [DISTINCT] (*|列清单|聚合清单) FROM <表> ...
+     * v7.0 第3步：列名只记名字，不在解析期映射学生表下标 */
     lex_next(lx);
     int distinct = 0;
     if (lx->kind == T_IDENT && kw_is(lx->text, "distinct"))
@@ -591,13 +562,14 @@ static int parse_select(sql_parser_t *parser)
         distinct = 1;
         lex_next(lx);
     }
-    int proj[11];
+    char projname[STMT_MAX_COLS][GEN_NAME_LEN];
     int nproj = 0;
-    int agg_fn[11];
-    int agg_arg[11];
+    int agg_fn[STMT_MAX_COLS];
+    char agg_argname[STMT_MAX_COLS][GEN_NAME_LEN];
     int nagg = 0;
-    int item_agg[11];
-    int item_ref[11];
+    int item_agg[STMT_MAX_COLS];
+    int item_ref[STMT_MAX_COLS];
+    char item_col[STMT_MAX_COLS][GEN_NAME_LEN];
     int nsel = 0;
     int list_has_agg = 0;
     int list_has_col = 0;
@@ -615,6 +587,11 @@ static int parse_select(sql_parser_t *parser)
                 fprintf(stderr, "SQL 错误：SELECT 后需要 *、列名或聚合函数\n");
                 return 1;
             }
+            if (nsel >= STMT_MAX_COLS)
+            {
+                fprintf(stderr, "SQL 错误：SELECT 列表最多 %d 项\n", STMT_MAX_COLS);
+                return 1;
+            }
             agg_func_t af = agg_keyword(lx->text);
             if (af != AGG_NONE)
             {
@@ -627,7 +604,8 @@ static int parse_select(sql_parser_t *parser)
                     return 1;
                 }
                 lex_next(lx); /* ( */
-                int col = -1;
+                char argname[GEN_NAME_LEN];
+                argname[0] = '\0';
                 if (af == AGG_COUNT && lx->kind == T_STAR)
                 {
                     lex_next(lx);
@@ -640,17 +618,7 @@ static int parse_select(sql_parser_t *parser)
                                 af == AGG_COUNT ? "COUNT" : "该聚合函数");
                         return 1;
                     }
-                    col = stmt_col_index(lx->text);
-                    if (col < 0)
-                    {
-                        fprintf(stderr, "SQL 错误：未知列 %s\n", lx->text);
-                        return 1;
-                    }
-                    if ((af == AGG_SUM || af == AGG_AVG) && !stmt_col_is_int(col))
-                    {
-                        fprintf(stderr, "SQL 错误：SUM/AVG 只支持数值列\n");
-                        return 1;
-                    }
+                    snprintf(argname, sizeof(argname), "%.31s", lx->text);
                     lex_next(lx);
                 }
                 if (lx->kind != T_RPAREN)
@@ -659,47 +627,40 @@ static int parse_select(sql_parser_t *parser)
                     return 1;
                 }
                 lex_next(lx); /* ) */
-                if (nagg < 11)
+                if (nagg < STMT_MAX_COLS)
                 {
                     agg_fn[nagg] = (int)af;
-                    agg_arg[nagg] = col;
-                    if (nsel < 11)
-                    {
-                        item_agg[nsel] = 1;
-                        item_ref[nsel] = nagg;
-                        nsel++;
-                    }
+                    snprintf(agg_argname[nagg], sizeof(agg_argname[nagg]), "%s", argname);
+                    item_agg[nsel] = 1;
+                    item_ref[nsel] = nagg;
+                    item_col[nsel][0] = '\0';
+                    nsel++;
                     nagg++;
                 }
                 list_has_agg = 1;
             }
             else
             {
-                int idx = stmt_col_index(lx->text);
-                if (idx < 0)
-                {
-                    fprintf(stderr, "SQL 错误：未知列 %s\n", lx->text);
-                    return 1;
-                }
+                char cname[GEN_NAME_LEN];
+                snprintf(cname, sizeof(cname), "%.31s", lx->text);
                 int dup = 0;
                 for (int i = 0; i < nproj; i++)
                 {
-                    if (proj[i] == idx)
+                    if (strcmp(projname[i], cname) == 0)
                     {
                         dup = 1;
                         break;
                     }
                 }
-                if (!dup && nproj < 11)
+                if (!dup && nproj < STMT_MAX_COLS)
                 {
-                    proj[nproj++] = idx;
+                    snprintf(projname[nproj], sizeof(projname[nproj]), "%s", cname);
+                    nproj++;
                 }
-                if (nsel < 11)
-                {
-                    item_agg[nsel] = 0;
-                    item_ref[nsel] = idx;
-                    nsel++;
-                }
+                item_agg[nsel] = 0;
+                item_ref[nsel] = -1;
+                snprintf(item_col[nsel], sizeof(item_col[nsel]), "%s", cname);
+                nsel++;
                 lex_next(lx);
                 list_has_col = 1;
             }
@@ -751,13 +712,14 @@ static int parse_select(sql_parser_t *parser)
     lex_next(lx);
     if (lx->kind != T_IDENT || !kw_is(lx->text, "id"))
     {
-        /* 非 id 列：走扫描过滤（BETWEEN 不支持） */
-        int fidx = (lx->kind == T_IDENT) ? stmt_col_index(lx->text) : -1;
-        if (fidx < 0)
+        /* 非 id 列：走扫描过滤（BETWEEN 不支持）；v7.0 第3步只记列名，执行期再解析 */
+        if (lx->kind != T_IDENT)
         {
-            fprintf(stderr, "SQL 错误：WHERE 未知列 %s\n", lx->text);
+            fprintf(stderr, "SQL 错误：WHERE 后需要列名\n");
             return 1;
         }
+        char fcolname[GEN_NAME_LEN];
+        snprintf(fcolname, sizeof(fcolname), "%.31s", lx->text);
         lex_next(lx);
         filter_op_t fop;
         if (lx->kind == T_EQ)
@@ -778,9 +740,9 @@ static int parse_select(sql_parser_t *parser)
             return 1;
         }
         lex_next(lx);
-        if (fop == FILT_LIKE && stmt_col_is_int(fidx))
+        if (lx->kind != T_NUM && lx->kind != T_STR && lx->kind != T_IDENT)
         {
-            fprintf(stderr, "SQL 错误：LIKE 只支持文本列\n");
+            fprintf(stderr, "SQL 错误：WHERE 需要值\n");
             return 1;
         }
         rc = stmt_parse_query_all(out);
@@ -790,27 +752,14 @@ static int parse_select(sql_parser_t *parser)
         }
         out->has_where = 1;
         out->is_filter = 1;
-        out->filter_col = fidx;
+        out->filter_col = -1;
+        out->filter_col_name[0] = '\0';
+        snprintf(out->filter_col_name, sizeof(out->filter_col_name), "%s", fcolname);
         out->filter_op = fop;
-        if (stmt_col_is_int(fidx))
-        {
-            int64_t v = 0;
-            if (parse_num_val(lx, &v) != 0)
-            {
-                return 1;
-            }
-            out->filter_int = v;
-        }
-        else
-        {
-            if (lx->kind != T_NUM && lx->kind != T_STR && lx->kind != T_IDENT)
-            {
-                fprintf(stderr, "SQL 错误：WHERE 需要值\n");
-                return 1;
-            }
-            snprintf(out->filter_str, sizeof(out->filter_str), "%.255s", lx->text);
-            lex_next(lx);
-        }
+        out->filter_val_num = (lx->kind == T_NUM) ? 1 : 0;
+        out->filter_int = 0;
+        snprintf(out->filter_str, sizeof(out->filter_str), "%.255s", lx->text);
+        lex_next(lx);
         goto tail;
     }
     lex_next(lx);
@@ -922,16 +871,20 @@ tail:
         }
         for (int i = 0; i < nsel; i++)
         {
-            if (!item_agg[i] && item_ref[i] != out->group_col)
+            if (!item_agg[i] && strcmp(item_col[i], out->group_col_name) != 0)
             {
                 fprintf(stderr, "SQL 错误：列必须出现在 GROUP BY 中或被聚合（教学版仅支持按分组列取普通列）\n");
                 return 1;
             }
         }
-        if (out->has_order && !out->order_is_agg && out->order_col != out->group_col)
+        for (int i = 0; i < out->norder; i++)
         {
-            fprintf(stderr, "SQL 错误：分组查询只支持按 GROUP BY 列或 SELECT 中的聚合排序\n");
-            return 1;
+            stmt_order_t *o = &out->order[i];
+            if (!o->order_is_agg && strcmp(o->col_name, out->group_col_name) != 0)
+            {
+                fprintf(stderr, "SQL 错误：分组查询只支持按 GROUP BY 列或 SELECT 中的聚合排序\n");
+                return 1;
+            }
         }
     }
     else if (list_has_agg && list_has_col)
@@ -944,17 +897,23 @@ tail:
         fprintf(stderr, "SQL 错误：无 GROUP BY 的聚合只输出一行，不支持 ORDER BY\n");
         return 1;
     }
-    if (out->order_is_agg)
+    for (int i = 0; i < out->norder; i++)
     {
+        stmt_order_t *o = &out->order[i];
+        if (!o->order_is_agg)
+        {
+            continue;
+        }
         if (!out->has_group)
         {
             fprintf(stderr, "SQL 错误：聚合排序需要配合 GROUP BY\n");
             return 1;
         }
         int found = 0;
-        for (int i = 0; i < nagg; i++)
+        for (int k = 0; k < nagg; k++)
         {
-            if (agg_fn[i] == out->order_agg_func && agg_arg[i] == out->order_agg_col)
+            if (agg_fn[k] == o->order_agg_func &&
+                strcmp(agg_argname[k], o->agg_col_name) == 0)
             {
                 found = 1;
                 break;
@@ -979,21 +938,37 @@ tail:
     out->distinct = distinct;
     if (nproj > 0)
     {
-        memcpy(out->proj, proj, sizeof(int) * (size_t)nproj);
+        memcpy(out->proj_name, projname, sizeof(projname[0]) * (size_t)nproj);
         out->nproj = nproj;
+        for (int i = 0; i < nproj; i++)
+        {
+            out->proj[i] = -1;
+        }
     }
     if (nagg > 0)
     {
         out->nagg = nagg;
-        memcpy(out->agg_func, agg_fn, sizeof(int) * (size_t)nagg);
-        memcpy(out->agg_col, agg_arg, sizeof(int) * (size_t)nagg);
+        for (int i = 0; i < nagg; i++)
+        {
+            out->agg_func[i] = (agg_func_t)agg_fn[i];
+            snprintf(out->agg_col_name[i], sizeof(out->agg_col_name[i]), "%s", agg_argname[i]);
+            out->agg_col[i] = -1;
+        }
     }
     if (nagg > 0 || out->has_group)
     {
         out->is_aggregate = 1;
         out->nsel = nsel;
-        memcpy(out->sel_is_agg, item_agg, sizeof(int) * (size_t)nsel);
-        memcpy(out->sel_ref, item_ref, sizeof(int) * (size_t)nsel);
+        for (int i = 0; i < nsel; i++)
+        {
+            out->sel_is_agg[i] = item_agg[i];
+            out->sel_ref[i] = item_ref[i];
+            out->sel_col_name[i][0] = '\0';
+            if (!item_agg[i])
+            {
+                snprintf(out->sel_col_name[i], sizeof(out->sel_col_name[i]), "%s", item_col[i]);
+            }
+        }
     }
     return 0;
 }
