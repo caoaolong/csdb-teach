@@ -1448,10 +1448,17 @@ try {
     Assert-Case 'gt-aggregate-count' (Post-Json '/sql' $f) '"rows":["3"]'
     $f = Write-Case 'gt-filter.json' '{"sql":"SELECT * FROM gt WHERE age > 20"}'
     Assert-Case 'gt-filter-age' (Post-Json '/sql' $f) '"rows":["2,bob,21,80.0"]'
-    $f = Write-Case 'gt-unsup-update.json' '{"sql":"UPDATE gt SET name = ''zz'' WHERE id = 2"}'
-    Assert-Case 'gt-update-not-supported-yet' (Post-Json '/sql' $f) '更新失败'
-    $f = Write-Case 'gt-unsup-delete.json' '{"sql":"DELETE FROM gt WHERE id = 2"}'
-    Assert-Case 'gt-delete-not-supported-yet' (Post-Json '/sql' $f) '删除失败'
+    # v7.0 第 4 步起通用表 UPDATE/DELETE 已支持（原 gt-unsup-* 改为正向断言；用临时行 9 验证，保持 id=2 供后续断言）
+    $f = Write-Case 'gt-upd-pre.json' '{"sql":"INSERT INTO gt VALUES (9, ''tmp'', 30, 55.5)"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'gt-upd.json' '{"sql":"UPDATE gt SET name = ''zz'' WHERE id = 9"}'
+    Assert-Case 'gt-update' (Post-Json '/sql' $f) '已更新 1 行'
+    $f = Write-Case 'gt-upd-q9.json' '{"sql":"SELECT * FROM gt WHERE id = 9"}'
+    Assert-Case 'gt-update-visible' (Post-Json '/sql' $f) '"rows":["9,zz,30,55.5"]'
+    $f = Write-Case 'gt-del.json' '{"sql":"DELETE FROM gt WHERE id = 9"}'
+    Assert-Case 'gt-delete' (Post-Json '/sql' $f) '已删除 1 行'
+    $f = Write-Case 'gt-del-q9.json' '{"sql":"SELECT * FROM gt WHERE id = 9"}'
+    Assert-Case 'gt-delete-removes-row-and-pk' (Post-Json '/sql' $f) '未找到该 ID 的行'
     # 事务内通用表 INSERT：回滚/提交都覆盖主键索引页
     $f = Write-Case 'gt-t-begin.json' '{"sql":"BEGIN","session":"gtT"}'
     Post-Json '/sql' $f | Out-Null
@@ -1709,6 +1716,198 @@ try {
     Assert-Case 'gql-generic-unknown-field' (Post-Json '/graphql' $f) '未知字段 bogus'
     $f = Write-Case 'gql-students-badfield.json' '{"query":"{ students { id bogus } }"}'
     Assert-Case 'gql-student-unknown-field-deferred' (Post-Json '/graphql' $f) '未知字段 bogus'
+    # (15) v7.0 第 4 步：通用表 UPDATE/DELETE 行级写 + 主键索引同步 + 空闲槽复用行级写 + GraphQL 通用表变更
+    $f = Write-Case 'q4-upd-name.json' '{"sql":"UPDATE q3 SET name = ''alicia'' WHERE id = 1"}'
+    Assert-Case 'q4-update-ok' (Post-Json '/sql' $f) '已更新 1 行'
+    $f = Write-Case 'q4-upd-q1.json' '{"sql":"SELECT name, age, score FROM q3 WHERE id = 1"}'
+    Assert-Case 'q4-update-visible' (Post-Json '/sql' $f) '"rows":["alicia,20,90.5"]'
+    $f = Write-Case 'q4-upd-dec.json' '{"sql":"UPDATE q3 SET score = 95.5 WHERE id = 1"}'
+    Assert-Case 'q4-update-decimal' (Post-Json '/sql' $f) '已更新 1 行'
+    $f = Write-Case 'q4-upd-dec-q.json' '{"sql":"SELECT score FROM q3 WHERE id = 1"}'
+    Assert-Case 'q4-update-decimal-value' (Post-Json '/sql' $f) '"rows":["95.5"]'
+    $f = Write-Case 'q4-upd-null.json' '{"sql":"UPDATE q3 SET age = NULL WHERE id = 1"}'
+    Assert-Case 'q4-update-set-null' (Post-Json '/sql' $f) '已更新 1 行'
+    $f = Write-Case 'q4-upd-null-q.json' '{"sql":"SELECT age FROM q3 WHERE id = 1"}'
+    Assert-Case 'q4-update-null-value' (Post-Json '/sql' $f) '"rows":[""]'
+    $f = Write-Case 'q4-upd-missing.json' '{"sql":"UPDATE q3 SET name = ''x'' WHERE id = 99"}'
+    Assert-Case 'q4-update-missing-row' (Post-Json '/sql' $f) '未找到该 ID 的行'
+    $f = Write-Case 'q4-upd-bad-int.json' '{"sql":"UPDATE q3 SET age = ''abc'' WHERE id = 1"}'
+    Assert-Case 'q4-update-int-type-check' (Post-Json '/sql' $f) '更新失败'
+    $f = Write-Case 'q4-upd-bad-dec.json' '{"sql":"UPDATE q3 SET score = ''xx'' WHERE id = 1"}'
+    Assert-Case 'q4-update-decimal-type-check' (Post-Json '/sql' $f) '更新失败'
+    $f = Write-Case 'q4-upd-too-long.json' '{"sql":"UPDATE q3 SET name = ''123456789012345'' WHERE id = 1"}'
+    Assert-Case 'q4-update-length-check' (Post-Json '/sql' $f) '更新失败'
+    $f = Write-Case 'q4-upd-unknown.json' '{"sql":"UPDATE q3 SET bogus = 1 WHERE id = 1"}'
+    Assert-Case 'q4-update-unknown-column' (Post-Json '/sql' $f) '更新失败'
+    $f = Write-Case 'q4-upd-pk-dup.json' '{"sql":"UPDATE q3 SET id = 2 WHERE id = 1"}'
+    Assert-Case 'q4-update-pk-duplicate-rejected' (Post-Json '/sql' $f) '更新失败'
+    $f = Write-Case 'q4-upd-pk-dup-old.json' '{"sql":"SELECT id FROM q3 WHERE id = 1"}'
+    Assert-Case 'q4-update-pk-dup-keeps-old' (Post-Json '/sql' $f) '"rows":["1"]'
+    $f = Write-Case 'q4-upd-pk-neg.json' '{"sql":"UPDATE q3 SET id = -5 WHERE id = 1"}'
+    Assert-Case 'q4-update-pk-nonpositive-rejected' (Post-Json '/sql' $f) '更新失败'
+    $f = Write-Case 'q4-upd-pk.json' '{"sql":"UPDATE q3 SET id = 10 WHERE id = 1"}'
+    Assert-Case 'q4-update-pk-change' (Post-Json '/sql' $f) '已更新 1 行'
+    $f = Write-Case 'q4-upd-pk-old-gone.json' '{"sql":"SELECT id FROM q3 WHERE id = 1"}'
+    Assert-Case 'q4-update-pk-old-key-gone' (Post-Json '/sql' $f) '未找到该 ID 的行'
+    $f = Write-Case 'q4-upd-pk-new.json' '{"sql":"SELECT * FROM q3 WHERE id = 10"}'
+    Assert-Case 'q4-update-pk-new-key-ok' (Post-Json '/sql' $f) '"rows":["10,alicia,,95.5,m"]'
+    # DELETE（行级墓碑 + 空闲链 + 主键索引删除）
+    $f = Write-Case 'q4-del.json' '{"sql":"DELETE FROM q3 WHERE id = 3"}'
+    Assert-Case 'q4-delete-ok' (Post-Json '/sql' $f) '已删除 1 行'
+    $f = Write-Case 'q4-del-gone.json' '{"sql":"SELECT * FROM q3 WHERE id = 3"}'
+    Assert-Case 'q4-delete-point-gone' (Post-Json '/sql' $f) '未找到该 ID 的行'
+    $f = Write-Case 'q4-del-again.json' '{"sql":"DELETE FROM q3 WHERE id = 3"}'
+    Assert-Case 'q4-delete-again-missing' (Post-Json '/sql' $f) '未找到该 ID 的行（或已被删除）'
+    $f = Write-Case 'q4-del-miss.json' '{"sql":"DELETE FROM q3 WHERE id = 99"}'
+    Assert-Case 'q4-delete-missing-row' (Post-Json '/sql' $f) '未找到该 ID 的行（或已被删除）'
+    $f = Write-Case 'q4-all-a.json' '{"sql":"SELECT id FROM q3 ORDER BY id"}'
+    Assert-Case 'q4-remaining-after-delete' (Post-Json '/sql' $f) '"rows":["2","4","5","10"]'
+    # 空闲槽复用走行级写
+    $f = Write-Case 'q4-reuse.json' '{"sql":"INSERT INTO q3 VALUES (6, ''frank'', 23, 70.0, ''hist'')"}'
+    Assert-Case 'q4-insert-reuses-free-slot' (Post-Json '/sql' $f) '复用空闲槽'
+    $f = Write-Case 'q4-reuse-q.json' '{"sql":"SELECT * FROM q3 WHERE id = 6"}'
+    Assert-Case 'q4-reused-row-visible' (Post-Json '/sql' $f) '"rows":["6,frank,23,70.0,hist"]'
+    # 事务：更新（含改 id）/ 删除 / 复用插入 一起回滚，行与主键索引完整还原
+    $f = Write-Case 'q4-t-begin.json' '{"sql":"BEGIN","session":"q4T"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'q4-t-upd.json' '{"sql":"UPDATE q3 SET name = ''tmp'' WHERE id = 2","session":"q4T"}'
+    Assert-Case 'q4-txn-update' (Post-Json '/sql' $f) '已更新 1 行'
+    $f = Write-Case 'q4-t-pk.json' '{"sql":"UPDATE q3 SET id = 20 WHERE id = 2","session":"q4T"}'
+    Assert-Case 'q4-txn-update-pk' (Post-Json '/sql' $f) '已更新 1 行'
+    $f = Write-Case 'q4-t-del.json' '{"sql":"DELETE FROM q3 WHERE id = 4","session":"q4T"}'
+    Assert-Case 'q4-txn-delete' (Post-Json '/sql' $f) '已删除 1 行'
+    $f = Write-Case 'q4-t-ins.json' '{"sql":"INSERT INTO q3 VALUES (7, ''ivy'', 26, 60.0, ''art'')","session":"q4T"}'
+    Assert-Case 'q4-txn-insert-reuses-deleted-slot' (Post-Json '/sql' $f) '复用空闲槽'
+    $f = Write-Case 'q4-t-q20.json' '{"sql":"SELECT name FROM q3 WHERE id = 20","session":"q4T"}'
+    Assert-Case 'q4-txn-visible-new-pk' (Post-Json '/sql' $f) '"rows":["tmp"]'
+    $f = Write-Case 'q4-t-rb.json' '{"sql":"ROLLBACK","session":"q4T"}'
+    Assert-Case 'q4-txn-rollback' (Post-Json '/sql' $f) '已回滚'
+    $f = Write-Case 'q4-rb-q2.json' '{"sql":"SELECT * FROM q3 WHERE id = 2"}'
+    Assert-Case 'q4-rollback-restores-delete-and-reuse-row' (Post-Json '/sql' $f) '"rows":["2,bob,21,80.0,m"]'
+    $f = Write-Case 'q4-rb-q20.json' '{"sql":"SELECT id FROM q3 WHERE id = 20"}'
+    Assert-Case 'q4-rollback-removes-new-pk' (Post-Json '/sql' $f) '未找到该 ID 的行'
+    $f = Write-Case 'q4-rb-q4.json' '{"sql":"SELECT id, name FROM q3 WHERE id = 4"}'
+    Assert-Case 'q4-rollback-restores-deleted-row' (Post-Json '/sql' $f) '"rows":["4,dave"]'
+    $f = Write-Case 'q4-rb-q7.json' '{"sql":"SELECT id FROM q3 WHERE id = 7"}'
+    Assert-Case 'q4-rollback-removes-reused-row' (Post-Json '/sql' $f) '未找到该 ID 的行'
+    $f = Write-Case 'q4-rb-q6.json' '{"sql":"SELECT id FROM q3 WHERE id = 6"}'
+    Assert-Case 'q4-rollback-keeps-unrelated-row' (Post-Json '/sql' $f) '"rows":["6"]'
+    # 保存点回滚
+    $f = Write-Case 'q4-sp-begin.json' '{"sql":"BEGIN","session":"q4SP"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'q4-sp-u1.json' '{"sql":"UPDATE q3 SET name = ''bob2'' WHERE id = 2","session":"q4SP"}'
+    Assert-Case 'q4-sp-update-1' (Post-Json '/sql' $f) '已更新 1 行'
+    $f = Write-Case 'q4-sp-s.json' '{"sql":"SAVEPOINT sp1","session":"q4SP"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'q4-sp-u2.json' '{"sql":"UPDATE q3 SET score = 1.0 WHERE id = 2","session":"q4SP"}'
+    Assert-Case 'q4-sp-update-2' (Post-Json '/sql' $f) '已更新 1 行'
+    $f = Write-Case 'q4-sp-d.json' '{"sql":"DELETE FROM q3 WHERE id = 5","session":"q4SP"}'
+    Assert-Case 'q4-sp-delete' (Post-Json '/sql' $f) '已删除 1 行'
+    $f = Write-Case 'q4-sp-rb.json' '{"sql":"ROLLBACK TO sp1","session":"q4SP"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'q4-sp-q2.json' '{"sql":"SELECT name, score FROM q3 WHERE id = 2","session":"q4SP"}'
+    Assert-Case 'q4-sp-rollback-keeps-before-savepoint' (Post-Json '/sql' $f) '"rows":["bob2,80.0"]'
+    $f = Write-Case 'q4-sp-q5.json' '{"sql":"SELECT id FROM q3 WHERE id = 5","session":"q4SP"}'
+    Assert-Case 'q4-sp-rollback-restores-deleted' (Post-Json '/sql' $f) '"rows":["5"]'
+    $f = Write-Case 'q4-sp-commit.json' '{"sql":"COMMIT","session":"q4SP"}'
+    Assert-Case 'q4-sp-commit' (Post-Json '/sql' $f) '已提交'
+    $f = Write-Case 'q4-restore-bob.json' '{"sql":"UPDATE q3 SET name = ''bob'' WHERE id = 2"}'
+    Post-Json '/sql' $f | Out-Null
+    # GraphQL 通用表变更（insertStudent / updateStudent / deleteStudent + table 参数）
+    $f = Write-Case 'gql-q4-ins.json' @'
+{"query":"mutation { insertStudent(table: \"q3\", input: {id: 30, name: \"gina\", age: 24, score: 77.5, major: \"phy\"}) { __typename id name age score major } }"}
+'@
+    $gq = Post-Json '/graphql' $f
+    Assert-Case 'gql-generic-insert' $gq '"id":30'
+    Assert-Case 'gql-generic-insert-decimal-literal' $gq '"score":"77.5"'
+    Assert-Case 'gql-generic-insert-typename' $gq '"__typename":"Row"'
+    $f = Write-Case 'gql-q4-ins-opt.json' @'
+{"query":"mutation { insertStudent(table: \"q3\", input: {id: 31, name: \"hank\", age: 25, major: \"chem\"}) { id name age score major } }"}
+'@
+    $gq = Post-Json '/graphql' $f
+    Assert-Case 'gql-generic-insert-nullable-omitted' $gq '"score":null'
+    $f = Write-Case 'gql-q4-ins-miss-id.json' @'
+{"query":"mutation { insertStudent(table: \"q3\", input: {name: \"noid\", age: 20}) { id } }"}
+'@
+    Assert-Case 'gql-generic-insert-missing-not-null' (Post-Json '/graphql' $f) '缺少字段 id'
+    $f = Write-Case 'gql-q4-ins-dup.json' @'
+{"query":"mutation { insertStudent(table: \"q3\", input: {id: 30, name: \"x\", age: 1}) { id } }"}
+'@
+    Assert-Case 'gql-generic-insert-duplicate-pk' (Post-Json '/graphql' $f) '主键已存在: 30'
+    $f = Write-Case 'gql-q4-ins-unknown.json' @'
+{"query":"mutation { insertStudent(table: \"q3\", input: {id: 32, bogus: 1}) { id } }"}
+'@
+    Assert-Case 'gql-generic-insert-unknown-field' (Post-Json '/graphql' $f) '未知字段 bogus'
+    $f = Write-Case 'gql-q4-upd.json' @'
+{"query":"mutation { updateStudent(table: \"q3\", id: 30, score: 88.5, name: \"gina2\") { id name score age major } }"}
+'@
+    $gq = Post-Json '/graphql' $f
+    Assert-Case 'gql-generic-update' $gq '"name":"gina2"'
+    Assert-Case 'gql-generic-update-decimal' $gq '"score":"88.5"'
+    $f = Write-Case 'gql-q4-upd-bad.json' @'
+{"query":"mutation { updateStudent(table: \"q3\", id: 30, bogus: 1) { id } }"}
+'@
+    Assert-Case 'gql-generic-update-unknown-field' (Post-Json '/graphql' $f) '更新失败'
+    $f = Write-Case 'gql-q4-upd-miss.json' @'
+{"query":"mutation { updateStudent(table: \"q3\", id: 999, name: \"x\") { id } }"}
+'@
+    Assert-Case 'gql-generic-update-missing-row' (Post-Json '/graphql' $f) '未找到该 ID 的行'
+    $f = Write-Case 'gql-q4-del.json' @'
+{"query":"mutation { deleteStudent(table: \"q3\", id: 31) { id name score } }"}
+'@
+    $gq = Post-Json '/graphql' $f
+    Assert-Case 'gql-generic-delete-echo' $gq '"name":"hank"'
+    Assert-Case 'gql-generic-delete-echo-null' $gq '"score":null'
+    $f = Write-Case 'gql-q4-del-gone.json' @'
+{"query":"mutation { deleteStudent(table: \"q3\", id: 31) { id } }"}
+'@
+    Assert-Case 'gql-generic-delete-gone' (Post-Json '/graphql' $f) '未找到该 ID 的行（或已被删除）'
+    $f = Write-Case 'gql-q4-point.json' @'
+{"query":"{ q3(id: 30) { name score } }"}
+'@
+    Assert-Case 'gql-generic-after-mutations' (Post-Json '/graphql' $f) '"score":"88.5"'
+    # NOT NULL 列：SQL UPDATE 置 NULL / GraphQL 插入缺字段拒绝；可空列置 NULL 允许
+    $f = Write-Case 'q4-nn-create.json' '{"sql":"CREATE TABLE nn (id int, name varchar(8) NOT NULL, score decimal(4,1))"}'
+    Assert-Case 'q4-nn-create' (Post-Json '/sql' $f) '已创建表 nn'
+    $f = Write-Case 'q4-nn-ins.json' '{"sql":"INSERT INTO nn VALUES (1, ''a'', 9.5)"}'
+    Assert-Case 'q4-nn-insert' (Post-Json '/sql' $f) '"ok":1'
+    $f = Write-Case 'q4-nn-upd-null.json' '{"sql":"UPDATE nn SET name = NULL WHERE id = 1"}'
+    Assert-Case 'q4-nn-update-not-null-rejected' (Post-Json '/sql' $f) '更新失败'
+    $f = Write-Case 'q4-nn-upd-null2.json' '{"sql":"UPDATE nn SET score = NULL WHERE id = 1"}'
+    Assert-Case 'q4-nn-update-nullable-null-ok' (Post-Json '/sql' $f) '已更新 1 行'
+    $f = Write-Case 'q4-nn-gql-ins-bad.json' @'
+{"query":"mutation { insertStudent(table: \"nn\", input: {id: 2, score: 5.5}) { id } }"}
+'@
+    Assert-Case 'gql-generic-insert-not-null-missing' (Post-Json '/graphql' $f) '缺少字段 name'
+    $f = Write-Case 'q4-nn-gql-ins.json' @'
+{"query":"mutation { insertStudent(table: \"nn\", input: {id: 2, name: \"b\", score: 5.5}) { id name score } }"}
+'@
+    $gq = Post-Json '/graphql' $f
+    Assert-Case 'gql-generic-insert-not-null-ok' $gq '"score":"5.5"'
+    $f = Write-Case 'q4-nn-drop.json' '{"sql":"DROP TABLE nn"}'
+    Post-Json '/sql' $f | Out-Null
+    # 无主键表点改/点删拒绝；无 id 列时依赖主键的访问路径报错
+    $f = Write-Case 'q4-nopk-upd.json' '{"sql":"UPDATE gt_nopk SET name = ''y'' WHERE id = 1"}'
+    Assert-Case 'q4-nopk-update-rejected' (Post-Json '/sql' $f) '更新失败'
+    $f = Write-Case 'q4-nopk-del.json' '{"sql":"DELETE FROM gt_nopk WHERE id = 1"}'
+    Assert-Case 'q4-nopk-delete-rejected' (Post-Json '/sql' $f) '删除失败'
+    # 行级锁：同页不同行可并发改（不取页 X 锁），同一行 NOWAIT 立即失败
+    $f = Write-Case 'q4-lock-begin.json' '{"sql":"BEGIN","session":"q4L"}'
+    Post-Json '/sql' $f | Out-Null
+    $f = Write-Case 'q4-lock-u1.json' '{"sql":"UPDATE q3 SET age = 99 WHERE id = 2","session":"q4L"}'
+    Assert-Case 'q4-lock-hold-row2' (Post-Json '/sql' $f) '已更新 1 行'
+    $f = Write-Case 'q4-lock-u-other.json' '{"sql":"UPDATE q3 SET major = ''phy'' WHERE id = 4 NOWAIT","session":"q4L2"}'
+    Assert-Case 'q4-row-level-lock-allows-other-row-same-page' (Post-Json '/sql' $f) '已更新 1 行'
+    $f = Write-Case 'q4-lock-u-same.json' '{"sql":"UPDATE q3 SET age = 98 WHERE id = 2 NOWAIT","session":"q4L2"}'
+    Assert-Case 'q4-row-lock-nowait-denied' (Post-Json '/sql' $f) 'NOWAIT'
+    $f = Write-Case 'q4-lock-rb.json' '{"sql":"ROLLBACK","session":"q4L"}'
+    Assert-Case 'q4-lock-rollback' (Post-Json '/sql' $f) '已回滚'
+    $f = Write-Case 'q4-lock-q2.json' '{"sql":"SELECT age FROM q3 WHERE id = 2"}'
+    Assert-Case 'q4-lock-rollback-restores-row' (Post-Json '/sql' $f) '"rows":["21"]'
+    $f = Write-Case 'q4-lock-q4.json' '{"sql":"SELECT major FROM q3 WHERE id = 4"}'
+    Assert-Case 'q4-lock-other-row-committed' (Post-Json '/sql' $f) '"rows":["phy"]'
+    $f = Write-Case 'q4-lock-restore.json' '{"sql":"UPDATE q3 SET major = ''g'' WHERE id = 4"}'
+    Post-Json '/sql' $f | Out-Null
     $f = Write-Case 'q3-drop.json' '{"sql":"DROP TABLE q3"}'
     Post-Json '/sql' $f | Out-Null
     $f = Write-Case 'wide-drop.json' '{"sql":"DROP TABLE wide"}'

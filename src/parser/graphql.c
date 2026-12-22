@@ -147,6 +147,15 @@ static void lex_next(glex_t *lx)
         {
             lx->text[n++] = *p++;
         }
+        /* v7.0 第4步：支持小数字面量（如 score: 6.5），仍作为数值 token 传给执行期按列类型解析 */
+        if (*p == '.' && isdigit((unsigned char)p[1]) && n + 1 < sizeof(lx->text))
+        {
+            lx->text[n++] = *p++;
+            while (isdigit((unsigned char)*p) && n + 1 < sizeof(lx->text))
+            {
+                lx->text[n++] = *p++;
+            }
+        }
         lx->text[n] = '\0';
         lx->p = p;
         lx->kind = GT_INT;
@@ -191,27 +200,6 @@ static int parse_i64(const char *text, int64_t *out)
     return 0;
 }
 
-static const char *const GQL_COLS[] = {
-    "id", "student_no", "name", "gender", "age", "major",
-    "grade", "course", "score", "email", "phone"
-};
-
-static int is_col(const char *name)
-{
-    for (size_t i = 0; i < sizeof(GQL_COLS) / sizeof(GQL_COLS[0]); i++)
-    {
-        if (strcmp(name, GQL_COLS[i]) == 0)
-        {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int is_int_col(const char *name)
-{
-    return strcmp(name, "id") == 0 || strcmp(name, "age") == 0 || strcmp(name, "score") == 0;
-}
 
 /* 标量值入对（INT/STR/裸 IDENT） */
 static int add_pair(gql_req_t *req, const char *name)
@@ -773,67 +761,18 @@ int gql_parse_with_vars(const char *text, const gql_pair_t *vars, int nvars,
     }
     if (out->root == GQL_INSERT)
     {
-        for (int i = 0; i < out->npairs; i++)
+        /* v7.0 第4步：input 字段按目标表 schema 在执行期校验（学生表 / 通用表统一由 serve 编码），
+         * 解析期只要求至少给了一个字段并尽力取出 id */
+        if (out->npairs == 0)
         {
-            if (!is_col(out->pairs[i].name))
-            {
-                fprintf(stderr, "GraphQL 错误：未知字段 %s\n", out->pairs[i].name);
-                return 1;
-            }
-        }
-        char csv[1024];
-        size_t pos = 0;
-        csv[0] = '\0';
-        for (size_t c = 0; c < sizeof(GQL_COLS) / sizeof(GQL_COLS[0]); c++)
-        {
-            int i = find_pair(out, GQL_COLS[c]);
-            if (i < 0)
-            {
-                fprintf(stderr, "GraphQL 错误：insertStudent 缺少字段 %s\n", GQL_COLS[c]);
-                return 1;
-            }
-            int n;
-            if (is_int_col(GQL_COLS[c]))
-            {
-                n = snprintf(csv + pos, sizeof(csv) - pos, "%s%s",
-                             out->pairs[i].val, c + 1 < 11 ? "," : "");
-            }
-            else
-            {
-                /* 文本一律双引号包裹，双引号翻倍 */
-                size_t pn = pos;
-                csv[pn++] = '"';
-                for (const char *p = out->pairs[i].val; *p != '\0' && pn + 2 < sizeof(csv); p++)
-                {
-                    if (*p == '"' && pn + 2 < sizeof(csv))
-                    {
-                        csv[pn++] = '"';
-                    }
-                    csv[pn++] = *p;
-                }
-                csv[pn++] = '"';
-                if (c + 1 < 11)
-                {
-                    csv[pn++] = ',';
-                }
-                csv[pn] = '\0';
-                pos = pn;
-                continue;
-            }
-            if (n < 0 || (size_t)n >= sizeof(csv) - pos)
-            {
-                fprintf(stderr, "GraphQL 错误：insertStudent 参数过长\n");
-                return 1;
-            }
-            pos += (size_t)n;
-        }
-        if (stmt_parse_insert(csv, &out->stmt) != 0)
-        {
+            fprintf(stderr, "GraphQL 错误：insertStudent 缺少字段\n");
             return 1;
         }
-        out->has_id = 1;
-        out->id = out->stmt.qid;
-        out->npairs = out->npairs;
+        int ii = find_pair(out, "id");
+        if (ii >= 0 && parse_i64(out->pairs[ii].val, &out->id) == 0)
+        {
+            out->has_id = 1;
+        }
         return 0;
     }
     /* UPDATE */

@@ -409,6 +409,21 @@ int stmt_parse_delete(const char *id_str, stmt_t *out)
     return check_qid(id_str, 1, &out->qid);
 }
 
+int stmt_parse_update_raw(const char *id_str, const char *column,
+                          const char *value, int is_null, stmt_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->type = STMT_UPDATE;
+    if (check_qid(id_str, 1, &out->qid) != 0)
+    {
+        return 1;
+    }
+    snprintf(out->upd_col_name, sizeof(out->upd_col_name), "%s", column != NULL ? column : "");
+    snprintf(out->upd_val, sizeof(out->upd_val), "%s", value != NULL ? value : "");
+    out->upd_is_null = is_null ? 1 : 0;
+    return 0;
+}
+
 int stmt_parse_update(const char *id_str, const char *column,
                       const char *value, stmt_t *out)
 {

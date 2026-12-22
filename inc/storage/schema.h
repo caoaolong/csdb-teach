@@ -90,6 +90,12 @@ int schema_encode_row(const table_schema_t *s, const char *const *vals,
                       unsigned short null_mask, int nvals,
                       unsigned char *row, size_t row_cap, char *err, size_t errcap);
 
+/* v7.0 第4步：按 schema 校验并编码单列值到已有行（UPDATE 用）。
+ * is_null=1 写 NULL 位图并清空列区（NOT NULL 列拒绝）；否则按列类型规范化后写入定长槽。
+ * 成功 0；校验失败 -1 并写 err。row 须为完整行缓冲（保留行头与其它列）。 */
+int schema_encode_cell(const table_schema_t *s, int col, const char *val, int is_null,
+                       unsigned char *row, char *err, size_t errcap);
+
 /* 行转 CSV（列序即 schema 列序；NULL 输出空字段，文本按 CSV 规则转义） */
 int schema_row_to_csv(const table_schema_t *s, const unsigned char *row,
                       char *out, size_t cap);

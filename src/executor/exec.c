@@ -1450,19 +1450,154 @@ int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
     {
         EXEC_END(impl, -2, 0);
     }
+    pg->nowait = st->nowait;
+
+    /* ---- v7.0 第4步：通用表 UPDATE（行级写 + 主键索引同步） ---- */
     if (desc.is_schema)
     {
-        fprintf(stderr, "通用表暂不支持 UPDATE（v7.0 第4步）\n");
+        int pkcol = require_pk(&desc);
+        if (pkcol < 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        int ucol = row_desc_col_index(&desc, st->upd_col_name);
+        if (ucol < 0)
+        {
+            fprintf(stderr, "SQL 错误：未知列 %s\n", st->upd_col_name);
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        table_schema_t sch;
+        if (schema_load(pg, hdr.meta_page, &sch) != 0)
+        {
+            fprintf(stderr, "表结构定义损坏\n");
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        row_loc_t loc;
+        int rc = locate(pg, &hdr, st->qid, &loc);
+        if (rc == 1)
+        {
+            pg->close(pg);
+            fprintf(stderr, "未找到 ID 为 %lld 的行\n", (long long)st->qid);
+            EXEC_END(impl, 1, 0);
+        }
+        if (rc < 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -1, 0);
+        }
+        /* 行级写锁：等锁期间不持页 X 锁，同页其它行仍可并发修改 */
+        if (pg->lock_row(pg, loc.page, loc.slot, LOCK_EXCLUSIVE) != 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -1, 0);
+        }
+        long long off = db_slot_to_off(loc.page, loc.slot, hdr.row_size);
+        unsigned char cur[PAGE_BODY_SIZE];
+        unsigned char next[PAGE_BODY_SIZE];
+        if (off < 0 || hdr.row_size > sizeof(cur) ||
+            pg->read(pg, off, cur, hdr.row_size) != 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        int64_t curid = 0;
+        if (!row_view_alive(&desc, cur) ||
+            row_view_get_int(&desc, cur, pkcol, &curid) != 0 || curid != st->qid)
+        {
+            pg->close(pg);
+            fprintf(stderr, "索引与数据不一致，请重建索引\n");
+            EXEC_END(impl, 1, 0);
+        }
+        memcpy(next, cur, hdr.row_size);
+        char verr[192];
+        verr[0] = '\0';
+        if (schema_encode_cell(&sch, ucol, st->upd_val, st->upd_is_null, next,
+                               verr, sizeof(verr)) != 0)
+        {
+            fprintf(stderr, "SQL 错误：%s\n", verr);
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        /* 改主键列 id：新值须为正整数且不与他人冲突，稍后同步删除旧 key / 插入新 key */
+        int pk_changed = 0;
+        int64_t newid = st->qid;
+        if (ucol == pkcol)
+        {
+            if (row_view_get_int(&desc, next, pkcol, &newid) != 0 || newid <= 0)
+            {
+                fprintf(stderr, "主键列 id 必须为正整数\n");
+                pg->close(pg);
+                EXEC_END(impl, -2, 0);
+            }
+            pk_changed = (newid != st->qid);
+            if (pk_changed)
+            {
+                row_loc_t dup;
+                int lrc = btree_lookup(pg, &hdr, newid, &dup);
+                if (lrc == 0)
+                {
+                    fprintf(stderr, "主键已存在: %lld\n", (long long)newid);
+                    pg->close(pg);
+                    EXEC_END(impl, -2, 0);
+                }
+                if (lrc < 0)
+                {
+                    pg->close(pg);
+                    EXEC_END(impl, -1, 0);
+                }
+            }
+        }
+        /* 整行行级写（行 X 锁 + 行片段 UNDO_ROW）；随后同步主键索引 key */
+        if (pg->write_row(pg, loc.page, loc.slot, page_slot_off(loc.slot, hdr.row_size),
+                          next, hdr.row_size) != 0)
+        {
+            perror("更新失败");
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        if (pk_changed &&
+            (btree_delete(pg, &hdr, st->qid) != 0 ||
+             btree_insert(pg, &hdr, newid, loc) != 0))
+        {
+            fprintf(stderr, "更新失败\n");
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        if (pg->log_dirty(pg) != 0)
+        {
+            perror("更新失败");
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
         pg->close(pg);
-        EXEC_END(impl, -2, 0);
+        EXEC_END(impl, 0, 1);
     }
-    pg->nowait = st->nowait;
+
+    /* 学生表固定布局：延迟字段先按学生表列定义校验并编码成 assign */
+    const stmt_t *ust = st;
+    stmt_t legacy;
+    if (st->upd_col_name[0] != '\0')
+    {
+        char idbuf[32];
+        snprintf(idbuf, sizeof(idbuf), "%lld", (long long)st->qid);
+        if (stmt_parse_update(idbuf, st->upd_col_name,
+                              st->upd_is_null ? "NULL" : st->upd_val, &legacy) != 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        ust = &legacy;
+    }
+
     row_loc_t loc;
-    int rc = locate(pg, &hdr, st->qid, &loc);
+    int rc = locate(pg, &hdr, ust->qid, &loc);
     if (rc == 1)
     {
         pg->close(pg);
-        fprintf(stderr, "未找到 ID 为 %lld 的行\n", (long long)st->qid);
+        fprintf(stderr, "未找到 ID 为 %lld 的行\n", (long long)ust->qid);
         EXEC_END(impl, 1, 0);
     }
     if (rc < 0)
@@ -1484,7 +1619,7 @@ int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
         pg->close(pg);
         EXEC_END(impl, -2, 0);
     }
-    if (cur.id != st->qid)
+    if (cur.id != ust->qid)
     {
         pg->close(pg);
         fprintf(stderr, "索引与数据不一致，请重建索引\n");
@@ -1492,9 +1627,9 @@ int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)
     }
 
     /* 只改非主键列，索引不受影响；走行级写路径（行 X 锁 + UNDO_ROW），不取页 X 锁 */
-    uint32_t page_off = page_slot_off(loc.slot, hdr.row_size) + st->assign.off;
+    uint32_t page_off = page_slot_off(loc.slot, hdr.row_size) + (uint32_t)ust->assign.off;
     if (pg->write_row(pg, loc.page, loc.slot, page_off,
-                      st->assign.val, st->assign.size) != 0 ||
+                      ust->assign.val, ust->assign.size) != 0 ||
         pg->log_dirty(pg) != 0)
     {
         perror("更新失败");
@@ -1524,13 +1659,77 @@ int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st)
     {
         EXEC_END(impl, -2, 0);
     }
+    pg->nowait = st->nowait;
+
+    /* ---- v7.0 第4步：通用表 DELETE（行级墓碑写 + 主键索引删除） ---- */
     if (desc.is_schema)
     {
-        fprintf(stderr, "通用表暂不支持 DELETE（v7.0 第4步）\n");
+        if (require_pk(&desc) < 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        row_loc_t gloc;
+        int grc = locate(pg, &hdr, st->qid, &gloc);
+        if (grc == 1)
+        {
+            pg->close(pg);
+            fprintf(stderr, "未找到 ID 为 %lld 的行（或已被删除）\n", (long long)st->qid);
+            EXEC_END(impl, 1, 0);
+        }
+        if (grc < 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -1, 0);
+        }
+        if (pg->lock_row(pg, gloc.page, gloc.slot, LOCK_EXCLUSIVE) != 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -1, 0);
+        }
+        long long goff = db_slot_to_off(gloc.page, gloc.slot, hdr.row_size);
+        unsigned char gcur[PAGE_BODY_SIZE];
+        if (goff < 0 || hdr.row_size > sizeof(gcur) ||
+            pg->read(pg, goff, gcur, hdr.row_size) != 0)
+        {
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        int pkcol = row_desc_pk_col(&desc);
+        int64_t curid = 0;
+        if (!row_view_alive(&desc, gcur) ||
+            row_view_get_int(&desc, gcur, pkcol, &curid) != 0 || curid != st->qid)
+        {
+            pg->close(pg);
+            fprintf(stderr, "索引与数据不一致，请重建索引\n");
+            EXEC_END(impl, 1, 0);
+        }
+        /* 行级墓碑与空闲链后继：[0,8)=墓碑哨兵（row[0]≠1 即非存活），[8,16)=原空闲链头 */
+        int64_t tomb = TOMBSTONE_ID;
+        int64_t old_head = (int64_t)hdr.free_slot_head;
+        unsigned char tbuf[16];
+        memcpy(tbuf, &tomb, 8);
+        memcpy(tbuf + 8, &old_head, 8);
+        if (pg->write_row(pg, gloc.page, gloc.slot,
+                          page_slot_off(gloc.slot, hdr.row_size), tbuf, sizeof(tbuf)) != 0)
+        {
+            fprintf(stderr, "删除失败\n");
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
+        hdr.free_slot_head = (uint64_t)goff;
+        if (db_header_store(pg, &hdr) != 0 ||
+            btree_delete(pg, &hdr, st->qid) != 0 ||
+            pg->log_dirty(pg) != 0)
+        {
+            fprintf(stderr, "删除失败\n");
+            pg->close(pg);
+            EXEC_END(impl, -2, 0);
+        }
         pg->close(pg);
-        EXEC_END(impl, -2, 0);
+        EXEC_END(impl, 0, 1);
     }
-    pg->nowait = st->nowait;
+
     row_loc_t loc;
     int rc = locate(pg, &hdr, st->qid, &loc);
     if (rc == 1)
@@ -1714,7 +1913,11 @@ int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_o
             EXEC_END(impl, 1, 0);
         }
         uint32_t page_off = page_slot_off(slot, hdr.row_size);
-        if (pg->write_row(pg, page, slot, page_off, st->row, sizeof(student_t)) != 0)
+        /* 前 16 字节（行头/空闲链指针区）与尾部分开写：与 DELETE 的 16 字节行片段撤销
+         * 区间不重叠，保证同事务 删除→复用插入→回滚 能完整还原原行 */
+        if (pg->write_row(pg, page, slot, page_off, st->row, 16) != 0 ||
+            pg->write_row(pg, page, slot, page_off + 16, st->row + 16,
+                          sizeof(student_t) - 16) != 0)
         {
             pg->close(pg);
             EXEC_END(impl, -2, 0);

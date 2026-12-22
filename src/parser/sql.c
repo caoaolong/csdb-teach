@@ -1060,13 +1060,16 @@ static int parse_update(sql_parser_t *parser)
     }
     char val[256];
     snprintf(val, sizeof(val), "%.255s", lx->text);
+    int is_null = (lx->kind == T_IDENT && kw_is(lx->text, "null")) ? 1 : 0;
     lex_next(lx);
     char idbuf[64];
     if (parse_where_id(lx, idbuf, sizeof(idbuf)) != 0)
     {
         return 1;
     }
-    if (stmt_parse_update(idbuf, col, val, out) != 0)
+    /* v7.0 第4步：列名/值延迟到执行期按目标表 schema 校验编码（学生表仍在 exec_update 内走
+     * stmt_parse_update 的固定布局校验） */
+    if (stmt_parse_update_raw(idbuf, col, val, is_null, out) != 0)
     {
         return 1;
     }

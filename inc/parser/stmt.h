@@ -145,7 +145,12 @@ typedef struct
     int has_pred2;            /* AND/OR 第二谓词是否存在 */
     int or_flag;              /* 第二谓词连接词：1=OR，0=AND */
     stmt_pred_t pred2;
-    stmt_assign_t assign;     /* update 用 */
+    stmt_assign_t assign;     /* update 用：学生表固定布局的已编码赋值 */
+    /* v7.0 第4步：UPDATE 延迟列名/值——SQL 与 GraphQL 通用表路径只记列名和文本值，
+     * 由 exec_update 按目标表 schema 校验编码；学生表路径仍在此转成 assign。 */
+    char upd_col_name[GEN_NAME_LEN];
+    char upd_val[256];
+    int upd_is_null;          /* 1=SET col = NULL */
     int nowait;               /* v6.3：UPDATE/DELETE/INSERT 尾部带 NOWAIT，锁冲突立即返回错误 */
     unsigned char row[280];   /* insert 用：整行（固定学生表路径/GraphQL） */
     int has_row;
@@ -166,6 +171,9 @@ int stmt_parse_query_all(stmt_t *out); /* SELECT * 无 WHERE */
 int stmt_parse_range(int64_t lo, int has_hi, int64_t hi, int limit, stmt_t *out);
 int stmt_parse_update(const char *id_str, const char *column,
                       const char *value, stmt_t *out);
+/* v7.0 第4步：延迟列解析的 UPDATE（只记 id/列名/文本值/NULL 标志） */
+int stmt_parse_update_raw(const char *id_str, const char *column,
+                          const char *value, int is_null, stmt_t *out);
 int stmt_parse_delete(const char *id_str, stmt_t *out);
 int stmt_parse_insert(const char *csv_line, stmt_t *out);
 

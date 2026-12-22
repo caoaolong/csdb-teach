@@ -5,6 +5,7 @@
 
 #include "btree.h"
 #include "engine.h"
+#include "lock.h"
 #include "page.h"
 #include "pager.h"
 #include "record.h"
@@ -345,6 +346,109 @@ static int valid_date(const char *v, char *out, size_t cap)
     return 0;
 }
 
+int schema_encode_cell(const table_schema_t *s, int col, const char *val, int is_null,
+                       unsigned char *row, char *err, size_t errcap)
+{
+    if (s == NULL || row == NULL || s->magic != TABLE_SCHEMA_MAGIC ||
+        col < 0 || col >= (int)s->ncols)
+    {
+        if (err != NULL && errcap > 0)
+        {
+            snprintf(err, errcap, "列下标非法");
+        }
+        return -1;
+    }
+    const gcol_def_t *c = &s->cols[col];
+    unsigned char *dst = row + c->off;
+    unsigned short mask = (unsigned short)(row[1] | ((unsigned short)row[2] << 8));
+    if (is_null)
+    {
+        if (c->not_null)
+        {
+            if (err != NULL && errcap > 0)
+            {
+                snprintf(err, errcap, "列 %s 为 NOT NULL，不能设为 NULL", c->name);
+            }
+            return -1;
+        }
+        mask = (unsigned short)(mask | (1u << col));
+        memset(dst, 0, c->width);
+        row[1] = (unsigned char)(mask & 0xffu);
+        row[2] = (unsigned char)((mask >> 8) & 0xffu);
+        return 0;
+    }
+    if (val == NULL)
+    {
+        if (err != NULL && errcap > 0)
+        {
+            snprintf(err, errcap, "列 %s 缺少值", c->name);
+        }
+        return -1;
+    }
+    char tmp[128];
+    switch ((gcol_type_t)c->type)
+    {
+    case GCOL_DECIMAL:
+        if (parse_decimal(val, (int)c->arg1, (int)c->arg2, tmp, sizeof(tmp)) != 0)
+        {
+            if (err != NULL && errcap > 0)
+            {
+                snprintf(err, errcap, "列 %s 的值 %s 不符合 decimal(%u,%u)",
+                         c->name, val, (unsigned)c->arg1, (unsigned)c->arg2);
+            }
+            return -1;
+        }
+        break;
+    case GCOL_INT:
+    {
+        char *end = NULL;
+        long long x = strtoll(val, &end, 10);
+        if (end == val || *end != '\0' || x > INT32_MAX || x < INT32_MIN)
+        {
+            if (err != NULL && errcap > 0)
+            {
+                snprintf(err, errcap, "列 %s 需要整数，当前: %s", c->name, val);
+            }
+            return -1;
+        }
+        snprintf(tmp, sizeof(tmp), "%lld", x);
+        break;
+    }
+    case GCOL_VARCHAR:
+    case GCOL_CHAR:
+        snprintf(tmp, sizeof(tmp), "%s", val);
+        break;
+    case GCOL_DATE:
+        if (valid_date(val, tmp, sizeof(tmp)) != 0)
+        {
+            if (err != NULL && errcap > 0)
+            {
+                snprintf(err, errcap, "列 %s 需要日期 YYYY-MM-DD，当前: %s", c->name, val);
+            }
+            return -1;
+        }
+        break;
+    default:
+        return -1;
+    }
+    size_t len = strlen(tmp);
+    if (len > c->width)
+    {
+        if (err != NULL && errcap > 0)
+        {
+            snprintf(err, errcap, "列 %s 的值过长（上限 %u 字节）: %s", c->name,
+                     (unsigned)c->width, val);
+        }
+        return -1;
+    }
+    memcpy(dst, tmp, len);
+    memset(dst + len, 0, c->width - len);
+    mask = (unsigned short)(mask & ~(1u << col));
+    row[1] = (unsigned char)(mask & 0xffu);
+    row[2] = (unsigned char)((mask >> 8) & 0xffu);
+    return 0;
+}
+
 int schema_encode_row(const table_schema_t *s, const char *const *vals,
                       unsigned short null_mask, int nvals,
                       unsigned char *row, size_t row_cap, char *err, size_t errcap)
@@ -630,18 +734,50 @@ int genrow_insert(const char *db_path, uint32_t txn_id, pager_t *pg, db_header_t
     }
 
     unsigned char *pp = NULL;
-    if (pg->get(pg, page, &pp) != 0)
+    if (reused)
     {
-        return -1;
+        /* v7.0 第4步：复用空闲槽走行级写路径——只取该槽的行 X 锁并记整行 UNDO_ROW，
+         * 不取数据页 X 锁、不改页头（槽数不变）；空闲链指针已由 db_free_pop 写回元数据页。 */
+        if (pg->lock_row(pg, page, slot, LOCK_EXCLUSIVE) != 0)
+        {
+            return -1;
+        }
+        unsigned char probe = 0;
+        if (pg->read(pg, off, &probe, 1) != 0)
+        {
+            return -1;
+        }
+        if (probe == 1)
+        {
+            if (err != NULL && errcap > 0)
+            {
+                snprintf(err, errcap, "空闲槽状态异常（槽位已被占用或空闲链损坏）");
+            }
+            return 1;
+        }
+        /* 分两段写：前 16 字节（行头/空闲链指针区）与尾部列区。DELETE 只改过前 16 字节，
+         * 分开写可让同事务 删除→复用→回滚 的前像按不重叠区间各自还原（整行写会因
+         * 重叠区间的撤销记录顺序覆盖导致还原出的仍是墓碑）。 */
+        uint32_t slot_off = page_slot_off(slot, hdr->row_size);
+        if (pg->write_row(pg, page, slot, slot_off, row, 16) != 0)
+        {
+            return -1;
+        }
+        if (hdr->row_size > 16 &&
+            pg->write_row(pg, page, slot, slot_off + 16, row + 16, hdr->row_size - 16) != 0)
+        {
+            return -1;
+        }
     }
-    page_hdr_t post_page = *page_hdr(pp);
-    if (!reused)
+    else
     {
+        if (pg->get(pg, page, &pp) != 0)
+        {
+            return -1;
+        }
+        page_hdr_t post_page = *page_hdr(pp);
         post_page.n_slots = (uint16_t)(post_page.n_slots + 1);
-    }
-    db_header_t post = *hdr;
-    if (!reused)
-    {
+        db_header_t post = *hdr;
         post.row_count = old_count + 1;
         if (post.data_last == 0)
         {
@@ -652,25 +788,25 @@ int genrow_insert(const char *db_path, uint32_t txn_id, pager_t *pg, db_header_t
         {
             post.data_last = page;
         }
-    }
 
-    if (pg->write(pg, off, row, hdr->row_size) != 0)
-    {
-        return -1;
-    }
-    if (pg->get(pg, page, &pp) != 0)
-    {
-        return -1;
-    }
-    *page_hdr(pp) = post_page;
-    if (pg->mark_dirty(pg, page) != 0)
-    {
-        return -1;
-    }
-    *hdr = post;
-    if (db_header_store(pg, hdr) != 0)
-    {
-        return -1;
+        if (pg->write(pg, off, row, hdr->row_size) != 0)
+        {
+            return -1;
+        }
+        if (pg->get(pg, page, &pp) != 0)
+        {
+            return -1;
+        }
+        *page_hdr(pp) = post_page;
+        if (pg->mark_dirty(pg, page) != 0)
+        {
+            return -1;
+        }
+        *hdr = post;
+        if (db_header_store(pg, hdr) != 0)
+        {
+            return -1;
+        }
     }
     if (pk >= 0)
     {

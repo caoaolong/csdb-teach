@@ -2255,6 +2255,9 @@ typedef struct
     int count;
     int limit;
     student_t snap;
+    row_desc_t snap_desc;   /* v7.0 第4步：通用表变更回显用行视图快照 */
+    unsigned char snap_row[4096];
+    int snap_is_schema;
     int has_snap;
 } gql_collect_t;
 
@@ -2325,7 +2328,14 @@ static int gql_collect(const row_view_t *rv, void *ctx)
     gql_collect_t *g = (gql_collect_t *)ctx;
     if (rv->desc->is_schema)
     {
-        /* 通用表：直接按行视图投影（不走 student_t 快照，变更回显仍限学生表） */
+        /* 通用表：直接按行视图投影；首行快照供变更回显（update/delete 响应） */
+        if (!g->has_snap && rv->desc->row_size <= sizeof(g->snap_row))
+        {
+            g->snap_desc = *rv->desc;
+            memcpy(g->snap_row, rv->row, rv->desc->row_size);
+            g->snap_is_schema = 1;
+            g->has_snap = 1;
+        }
         if (g->limit > 0 && g->count >= g->limit)
         {
             return 0;
@@ -2361,6 +2371,19 @@ static int gql_collect(const row_view_t *rv, void *ctx)
     }
     g->count++;
     return 0;
+}
+
+/* 变更回显：按首行快照投影（学生表固定布局 / 通用表行视图） */
+static int gql_snap_obj(sb_t *sb, const gql_collect_t *g, const gql_req_t *req)
+{
+    if (g->snap_is_schema)
+    {
+        row_view_t rv;
+        rv.desc = &g->snap_desc;
+        rv.row = g->snap_row;
+        return gql_row_obj_rv(sb, &rv, req);
+    }
+    return gql_row_obj(sb, &g->snap, req);
 }
 
 /* data 包装：{"data":{"<root>":<inner>}}，inner 已拼好 */
@@ -2423,6 +2446,195 @@ static int gql_validate_fields(const char *db_path, txn_t *txn, const char *tabl
     }
     pg->close(pg);
     return rc;
+}
+
+/* v7.0 第4步：探测目标表类型。返回 2=通用 schema 表，1=旧式学生表，0=表不存在，-1=读取失败 */
+static int gql_table_kind(const char *db_path, txn_t *txn, const char *table)
+{
+    pager_t *pg = pager_open_txn(db_path, 0, txn);
+    if (pg == NULL)
+    {
+        return -1;
+    }
+    db_lib_t lib;
+    db_table_t tbl;
+    int rc = db_lib_load(pg, &lib);
+    if (rc == 0)
+    {
+        rc = db_table_lookup(pg, &lib, table, &tbl);
+    }
+    pg->close(pg);
+    if (rc == 1)
+    {
+        return 0;
+    }
+    if (rc != 0)
+    {
+        return -1;
+    }
+    return (tbl.hdr.version == DB_TABLE_VERSION_SCHEMA) ? 2 : 1;
+}
+
+/* v7.0 第4步：GraphQL 通用表插入——input 字段按表 schema 校验、缺省可空列写 NULL，
+ * 复用 genrow_insert（主键判重/空闲槽复用/自增维护）并回显插入行 */
+static char *gql_generic_insert(server_t *server, txn_t *txn, const char *table,
+                                const gql_req_t *req)
+{
+    const char *db_path = server->db_path;
+    pager_t *pg = pager_open_txn(db_path, 1, txn);
+    if (pg == NULL)
+    {
+        return gql_error("打开数据文件失败");
+    }
+    db_lib_t lib;
+    db_table_t tbl;
+    int trc = db_lib_load(pg, &lib);
+    if (trc == 0)
+    {
+        trc = db_table_lookup(pg, &lib, table, &tbl);
+    }
+    if (trc == 1)
+    {
+        pg->close(pg);
+        return gql_error("表不存在");
+    }
+    if (trc != 0)
+    {
+        pg->close(pg);
+        return gql_error("插入失败");
+    }
+    table_schema_t sch;
+    if (schema_load(pg, tbl.hdr.meta_page, &sch) != 0)
+    {
+        pg->close(pg);
+        return gql_error("表结构定义损坏");
+    }
+    row_desc_t d;
+    if (row_desc_schema(&d, &sch) != 0)
+    {
+        pg->close(pg);
+        return gql_error("表结构定义损坏");
+    }
+    for (int i = 0; i < req->npairs; i++)
+    {
+        if (row_desc_col_index(&d, req->pairs[i].name) < 0)
+        {
+            pg->close(pg);
+            char em[128];
+            snprintf(em, sizeof(em), "未知字段 %s", req->pairs[i].name);
+            return gql_error(em);
+        }
+    }
+    const char *vals[GEN_MAX_COLS];
+    char stor[GEN_MAX_COLS][256];
+    memset(vals, 0, sizeof(vals));
+    memset(stor, 0, sizeof(stor));
+    unsigned short null_mask = 0;
+    for (int c = 0; c < (int)sch.ncols; c++)
+    {
+        int found = -1;
+        for (int i = 0; i < req->npairs; i++)
+        {
+            if (strcmp(req->pairs[i].name, sch.cols[c].name) == 0)
+            {
+                found = i;
+                break;
+            }
+        }
+        if (found < 0)
+        {
+            if (sch.cols[c].not_null)
+            {
+                pg->close(pg);
+                char em[128];
+                snprintf(em, sizeof(em), "缺少字段 %s", sch.cols[c].name);
+                return gql_error(em);
+            }
+            null_mask |= (unsigned short)(1u << c);
+            vals[c] = NULL;
+            continue;
+        }
+        snprintf(stor[c], sizeof(stor[c]), "%s", req->pairs[found].val);
+        vals[c] = stor[c];
+    }
+    unsigned char row[4096];
+    char err[192];
+    err[0] = '\0';
+    if (sch.row_size > sizeof(row) ||
+        schema_encode_row(&sch, vals, null_mask, (int)sch.ncols, row, sizeof(row),
+                          err, sizeof(err)) != 0)
+    {
+        pg->close(pg);
+        char em[256];
+        snprintf(em, sizeof(em), "插入失败：%s", err[0] != '\0' ? err : "列值非法");
+        return gql_error(em);
+    }
+    /* 自动提交：创建隐式事务，保证 undo 与页锁 */
+    txn_t *impl = NULL;
+    txn_t *itxn = txn;
+    if (itxn == NULL)
+    {
+        if (txn_begin(db_path, &impl) != 0)
+        {
+            pg->close(pg);
+            return gql_error("插入失败（开启隐式事务失败，活动事务槽位可能已满）");
+        }
+        itxn = impl;
+        pg->close(pg);
+        pg = pager_open_txn(db_path, 1, itxn);
+        if (pg == NULL)
+        {
+            (void)impl->rollback(impl);
+            return gql_error("打开数据文件失败");
+        }
+    }
+    gen_insert_out_t go;
+    memset(&go, 0, sizeof(go));
+    int irc = genrow_insert(db_path, itxn->get_id(itxn), pg, &tbl.hdr, &sch,
+                            vals, null_mask, (int)sch.ncols, &go, err, sizeof(err));
+    pg->close(pg);
+    if (irc == 1)
+    {
+        if (impl != NULL)
+        {
+            (void)impl->rollback(impl);
+        }
+        char em[256];
+        snprintf(em, sizeof(em), "插入失败：%s", err);
+        return gql_error(em);
+    }
+    if (irc != 0)
+    {
+        int lock_fail = (lock_mgr_last_error()[0] != '\0');
+        if (impl != NULL)
+        {
+            (void)impl->rollback(impl);
+            return gql_error(lock_fail ? lock_mgr_last_error() : "插入失败");
+        }
+        if (txn != NULL && txn->is_active(txn))
+        {
+            (void)txn->rollback(txn);
+            return gql_error(lock_fail ? lock_mgr_last_error() : "插入失败");
+        }
+        return gql_error("插入失败");
+    }
+    if (impl != NULL && impl->commit(impl) != 0)
+    {
+        return gql_error("插入失败（提交隐式事务出错）");
+    }
+    sb_t inner;
+    memset(&inner, 0, sizeof(inner));
+    row_view_t rv;
+    rv.desc = &d;
+    rv.row = row;
+    if (gql_row_obj_rv(&inner, &rv, req) != 0)
+    {
+        free(inner.buf);
+        return gql_error("内存不足");
+    }
+    char *out = gql_wrap("insertStudent", &inner);
+    free(inner.buf);
+    return (out != NULL) ? out : gql_error("内存不足");
 }
 
 static char *server_exec_graphql_locked(server_t *server, const char *query,
@@ -2585,7 +2797,7 @@ static char *server_exec_graphql_locked(server_t *server, const char *query,
         }
         sb_t inner;
         memset(&inner, 0, sizeof(inner));
-        if (gql_row_obj(&inner, &g.snap, &req) != 0)
+        if (gql_snap_obj(&inner, &g, &req) != 0)
         {
             free(inner.buf);
             return gql_error("内存不足");
@@ -2596,7 +2808,99 @@ static char *server_exec_graphql_locked(server_t *server, const char *query,
     }
     if (req.root == GQL_INSERT)
     {
-        stmt_t ins = req.stmt;
+        const char *tname = req.table[0] != '\0' ? req.table : "students";
+        int kind = gql_table_kind(db_path, txn, tname);
+        if (kind < 0)
+        {
+            return gql_error("插入失败");
+        }
+        if (kind == 0)
+        {
+            return gql_error("表不存在");
+        }
+        if (kind == 2)
+        {
+            return gql_generic_insert(server, txn, tname, &req);
+        }
+        /* 旧式学生表：按 11 列固定顺序编码成 CSV，走原来的固定行插入 */
+        for (int i = 0; i < req.npairs; i++)
+        {
+            int okc = 0;
+            for (size_t c = 0; c < sizeof(GQL_ALL_COLS) / sizeof(GQL_ALL_COLS[0]); c++)
+            {
+                if (strcmp(req.pairs[i].name, GQL_ALL_COLS[c]) == 0)
+                {
+                    okc = 1;
+                    break;
+                }
+            }
+            if (!okc)
+            {
+                char em[128];
+                snprintf(em, sizeof(em), "未知字段 %s", req.pairs[i].name);
+                return gql_error(em);
+            }
+        }
+        char csv[1024];
+        size_t pos = 0;
+        csv[0] = '\0';
+        for (size_t c = 0; c < sizeof(GQL_ALL_COLS) / sizeof(GQL_ALL_COLS[0]); c++)
+        {
+            int pi = -1;
+            for (int i = 0; i < req.npairs; i++)
+            {
+                if (strcmp(req.pairs[i].name, GQL_ALL_COLS[c]) == 0)
+                {
+                    pi = i;
+                    break;
+                }
+            }
+            if (pi < 0)
+            {
+                char em[128];
+                snprintf(em, sizeof(em), "insertStudent 缺少字段 %s", GQL_ALL_COLS[c]);
+                return gql_error(em);
+            }
+            int is_int = (strcmp(GQL_ALL_COLS[c], "id") == 0 ||
+                          strcmp(GQL_ALL_COLS[c], "age") == 0 ||
+                          strcmp(GQL_ALL_COLS[c], "score") == 0);
+            if (is_int)
+            {
+                int n = snprintf(csv + pos, sizeof(csv) - pos, "%s%s",
+                                 req.pairs[pi].val, c + 1 < 11 ? "," : "");
+                if (n < 0 || (size_t)n >= sizeof(csv) - pos)
+                {
+                    return gql_error("insertStudent 参数过长");
+                }
+                pos += (size_t)n;
+            }
+            else
+            {
+                size_t pn = pos;
+                csv[pn++] = '"';
+                for (const char *p = req.pairs[pi].val; *p != '\0' && pn + 2 < sizeof(csv); p++)
+                {
+                    if (*p == '"' && pn + 2 < sizeof(csv))
+                    {
+                        csv[pn++] = '"';
+                    }
+                    csv[pn++] = *p;
+                }
+                csv[pn++] = '"';
+                if (c + 1 < 11)
+                {
+                    csv[pn++] = ',';
+                }
+                csv[pn] = '\0';
+                pos = pn;
+            }
+        }
+        stmt_t ins;
+        memset(&ins, 0, sizeof(ins));
+        if (stmt_parse_insert(csv, &ins) != 0)
+        {
+            return gql_error("插入失败：列或值非法");
+        }
         apply_table(&ins, &req);
         exec_insert_out_t o;
         memset(&o, 0, sizeof(o));
@@ -2622,6 +2926,16 @@ static char *server_exec_graphql_locked(server_t *server, const char *query,
     }
     if (req.root == GQL_UPDATE)
     {
+        const char *tname = req.table[0] != '\0' ? req.table : "students";
+        int kind = gql_table_kind(db_path, txn, tname);
+        if (kind < 0)
+        {
+            return gql_error("更新失败");
+        }
+        if (kind == 0)
+        {
+            return gql_error("未找到该 ID 的行");
+        }
         /* 逐字段更新：任一失败即停，已更新字段不回滚 */
         for (int i = 0; i < req.npairs; i++)
         {
@@ -2630,7 +2944,15 @@ static char *server_exec_graphql_locked(server_t *server, const char *query,
                 continue;
             }
             stmt_t st;
-            if (stmt_parse_update(idbuf, req.pairs[i].name, req.pairs[i].val, &st) != 0)
+            if (kind == 2)
+            {
+                /* 通用表：列名/值延迟到 exec_update 按 schema 校验编码 */
+                if (stmt_parse_update_raw(idbuf, req.pairs[i].name, req.pairs[i].val, 0, &st) != 0)
+                {
+                    return gql_error("更新失败：列或值非法");
+                }
+            }
+            else if (stmt_parse_update(idbuf, req.pairs[i].name, req.pairs[i].val, &st) != 0)
             {
                 return gql_error("更新失败：列或值非法");
             }
@@ -2666,7 +2988,7 @@ static char *server_exec_graphql_locked(server_t *server, const char *query,
         }
         sb_t inner;
         memset(&inner, 0, sizeof(inner));
-        if (gql_row_obj(&inner, &g.snap, &req) != 0)
+        if (gql_snap_obj(&inner, &g, &req) != 0)
         {
             free(inner.buf);
             return gql_error("内存不足");
@@ -2713,7 +3035,7 @@ static char *server_exec_graphql_locked(server_t *server, const char *query,
         }
         sb_t inner;
         memset(&inner, 0, sizeof(inner));
-        if (gql_row_obj(&inner, &g.snap, &req) != 0)
+        if (gql_snap_obj(&inner, &g, &req) != 0)
         {
             free(inner.buf);
             return gql_error("内存不足");
