@@ -289,6 +289,8 @@ const char *page_type_name(uint16_t type)
         return "index-leaf";
     case PT_IDX_INNER:
         return "index-inner";
+    case PT_OVERFLOW:
+        return "overflow";
     default:
         return "unknown";
     }

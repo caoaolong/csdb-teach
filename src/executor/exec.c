@@ -229,6 +229,7 @@ static int apply_filter_op(int cmp, filter_op_t op)
     switch (op)
     {
     case FILT_EQ: return cmp == 0;
+    case FILT_NE: return cmp != 0;
     case FILT_GT: return cmp > 0;
     case FILT_GE: return cmp >= 0;
     case FILT_LT: return cmp < 0;

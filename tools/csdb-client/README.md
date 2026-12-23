@@ -5,8 +5,8 @@
 ## 安装与运行
 
 ```bash
-# 终端 1：启动后端
-./build/csdbm ./build/students.csdb --serve 18080
+# 终端 1：启动后端（第一个参数是工作目录，--db 可选指定初始库）
+./build/csdbm ./build --serve 18080 --db students
 
 # 终端 2：客户端
 cd tools/csdb-client

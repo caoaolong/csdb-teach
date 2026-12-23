@@ -82,7 +82,9 @@ int db_header_load(pager_t *pg, db_header_t *out)
     }
     else if (out->version == DB_TABLE_VERSION_SCHEMA)
     {
-        if (out->row_size < 16 || out->row_size > PAGE_BODY_SIZE)
+        /* 通用表 v2：row_size>0 为旧定长行兼容布局；row_size==0 为 Phase 4 变长行 */
+        if (out->row_size != 0 &&
+            (out->row_size < 16 || out->row_size > PAGE_BODY_SIZE))
         {
             fprintf(stderr, "表元数据损坏（通用表行宽非法）: 页 %u\n", out->meta_page);
             return -1;

@@ -16,6 +16,7 @@
 #define PT_DATA 2u       /* 数据页：定长行槽位 */
 #define PT_IDX_LEAF 3u   /* 索引叶页：id -> (page, slot) */
 #define PT_IDX_INNER 4u  /* 索引内部页：子页首 key -> 子页号 */
+#define PT_OVERFLOW 5u   /* 变长行溢出页：页体存大列片段，next_page 串链 */
 
 /* 页头 40 字节（v5）：在 32B 基础上补齐 8 字节页级 LSN（对齐 InnoDB 页头 FIL_PAGE_LSN）。
  * page_lsn 记录最后一次写入该页的 redo 记录 LSN；恢复重放时仅当 rec.lsn > page_lsn 才覆盖。 */
