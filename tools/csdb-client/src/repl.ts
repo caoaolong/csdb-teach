@@ -96,15 +96,97 @@ export async function runSqlBatch(client: CsdbHttpClient, sqlText: string): Prom
   return allOk;
 }
 
-/** 从缓冲中拆出以 ; 结束的完整语句；未闭合部分留在 rest */
-function takeCompleteStatements(text: string): { done: string[]; rest: string } {
+/**
+ * 从缓冲中拆出以 ; 结束的完整语句；未闭合部分留在 rest。
+ * 引号/反引号/转义/注释内的 ; 不切分：
+ *   - 单引号、双引号：支持 \ 转义与 '' / "" 双写
+ *   - 反引号标识符：支持 `` 转义
+ *   - -- 行注释（到行尾）、# 行注释、/* *\/ 块注释
+ */
+export function takeCompleteStatements(text: string): { done: string[]; rest: string } {
   const done: string[] = [];
   let start = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === ';') {
-      const stmt = text.slice(start, i).trim();
-      if (stmt.length > 0) done.push(stmt);
-      start = i + 1;
+  let i = 0;
+  type State = 'normal' | 'single' | 'double' | 'backtick' | 'lineComment' | 'blockComment';
+  let state: State = 'normal';
+  while (i < text.length) {
+    const c = text[i]!;
+    const next = i + 1 < text.length ? text[i + 1] : undefined;
+    switch (state) {
+      case 'normal':
+        if (c === "'") {
+          state = 'single';
+          i++;
+        } else if (c === '"') {
+          state = 'double';
+          i++;
+        } else if (c === '`') {
+          state = 'backtick';
+          i++;
+        } else if (c === '-' && next === '-') {
+          state = 'lineComment';
+          i += 2;
+        } else if (c === '#') {
+          state = 'lineComment';
+          i++;
+        } else if (c === '/' && next === '*') {
+          state = 'blockComment';
+          i += 2;
+        } else if (c === ';') {
+          const stmt = text.slice(start, i).trim();
+          if (stmt.length > 0) done.push(stmt);
+          start = i + 1;
+          i++;
+        } else {
+          i++;
+        }
+        break;
+      case 'single':
+        if (c === '\\') {
+          i += 2;
+        } else if (c === "'" && next === "'") {
+          i += 2;
+        } else if (c === "'") {
+          state = 'normal';
+          i++;
+        } else {
+          i++;
+        }
+        break;
+      case 'double':
+        if (c === '\\') {
+          i += 2;
+        } else if (c === '"' && next === '"') {
+          i += 2;
+        } else if (c === '"') {
+          state = 'normal';
+          i++;
+        } else {
+          i++;
+        }
+        break;
+      case 'backtick':
+        if (c === '`' && next === '`') {
+          i += 2;
+        } else if (c === '`') {
+          state = 'normal';
+          i++;
+        } else {
+          i++;
+        }
+        break;
+      case 'lineComment':
+        if (c === '\n') state = 'normal';
+        i++;
+        break;
+      case 'blockComment':
+        if (c === '*' && next === '/') {
+          state = 'normal';
+          i += 2;
+        } else {
+          i++;
+        }
+        break;
     }
   }
   const rest = text.slice(start);
