@@ -1,6 +1,6 @@
 # csdb-teach
 
-教学用的小型关系数据库：从 4KB 页、B+ 树索引、WAL 一直做到 SQL / GraphQL 接口，配套终端客户端、JDBC 驱动、二进制文件查看器和数据生成器。C11 写引擎，Node.js/Java 写外围工具。
+教学用的小型关系数据库：从 4KB 页、B+ 树索引、WAL 一直做到 SQL / GraphQL 接口与 MySQL Wire Protocol 兼容，配套终端客户端、二进制文件查看器和数据生成器。C11 写引擎，Node.js 写外围工具。
 
 当前版本 **v4**：单文件多表（`CSDBD004`），索引内嵌在数据文件里，页级校验和 + 预写日志。
 
@@ -16,7 +16,6 @@ inc/                    头文件
 src/                    对应实现
 scripts/
   regress.ps1           全链路回归（构建 → 导入 → serve → SQL/GraphQL → fm）
-  jdbc-smoke.ps1        JDBC 最小驱动冒烟（构建 → 起库 → 查询/更新/事务）
   import.sql            SQLite 风格的表结构参考（教学对照用）
 third_party/
   mongoose/             HTTP 服务（单文件 C 库）
@@ -25,7 +24,6 @@ tools/
   csdb-client/          终端 SQL 客户端 + 本地 GraphiQL 网页
   csdb-fm/              文件格式 TUI 查看器（页 / 记录 / B+ 树 / 布局）
   csdb-gd/              faker 造数，导出 CSV
-  csdb-jdbc/            最小 JDBC 驱动（通过 HTTP /sql 适配，JDK 17 + Maven）
 build/                  构建产物与样例库（已 gitignore）
 ```
 
@@ -46,12 +44,6 @@ cd tools/csdb-fm     && npm install && npm run build
 cd tools/csdb-gd     && npm install && npm run build
 ```
 
-JDBC 驱动需要 JDK 17+ 和 Maven：
-
-```bash
-cd tools/csdb-jdbc && mvn -DskipTests package
-```
-
 ## 快速开始
 
 ```bash
@@ -62,8 +54,8 @@ cd tools/csdb-jdbc && mvn -DskipTests package
 # 2. 重建 B+ 树索引（索引损坏或手工改过数据文件后）
 ./build/csdbm.exe build/students.csdb index
 
-# 3. 起 HTTP 服务（启动时先按 <库>.csdb-redo / .csdb-undo 恢复）
-./build/csdbm.exe build/students.csdb --serve 18080
+# 3. 起 HTTP 服务 + 可选 MySQL 兼容端口（启动时先按 <库>.csdb-redo / .csdb-undo 恢复）
+./build/csdbm.exe build/students.csdb --serve 18080 --mysql-port 18081
 ```
 
 CSV 需要 11 列、首行表头：`id,student_no,name,gender,age,major,grade,course,score,email,phone`。没有现成数据可以用 `tools/csdb-gd` 生成。
@@ -147,19 +139,21 @@ curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -
 { student(id: 500) { id name score } }
 ```
 
-## JDBC 驱动
+## JDBC / MySQL 协议
 
-`tools/csdb-jdbc` 提供最小 JDBC 驱动，通过 HTTP `/sql` 适配当前服务，URL 为：
-
-```text
-jdbc:csdb://127.0.0.1:18080
-```
-
-支持 `Statement` 查询/更新、内存 `ResultSet`、列元数据，以及 `setAutoCommit/commit/rollback` 到服务端事务的映射；暂不支持 `PreparedStatement` 和 GUI 工具所需的完整 `DatabaseMetaData`。详见 [`tools/csdb-jdbc/README.md`](tools/csdb-jdbc/README.md)。
+服务端内置 MySQL Wire Protocol 前端，客户端直接使用标准 `mysql-connector-j`，无需额外 JDBC 驱动：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
+./build/csdbm.exe build/students.csdb --serve 18080 --mysql-port 18081
 ```
+
+连接 URL：
+
+```text
+jdbc:mysql://127.0.0.1:18081/students?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&characterEncoding=utf8
+```
+
+支持 `USE`、`SHOW`、DDL/DML、事务、PreparedStatement（文本协议）与常见 `DatabaseMetaData.getTables()` 探测；也支持目录多库模式。当前实现 `mysql_native_password`（不校验用户名/密码），未实现 SSL 与二进制预处理协议。
 
 ## 文件格式（v5）
 
@@ -201,13 +195,7 @@ cd tools/csdb-gd && npm test
 
 当前结果：`csdb-fm` 21/21（内存 fixture 已同步 40B 页头与 253 条索引容量）+ TUI 冒烟通过；`csdb-client` 4/4；`csdb-gd` 11/11。`csdb-fm` 仍是只读 v4 学生布局查看器（多表库只展开目录第一张表；通用 schema 表的行按 `student_t` 固定布局解码的限制见其 README）。
 
-JDBC 驱动冒烟（含双连接并发等待/提交唤醒/死锁牺牲者回滚）：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
-```
-
-驱动代码仍只依赖 HTTP `/sql`，v7.0 第 3/4 步未改 `/sql` 返回格式；本机无 JDK/Maven，本轮未重跑该冒烟。
+MySQL 协议兼容验证：使用标准 `mysql-connector-j` 8.0.33 与 9.5.0 实测连接、`SHOW`、DDL/DML、事务回滚、PreparedStatement、`DatabaseMetaData.getTables()` 以及 80 次连续短连接回收。
 
 ## 已知限制（教学定位）
 
@@ -222,7 +210,7 @@ powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 ## 下一步
 
 - 查询层：两表 JOIN（嵌套循环起步）、非 id 列二级索引 + 优化器选索引、`IN`、多列 `GROUP BY`、多列 `UPDATE` 赋值、GraphQL 任意列过滤参数。
-- 工具层（可选增强）：`csdb-fm` 支持切换多表并解析通用 schema 表（列定义在 `TABLE_SCHEMA_OFF`）的行；有 JDK 环境时补跑 `scripts\jdbc-smoke.ps1` 并给 JDBC 冒烟增加通用表查询/变更用例。
+- 工具层（可选增强）：`csdb-fm` 支持切换多表并解析通用 schema 表（列定义在 `TABLE_SCHEMA_OFF`）的行；有 `csgv` 环境时补跑 `mysql-connector-j` 兼容冒烟并覆盖事务/并发用例。
 - 并发控制（后续真正缺的部分）：索引叶页的行级/键值级锁（消除 INSERT/DELETE 与其它事务索引读的页级互斥）；间隙锁防止范围幻读；MVCC / 快照隔离或可切换隔离级别；把工作线程池改为请求级非阻塞锁等待；把 redo 页差异归属从“整帧差异段按事务切分”细化到行级 redo 记录。
 
 ## 版本

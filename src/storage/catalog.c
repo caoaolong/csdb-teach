@@ -157,6 +157,65 @@ int db_table_list(pager_t *pg, db_lib_t *lib, char names[][DB_TABLE_NAME_LEN], i
     return out;
 }
 
+int db_table_rename(pager_t *pg, db_lib_t *lib, const char *old_name, const char *new_name)
+{
+    if (!db_table_name_ok(new_name))
+    {
+        return -1;
+    }
+    db_table_t exist;
+    if (db_table_lookup(pg, lib, new_name, &exist) == 0)
+    {
+        return 1;
+    }
+    db_table_t tbl;
+    int rc = db_table_lookup(pg, lib, old_name, &tbl);
+    if (rc == 1)
+    {
+        return 1;
+    }
+    if (rc != 0 || lib->catalog_page == 0)
+    {
+        return -1;
+    }
+    unsigned char *p = NULL;
+    if (pg->get(pg, lib->catalog_page, &p) != 0)
+    {
+        return -1;
+    }
+    page_hdr_t *h = page_hdr(p);
+    int n = (int)h->n_slots;
+    if (n < 0 || n > CAT_CAP)
+    {
+        return -1;
+    }
+    for (int i = 0; i < n; i++)
+    {
+        db_catalog_slot_t *s = cat_slot(p, i);
+        if (s->meta_page != 0 && name_eq(s->name, old_name))
+        {
+            if (pg->lock_x(pg, lib->catalog_page) != 0)
+            {
+                return -1;
+            }
+            memset(s->name, 0, sizeof(s->name));
+            snprintf(s->name, sizeof(s->name), "%.31s", new_name);
+            if (pg->mark_dirty(pg, lib->catalog_page) != 0)
+            {
+                return -1;
+            }
+            memset(tbl.name, 0, sizeof(tbl.name));
+            snprintf(tbl.name, sizeof(tbl.name), "%.31s", new_name);
+            if (db_table_store(pg, &tbl) != 0)
+            {
+                return -1;
+            }
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* 取或建目录页（1 页），追加槽位 */
 static int catalog_slot_new(pager_t *pg, db_lib_t *lib, const char *name,
                             uint32_t meta_page)
@@ -184,12 +243,30 @@ static int catalog_slot_new(pager_t *pg, db_lib_t *lib, const char *name,
         return -1;
     }
     page_hdr_t *h = page_hdr(p);
-    if (h->n_slots >= (uint16_t)CAT_CAP)
+    int n = (int)h->n_slots;
+    if (n < 0 || n > CAT_CAP)
     {
-        fprintf(stderr, "表数量已达上限 %d\n", CAT_CAP);
         return -1;
     }
-    db_catalog_slot_t *s = cat_slot(p, (int)h->n_slots);
+    int slot_i = -1;
+    for (int i = 0; i < n; i++)
+    {
+        if (cat_slot(p, i)->meta_page == 0)
+        {
+            slot_i = i;
+            break;
+        }
+    }
+    if (slot_i < 0)
+    {
+        if (n >= CAT_CAP)
+        {
+            fprintf(stderr, "表数量已达上限 %d\n", CAT_CAP);
+            return -1;
+        }
+        slot_i = n;
+    }
+    db_catalog_slot_t *s = cat_slot(p, slot_i);
     if (pg->lock_x(pg, lib->catalog_page) != 0)
     {
         return -1;
@@ -197,7 +274,10 @@ static int catalog_slot_new(pager_t *pg, db_lib_t *lib, const char *name,
     memset(s, 0, sizeof(*s));
     snprintf(s->name, sizeof(s->name), "%.31s", name);
     s->meta_page = meta_page;
-    h->n_slots = (uint16_t)(h->n_slots + 1);
+    if (slot_i == n)
+    {
+        h->n_slots = (uint16_t)(n + 1);
+    }
     return pg->mark_dirty(pg, lib->catalog_page);
 }
 

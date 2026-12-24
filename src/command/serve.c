@@ -5,6 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
+#include <dirent.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "catalog.h"
 #include "engine.h"
@@ -31,8 +36,10 @@
 typedef struct
 {
     char id[SESS_ID_MAX];
+    char db_name[64]; /* 目录多库模式下该会话 USE 选中的库；单文件模式留空 */
     txn_t *txn;
     unsigned long last_used;
+    int used; /* 槽位是否被占用；MySQL 连接关闭后可回收复用 */
     pthread_mutex_t mu; /* 同一会话的请求串行；不同会话可并发 */
 } session_slot_t;
 
@@ -51,7 +58,7 @@ static session_slot_t *session_get(const char *id)
     pthread_mutex_lock(&g_sessions_mu);
     for (size_t i = 0; i < g_session_n; i++)
     {
-        if (strcmp(g_sessions[i].id, id) == 0)
+        if (g_sessions[i].used && strcmp(g_sessions[i].id, id) == 0)
         {
             g_sessions[i].last_used = ++g_session_tick;
             session_slot_t *hit = &g_sessions[i];
@@ -59,18 +66,265 @@ static session_slot_t *session_get(const char *id)
             return hit;
         }
     }
-    if (g_session_n >= SESS_MAX)
+    session_slot_t *s = NULL;
+    for (size_t i = 0; i < g_session_n; i++)
     {
-        pthread_mutex_unlock(&g_sessions_mu);
-        return NULL;
+        if (!g_sessions[i].used)
+        {
+            s = &g_sessions[i];
+            pthread_mutex_lock(&s->mu);
+            s->used = 1;
+            s->id[0] = '\0';
+            s->db_name[0] = '\0';
+            s->txn = NULL;
+            pthread_mutex_unlock(&s->mu);
+            break;
+        }
     }
-    session_slot_t *s = &g_sessions[g_session_n++];
-    memset(s, 0, sizeof(*s));
-    pthread_mutex_init(&s->mu, NULL);
+    if (s == NULL)
+    {
+        if (g_session_n >= SESS_MAX)
+        {
+            pthread_mutex_unlock(&g_sessions_mu);
+            return NULL;
+        }
+        s = &g_sessions[g_session_n++];
+        memset(s, 0, sizeof(*s));
+        pthread_mutex_init(&s->mu, NULL);
+        s->used = 1;
+    }
     snprintf(s->id, sizeof(s->id), "%s", id);
     s->last_used = ++g_session_tick;
     pthread_mutex_unlock(&g_sessions_mu);
     return s;
+}
+
+void sql_session_release(const char *id)
+{
+    if (id == NULL)
+    {
+        return;
+    }
+    pthread_mutex_lock(&g_sessions_mu);
+    for (size_t i = 0; i < g_session_n; i++)
+    {
+        if (g_sessions[i].used && strcmp(g_sessions[i].id, id) == 0)
+        {
+            pthread_mutex_lock(&g_sessions[i].mu);
+            g_sessions[i].id[0] = '\0';
+            g_sessions[i].db_name[0] = '\0';
+            g_sessions[i].txn = NULL;
+            g_sessions[i].used = 0;
+            pthread_mutex_unlock(&g_sessions[i].mu);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_sessions_mu);
+}
+
+typedef struct server_t server_t;
+
+/* ---- 目录多库模式辅助 ------------------------------------------------ */
+
+#ifdef _WIN32
+#define CSDB_PATH_SEP '\\'
+#else
+#define CSDB_PATH_SEP '/'
+#endif
+
+static int path_is_dir(const char *path)
+{
+    struct stat st;
+    if (path == NULL || stat(path, &st) != 0)
+    {
+        return 0;
+    }
+#ifdef _WIN32
+    return (st.st_mode & _S_IFDIR) != 0;
+#else
+    return S_ISDIR(st.st_mode) != 0;
+#endif
+}
+
+static int db_name_char_ok(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+static int db_name_ok(const char *name)
+{
+    if (name == NULL || name[0] == '\0' || strlen(name) > 48)
+    {
+        return 0;
+    }
+    for (const char *p = name; *p != '\0'; p++)
+    {
+        if (!db_name_char_ok(*p))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* 去掉 .csdb 后缀的文件名 -> 库名 */
+static void db_name_from_filename(const char *fn, char *out, size_t cap)
+{
+    size_t n = strlen(fn);
+    if (n > 5 && strcmp(fn + n - 5, ".csdb") == 0)
+    {
+        n -= 5;
+    }
+    if (n >= cap)
+    {
+        n = cap - 1;
+    }
+    memcpy(out, fn, n);
+    out[n] = '\0';
+}
+
+/* 单文件模式下从路径推导库名（文件主名） */
+static void db_name_from_path(const char *path, char *out, size_t cap)
+{
+    const char *base = path;
+    for (const char *p = path; *p != '\0'; p++)
+    {
+        if (*p == '/' || *p == '\\')
+        {
+            base = p + 1;
+        }
+    }
+    db_name_from_filename(base, out, cap);
+}
+
+/* 目录模式：拼出 <dir>/<name>.csdb；存在性另行检查 */
+static int dir_build_db_path(const char *dir, const char *name, char *out, size_t cap)
+{
+    if (!db_name_ok(name))
+    {
+        return -1;
+    }
+    int n = snprintf(out, cap, "%s%c%s.csdb", dir, CSDB_PATH_SEP, name);
+    if (n < 0 || (size_t)n >= cap)
+    {
+        return -1;
+    }
+    return 0;
+}
+
+static int file_exists_regular(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) != 0)
+    {
+        return 0;
+    }
+#ifdef _WIN32
+    return (st.st_mode & _S_IFDIR) == 0;
+#else
+    return S_ISREG(st.st_mode) != 0;
+#endif
+}
+
+/* 列出目录下所有 .csdb 文件对应的库名（排序）；返回数量，-1 表示目录不可读 */
+static int dir_list_dbs(const char *dir, char names[][64], int max)
+{
+    DIR *dp = opendir(dir);
+    if (dp == NULL)
+    {
+        return -1;
+    }
+    int n = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL)
+    {
+        const char *fn = ent->d_name;
+        size_t len = strlen(fn);
+        if (len <= 5 || strcmp(fn + len - 5, ".csdb") != 0)
+        {
+            continue;
+        }
+        char nm[64];
+        db_name_from_filename(fn, nm, sizeof(nm));
+        if (!db_name_ok(nm))
+        {
+            continue;
+        }
+        char full[1024];
+        if (snprintf(full, sizeof(full), "%s%c%s", dir, CSDB_PATH_SEP, fn) >= (int)sizeof(full))
+        {
+            continue;
+        }
+        if (!file_exists_regular(full))
+        {
+            continue;
+        }
+        int dup = 0;
+        for (int i = 0; i < n; i++)
+        {
+            if (strcmp(names[i], nm) == 0)
+            {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup && n < max)
+        {
+            snprintf(names[n], 64, "%s", nm);
+            n++;
+        }
+    }
+    closedir(dp);
+    /* 简单插入排序，保证 SHOW DATABASES 输出稳定 */
+    for (int i = 1; i < n; i++)
+    {
+        char key[64];
+        snprintf(key, sizeof(key), "%s", names[i]);
+        int j = i - 1;
+        while (j >= 0 && strcmp(names[j], key) > 0)
+        {
+            memmove(names[j + 1], names[j], 64);
+            j--;
+        }
+        snprintf(names[j + 1], 64, "%s", key);
+    }
+    return n;
+}
+
+/* 在目录模式下创建一个空 v4 库文件（原子替换，无 redo/undo 残留） */
+static int dir_create_empty_db(const char *path)
+{
+    char tmp[1100];
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
+    {
+        return -1;
+    }
+    remove(tmp);
+    pager_t *pg = pager_create(tmp);
+    if (pg == NULL)
+    {
+        return -1;
+    }
+    pg->disable_redo(pg);
+    if (db_lib_init(pg) != 0 || pg->flush(pg) != 0)
+    {
+        pg->close(pg);
+        remove(tmp);
+        return -1;
+    }
+    pg->close(pg);
+    if (rename(tmp, path) != 0)
+    {
+        remove(tmp);
+        return -1;
+    }
+    char side[1200];
+    snprintf(side, sizeof(side), "%s-redo", path);
+    remove(side);
+    snprintf(side, sizeof(side), "%s-undo", path);
+    remove(side);
+    return 0;
 }
 
 /* 旧式学生表 SQL INSERT：把解析器收集的原始值列表还原成 CSV，再走原有校验 */
@@ -115,10 +369,11 @@ typedef struct sql_job
 } sql_job_t;
 
 /* HTTP 服务器对象 */
-typedef struct server_t
+struct server_t
 {
     struct mg_mgr mgr;
     const char *db_path;
+    int is_dir;       /* db_path 是目录：按目录内 *.csdb 多库模式运行 */
     int port;
     char addr[64];
     int mgr_initialized;
@@ -144,7 +399,35 @@ typedef struct server_t
                       const char *session_id);
     char *(*exec_graphql)(struct server_t *server, const char *query,
                           const char *vars_json, const char *session_id);
-} server_t;
+};
+
+/* 为一条需要数据库的语句解析出 .csdb 文件路径。
+ * 单文件模式：始终绑定启动文件；目录模式：必须先用 USE 选择库。 */
+static int resolve_session_db(const server_t *server, const session_slot_t *sess,
+                              char *out, size_t cap, char *err, size_t errcap)
+{
+    if (!server->is_dir)
+    {
+        snprintf(out, cap, "%s", server->db_path);
+        return 0;
+    }
+    if (sess == NULL || sess->db_name[0] == '\0')
+    {
+        snprintf(err, errcap, "未指定默认库，请先 USE <库名>（可用 SHOW DATABASES 查看库列表）");
+        return 1;
+    }
+    if (dir_build_db_path(server->db_path, sess->db_name, out, cap) != 0)
+    {
+        snprintf(err, errcap, "库名非法: %s", sess->db_name);
+        return 1;
+    }
+    if (!file_exists_regular(out))
+    {
+        snprintf(err, errcap, "数据库不存在: %s（请重新 USE <库名>）", sess->db_name);
+        return 1;
+    }
+    return 0;
+}
 
 static int server_init(server_t *server, const char *db_path, int port);
 static int server_listen(server_t *server);
@@ -595,6 +878,7 @@ static int server_init(server_t *server, const char *db_path, int port)
     }
 
     server->db_path = db_path;
+    server->is_dir = path_is_dir(db_path);
     server->port = port;
     server->addr[0] = '\0';
     server->mgr_initialized = 0;
@@ -679,6 +963,14 @@ server_print_banner();
     fprintf(stderr, "  GET  /health\n");
     fprintf(stderr, "  POST /sql\n");
     fprintf(stderr, "  POST /graphql\n");
+    if (server->is_dir)
+    {
+        fprintf(stderr, "dir=%s（目录多库模式，未指定默认库，请先 USE <库名>）\n", server->db_path);
+    }
+    else
+    {
+        fprintf(stderr, "db=%s\n", server->db_path);
+    }
     fprintf(stderr, "服务启动状态: 已启动 %s\n", server->addr);
     fflush(stderr);
 
@@ -846,7 +1138,7 @@ static int sql_collect_row(const row_view_t *rv, void *ctx)
 {
     sql_collect_t *c = (sql_collect_t *)ctx;
     const row_desc_t *d = rv->desc;
-    char csv[4096];
+    char csv[16384];
     if (c->st == NULL || c->st->nproj == 0)
     {
         if (row_view_to_csv(d, rv->row, csv, sizeof(csv)) != 0)
@@ -860,7 +1152,7 @@ static int sql_collect_row(const row_view_t *rv, void *ctx)
         csv[0] = '\0';
         for (int i = 0; i < c->st->nproj; i++)
         {
-            char cell[2200];
+            char cell[8192];
             int col = row_desc_col_index(d, c->st->proj_name[i]);
             if (col < 0 || row_view_cell_csv(d, rv->row, col, cell, sizeof(cell)) != 0)
             {
@@ -1154,7 +1446,11 @@ static int agg_columns_json(const stmt_t *st, char *out, size_t cap)
     for (int i = 0; i < n; i++)
     {
         char lab[96];
-        if (st->nsel > 0 && !st->sel_is_agg[i])
+        if (st->nsel > 0 && st->sel_alias[i][0] != '\0')
+        {
+            snprintf(lab, sizeof(lab), "%s", st->sel_alias[i]);
+        }
+        else if (st->nsel > 0 && !st->sel_is_agg[i])
         {
             snprintf(lab, sizeof(lab), "%s", st->sel_col_name[i]);
         }
@@ -1164,6 +1460,10 @@ static int agg_columns_json(const stmt_t *st, char *out, size_t cap)
             if (ai < 0 || ai >= st->nagg)
             {
                 snprintf(lab, sizeof(lab), "?");
+            }
+            else if (st->agg_alias[ai][0] != '\0')
+            {
+                snprintf(lab, sizeof(lab), "%s", st->agg_alias[ai]);
             }
             else
             {
@@ -1220,34 +1520,6 @@ static char *json_ok(rows_t *r, const char *extra)
     return json_ok_cols(r, extra, NULL);
 }
 
-/* 从 .csdb 路径取库名（去掉目录与 .csdb 后缀） */
-static void db_name_from_path(const char *path, char *out, size_t cap)
-{
-    const char *base = path;
-    for (const char *p = path; *p != '\0'; p++)
-    {
-        if (*p == '/' || *p == '\\')
-        {
-            base = p + 1;
-        }
-    }
-    snprintf(out, cap, "%s", base);
-    size_t n = strlen(out);
-    if (n >= 5)
-    {
-        const char *ext = out + n - 5;
-        int is_csdb = ext[0] == '.' &&
-                      (ext[1] == 'c' || ext[1] == 'C') &&
-                      (ext[2] == 's' || ext[2] == 'S') &&
-                      (ext[3] == 'd' || ext[3] == 'D') &&
-                      (ext[4] == 'b' || ext[4] == 'B');
-        if (is_csdb)
-        {
-            out[n - 5] = '\0';
-        }
-    }
-}
-
 static char *json_err(const char *msg)
 {
     size_t cap = strlen(msg) * 2 + 32;
@@ -1288,10 +1560,798 @@ static char *json_db_err(const char *fallback)
     return json_err(fallback);
 }
 
+/* ---- 扩展 DDL/DML 辅助：INSERT 默认值/自增、ALTER TABLE ---- */
+
+/* 将语句第 ridx 行的原始值按列清单/默认值/AUTO_INCREMENT 展开为完整一行 */
+static int prepare_schema_insert_row(pager_t *pg, const db_header_t *hdr,
+                                     const table_schema_t *sch, const stmt_t *st,
+                                     int ridx, const char *vals_out[GEN_MAX_COLS],
+                                     char stor[GEN_MAX_COLS][128],
+                                     uint32_t *null_mask_out,
+                                     char *err, size_t cap)
+{
+    int src[GEN_MAX_COLS];
+    for (int i = 0; i < GEN_MAX_COLS; i++)
+    {
+        src[i] = -1;
+        vals_out[i] = NULL;
+        stor[i][0] = '\0';
+    }
+    *null_mask_out = 0;
+    if (ridx < 0 || ridx >= st->nins_rows)
+    {
+        snprintf(err, cap, "INSERT 行下标非法");
+        return -1;
+    }
+    int nvals = st->nins;
+    if (st->nins_cols > 0)
+    {
+        if (nvals != st->nins_cols)
+        {
+            snprintf(err, cap, "列数与 VALUES 值数量不一致");
+            return -1;
+        }
+        for (int j = 0; j < st->nins_cols; j++)
+        {
+            int col = -1;
+            for (int i = 0; i < (int)sch->ncols; i++)
+            {
+                if (strcmp(sch->cols[i].name, st->ins_col_names[j]) == 0)
+                {
+                    col = i;
+                    break;
+                }
+            }
+            if (col < 0)
+            {
+                snprintf(err, cap, "未知列: %s", st->ins_col_names[j]);
+                return -1;
+            }
+            if (src[col] >= 0)
+            {
+                snprintf(err, cap, "列重复: %s", st->ins_col_names[j]);
+                return -1;
+            }
+            src[col] = j;
+        }
+    }
+    else
+    {
+        if (nvals != (int)sch->ncols)
+        {
+            snprintf(err, cap, "列数不匹配：表有 %u 列，VALUES 给了 %d 个",
+                     (unsigned)sch->ncols, nvals);
+            return -1;
+        }
+        for (int i = 0; i < (int)sch->ncols; i++)
+        {
+            src[i] = i;
+        }
+    }
+    uint32_t nmask = st->ins_rows_null[ridx];
+    uint32_t dmask = st->ins_rows_default[ridx];
+    for (int i = 0; i < (int)sch->ncols; i++)
+    {
+        const gcol_def_t *c = &sch->cols[i];
+        int gi = src[i];
+        int is_null = 0;
+        const char *val = NULL;
+        int want_default = 0;
+        if (gi >= 0)
+        {
+            if (dmask & (1u << gi))
+            {
+                want_default = 1;
+                gi = -1;
+            }
+            else if (nmask & (1u << gi))
+            {
+                is_null = 1;
+            }
+            else
+            {
+                const char *raw = st->ins_rows[ridx][gi];
+                val = (raw != NULL) ? raw : "";
+            }
+        }
+        else
+        {
+            want_default = 1;
+        }
+        int auto_col = (c->flags & GCOL_FLAG_AUTO_INC) != 0;
+        if (gi < 0)
+        {
+            if (auto_col && (want_default || is_null))
+            {
+                int64_t mx = 0;
+                int found = 0;
+                if (genrow_max_int(pg, hdr, sch, i, &mx, &found) != 0)
+                {
+                    snprintf(err, cap, "读取自增列 %s 当前最大值失败", c->name);
+                    return -1;
+                }
+                int64_t nv = found ? mx + 1 : 1;
+                if (nv > INT32_MAX)
+                {
+                    snprintf(err, cap, "自增列 %s 已超出整数范围", c->name);
+                    return -1;
+                }
+                snprintf(stor[i], sizeof(stor[i]), "%lld", (long long)nv);
+                val = stor[i];
+                is_null = 0;
+            }
+            else if (want_default)
+            {
+                if (c->has_default)
+                {
+                    snprintf(stor[i], sizeof(stor[i]), "%s", c->dflt);
+                    val = stor[i];
+                }
+                else if (c->not_null)
+                {
+                    snprintf(err, cap, "列 %s 为 NOT NULL 且缺少值（无 DEFAULT）", c->name);
+                    return -1;
+                }
+                else
+                {
+                    val = "";
+                    is_null = 1;
+                }
+            }
+            else if (is_null)
+            {
+                if (c->not_null)
+                {
+                    snprintf(err, cap, "列 %s 为 NOT NULL，不能插入 NULL", c->name);
+                    return -1;
+                }
+                val = "";
+            }
+            else
+            {
+                val = "";
+                is_null = 1;
+            }
+        }
+        else if (is_null && auto_col)
+        {
+            /* 显式 INSERT ... (NULL, ...) 到自增主键：自动生成 */
+            int64_t mx = 0;
+            int found = 0;
+            if (genrow_max_int(pg, hdr, sch, i, &mx, &found) != 0)
+            {
+                snprintf(err, cap, "读取自增列 %s 当前最大值失败", c->name);
+                return -1;
+            }
+            int64_t nv = found ? mx + 1 : 1;
+            if (nv > INT32_MAX)
+            {
+                snprintf(err, cap, "自增列 %s 已超出整数范围", c->name);
+                return -1;
+            }
+            snprintf(stor[i], sizeof(stor[i]), "%lld", (long long)nv);
+            val = stor[i];
+            is_null = 0;
+        }
+        if (is_null)
+        {
+            *null_mask_out |= (1u << i);
+            vals_out[i] = "";
+        }
+        else
+        {
+            vals_out[i] = (val != NULL) ? val : "";
+        }
+    }
+    return 0;
+}
+
+static const char *const LEGACY_COLS[11] = {
+    "id", "student_no", "name", "gender", "age", "major",
+    "grade", "course", "score", "email", "phone"};
+
+/* 旧式学生表一行 INSERT：还原成 11 列 CSV 后走原有校验。
+ * auto_id 仅在列清单省略 id 时使用（>0 有效）。 */
+static int legacy_insert_from_row(const stmt_t *st, int ridx, int64_t auto_id, stmt_t *out)
+{
+    char cells[GEN_MAX_COLS][256];
+    for (int i = 0; i < 11; i++)
+    {
+        cells[i][0] = '\0';
+    }
+    if (ridx < 0 || ridx >= st->nins_rows)
+    {
+        return 1;
+    }
+    uint32_t nmask = st->ins_rows_null[ridx];
+    if (st->nins_cols > 0)
+    {
+        if (st->nins != st->nins_cols)
+        {
+            return 1;
+        }
+        /* 默认值：文本空串，整数 0 */
+        for (int i = 0; i < 11; i++)
+        {
+            if (i == 0 || i == 4 || i == 8)
+            {
+                snprintf(cells[i], sizeof(cells[i]), "0");
+            }
+        }
+        int saw_id = 0;
+        for (int j = 0; j < st->nins_cols; j++)
+        {
+            int dst = -1;
+            for (int i = 0; i < 11; i++)
+            {
+                if (strcmp(LEGACY_COLS[i], st->ins_col_names[j]) == 0)
+                {
+                    dst = i;
+                    break;
+                }
+            }
+            if (dst < 0)
+            {
+                return 1;
+            }
+            if (dst == 0)
+            {
+                saw_id = 1;
+            }
+            if (nmask & (1u << j))
+            {
+                snprintf(cells[dst], sizeof(cells[dst]), "%s",
+                         (dst == 4 || dst == 8) ? "0" : "");
+            }
+            else
+            {
+                snprintf(cells[dst], sizeof(cells[dst]), "%s", st->ins_rows[ridx][j]);
+            }
+        }
+        if (!saw_id && auto_id > 0)
+        {
+            snprintf(cells[0], sizeof(cells[0]), "%lld", (long long)auto_id);
+        }
+        if (!saw_id && auto_id <= 0)
+        {
+            return 2; /* 缺少 id 且无法自动生成 */
+        }
+    }
+    else
+    {
+        if (st->nins != 11)
+        {
+            return 1;
+        }
+        for (int i = 0; i < 11; i++)
+        {
+            if (nmask & (1u << i))
+            {
+                snprintf(cells[i], sizeof(cells[i]), "%s", (i == 4 || i == 8) ? "0" : "");
+            }
+            else
+            {
+                snprintf(cells[i], sizeof(cells[i]), "%s", st->ins_rows[ridx][i]);
+            }
+        }
+    }
+    char csv[11 * 280];
+    size_t pos = 0;
+    csv[0] = '\0';
+    for (int i = 0; i < 11; i++)
+    {
+        int w = snprintf(csv + pos, sizeof(csv) - pos, "%s%s", i > 0 ? "," : "", cells[i]);
+        if (w < 0 || (size_t)w >= sizeof(csv) - pos)
+        {
+            return 1;
+        }
+        pos += (size_t)w;
+    }
+    memset(out, 0, sizeof(*out));
+    if (stmt_parse_insert(csv, out) != 0)
+    {
+        return 1;
+    }
+    snprintf(out->table, sizeof(out->table), "%s", st->table);
+    out->nowait = st->nowait;
+    return 0;
+}
+
+/* 扫描旧式学生表当前最大 id；失败返回 -1 */
+static int legacy_max_id(const char *db_path, txn_t *txn, int64_t *max_out)
+{
+    int64_t best = 0;
+    pager_t *pg = pager_open_txn(db_path, 0, txn);
+    if (pg == NULL)
+    {
+        return -1;
+    }
+    db_lib_t lib;
+    db_table_t tbl;
+    if (db_lib_load(pg, &lib) != 0 ||
+        db_table_lookup(pg, &lib, "students", &tbl) != 0)
+    {
+        pg->close(pg);
+        return -1;
+    }
+    uint32_t page = tbl.hdr.data_first;
+    while (page != 0)
+    {
+        unsigned char *p = NULL;
+        if (pg->get(pg, page, &p) != 0)
+        {
+            pg->close(pg);
+            return -1;
+        }
+        const page_hdr_t *h = page_hdr_c(p);
+        uint32_t next = h->next_page;
+        for (uint32_t s = 0; s < h->n_slots; s++)
+        {
+            const unsigned char *row = p + page_slot_off(s, tbl.hdr.row_size);
+            int64_t id = 0;
+            memcpy(&id, row, 8);
+            if (id > best)
+            {
+                best = id;
+            }
+        }
+        page = next;
+    }
+    pg->close(pg);
+    *max_out = best;
+    return 0;
+}
+
+typedef struct
+{
+    char vals[GEN_MAX_COLS][256];
+    uint32_t null_mask;
+} alter_row_t;
+
+/* ALTER TABLE 执行：读旧表全部行，按新 schema 重建表并回灌数据。
+ * 返回 0 成功，1 表不存在，-1 失败（err 带原因）。 */
+static int exec_alter_table(const char *db_path, const stmt_t *st,
+                            char *msg, size_t msgcap, char *err, size_t errcap)
+{
+    pager_t *pg = pager_open(db_path, 1);
+    if (pg == NULL)
+    {
+        snprintf(err, errcap, "打开数据文件失败");
+        return -1;
+    }
+    db_lib_t lib;
+    db_table_t tbl;
+    int rc = db_lib_load(pg, &lib);
+    if (rc == 0)
+    {
+        rc = db_table_lookup(pg, &lib, st->table, &tbl);
+    }
+    if (rc == 1)
+    {
+        pg->close(pg);
+        snprintf(err, errcap, "表不存在: %s", st->table);
+        return 1;
+    }
+    if (rc != 0)
+    {
+        pg->close(pg);
+        snprintf(err, errcap, "表目录损坏");
+        return -1;
+    }
+    if (st->alter_op == ALTER_RENAME_TABLE)
+    {
+        int r = db_table_rename(pg, &lib, st->table, st->alter_new_name);
+        pg->close(pg);
+        if (r == 0)
+        {
+            (void)redo_checkpoint(db_path);
+            snprintf(msg, msgcap, "表 %s 已重命名为 %s", st->table, st->alter_new_name);
+            return 0;
+        }
+        if (r == 1)
+        {
+            snprintf(err, errcap, "新表名已存在或旧表不存在: %s", st->alter_new_name);
+            return 1;
+        }
+        snprintf(err, errcap, "重命名表失败");
+        return -1;
+    }
+    if (st->alter_op == ALTER_NOOP || st->alter_op == ALTER_NONE)
+    {
+        pg->close(pg);
+        snprintf(msg, msgcap, "索引/约束变更已接受（教学版仅维护主键索引）");
+        return 0;
+    }
+    if (tbl.hdr.version != DB_TABLE_VERSION_SCHEMA)
+    {
+        pg->close(pg);
+        snprintf(err, errcap, "固定 11 列学生表不支持 ALTER TABLE（请对通用表操作）");
+        return -1;
+    }
+    table_schema_t osch;
+    if (schema_load(pg, tbl.hdr.meta_page, &osch) != 0)
+    {
+        pg->close(pg);
+        snprintf(err, errcap, "表结构定义损坏");
+        return -1;
+    }
+    gcol_def_t ndefs[GEN_MAX_COLS];
+    int nnew = 0;
+    int src[GEN_MAX_COLS];
+    for (int i = 0; i < GEN_MAX_COLS; i++) src[i] = -1;
+
+    int old_index = -1;
+    if (st->alter_op == ALTER_DROP_COLUMN || st->alter_op == ALTER_MODIFY_COLUMN ||
+        st->alter_op == ALTER_CHANGE_COLUMN)
+    {
+        for (int i = 0; i < (int)osch.ncols; i++)
+        {
+            if (strcmp(osch.cols[i].name, st->alter_name) == 0)
+            {
+                old_index = i;
+                break;
+            }
+        }
+        if (old_index < 0)
+        {
+            pg->close(pg);
+            snprintf(err, errcap, "列不存在: %s", st->alter_name);
+            return -1;
+        }
+    }
+    if (st->alter_op == ALTER_ADD_COLUMN)
+    {
+        for (int i = 0; i < (int)osch.ncols; i++)
+        {
+            if (strcmp(osch.cols[i].name, st->alter_def.name) == 0)
+            {
+                pg->close(pg);
+                snprintf(err, errcap, "列已存在: %s", st->alter_def.name);
+                return -1;
+            }
+            ndefs[nnew] = osch.cols[i];
+            src[nnew] = i;
+            nnew++;
+        }
+        if (nnew >= GEN_MAX_COLS)
+        {
+            pg->close(pg);
+            snprintf(err, errcap, "列数不能超过 %d", GEN_MAX_COLS);
+            return -1;
+        }
+        ndefs[nnew] = st->alter_def;
+        src[nnew] = -1;
+        nnew++;
+    }
+    else if (st->alter_op == ALTER_DROP_COLUMN)
+    {
+        if (osch.ncols <= 1)
+        {
+            pg->close(pg);
+            snprintf(err, errcap, "不能删除最后一列");
+            return -1;
+        }
+        for (int i = 0; i < (int)osch.ncols; i++)
+        {
+            if (i == old_index) continue;
+            ndefs[nnew] = osch.cols[i];
+            src[nnew] = i;
+            nnew++;
+        }
+    }
+    else if (st->alter_op == ALTER_MODIFY_COLUMN)
+    {
+        if (strcmp(st->alter_def.name, st->alter_name) != 0)
+        {
+            pg->close(pg);
+            snprintf(err, errcap, "MODIFY 不能改名，请使用 CHANGE COLUMN");
+            return -1;
+        }
+        for (int i = 0; i < (int)osch.ncols; i++)
+        {
+            ndefs[nnew] = (i == old_index) ? st->alter_def : osch.cols[i];
+            src[nnew] = i;
+            nnew++;
+        }
+    }
+    else if (st->alter_op == ALTER_CHANGE_COLUMN)
+    {
+        for (int i = 0; i < (int)osch.ncols; i++)
+        {
+            if (i != old_index && strcmp(osch.cols[i].name, st->alter_def.name) == 0)
+            {
+                pg->close(pg);
+                snprintf(err, errcap, "列名已存在: %s", st->alter_def.name);
+                return -1;
+            }
+        }
+        for (int i = 0; i < (int)osch.ncols; i++)
+        {
+            ndefs[nnew] = (i == old_index) ? st->alter_def : osch.cols[i];
+            src[nnew] = i;
+            nnew++;
+        }
+    }
+    else
+    {
+        pg->close(pg);
+        snprintf(err, errcap, "不支持的 ALTER TABLE 操作");
+        return -1;
+    }
+    table_schema_t nsch;
+    if (schema_from_coldefs(&nsch, ndefs, nnew, err, errcap) != 0)
+    {
+        pg->close(pg);
+        return -1;
+    }
+
+    row_desc_t od;
+    if (row_desc_schema(&od, &osch) != 0)
+    {
+        pg->close(pg);
+        snprintf(err, errcap, "表结构定义损坏");
+        return -1;
+    }
+    alter_row_t **rows = NULL;
+    int nrows = 0;
+    int rowcap = 0;
+    int fail = 0;
+    uint32_t page = tbl.hdr.data_first;
+    while (page != 0 && !fail)
+    {
+        unsigned char *p = NULL;
+        if (pg->get(pg, page, &p) != 0)
+        {
+            snprintf(err, errcap, "读取表数据失败");
+            fail = 1;
+            break;
+        }
+        const page_hdr_t *h = page_hdr_c(p);
+        uint32_t next = h->next_page;
+        for (uint32_t s = 0; s < h->n_slots && !fail; s++)
+        {
+            const unsigned char *row = p + page_slot_off(s, tbl.hdr.row_size);
+            if (!row_view_alive(&od, row))
+            {
+                continue;
+            }
+            if (nrows >= rowcap)
+            {
+                int ncap = (rowcap == 0) ? 64 : rowcap * 2;
+                alter_row_t **g = (alter_row_t **)realloc(rows, (size_t)ncap * sizeof(*rows));
+                if (g == NULL)
+                {
+                    snprintf(err, errcap, "内存不足");
+                    fail = 1;
+                    break;
+                }
+                rows = g;
+                rowcap = ncap;
+            }
+            alter_row_t *ar = (alter_row_t *)calloc(1, sizeof(*ar));
+            if (ar == NULL)
+            {
+                snprintf(err, errcap, "内存不足");
+                fail = 1;
+                break;
+            }
+            for (int i = 0; i < (int)osch.ncols; i++)
+            {
+                if (row_view_is_null(&od, row, i))
+                {
+                    ar->null_mask |= (1u << i);
+                }
+                else if (row_view_get_text(&od, row, i, ar->vals[i], sizeof(ar->vals[i])) != 0)
+                {
+                    snprintf(err, errcap, "读取列 %s 数据失败", osch.cols[i].name);
+                    fail = 1;
+                    break;
+                }
+            }
+            if (fail)
+            {
+                free(ar);
+                break;
+            }
+            rows[nrows++] = ar;
+        }
+        page = next;
+    }
+
+    /* 构建新行并在删表前完成全部校验（类型/NOT NULL/主键重复） */
+    alter_row_t **newrows = NULL;
+    if (!fail && nrows > 0)
+    {
+        newrows = (alter_row_t **)calloc((size_t)nrows, sizeof(*newrows));
+        if (newrows == NULL)
+        {
+            snprintf(err, errcap, "内存不足");
+            fail = 1;
+        }
+    }
+    int pkcol = -1;
+    for (int i = 0; i < nnew; i++)
+    {
+        if (strcmp(ndefs[i].name, "id") == 0 && ndefs[i].type == GCOL_INT)
+        {
+            pkcol = i;
+            break;
+        }
+    }
+    int64_t *pks = NULL;
+    if (!fail && nrows > 0)
+    {
+        pks = (int64_t *)malloc((size_t)nrows * sizeof(*pks));
+        if (pks == NULL)
+        {
+            snprintf(err, errcap, "内存不足");
+            fail = 1;
+        }
+    }
+    for (int r = 0; r < nrows && !fail; r++)
+    {
+        alter_row_t *nr = (alter_row_t *)calloc(1, sizeof(*nr));
+        if (nr == NULL)
+        {
+            snprintf(err, errcap, "内存不足");
+            fail = 1;
+            break;
+        }
+        for (int i = 0; i < nnew; i++)
+        {
+            int oi = src[i];
+            if (oi >= 0)
+            {
+                snprintf(nr->vals[i], sizeof(nr->vals[i]), "%s", rows[r]->vals[oi]);
+                if (rows[r]->null_mask & (1u << oi))
+                {
+                    nr->null_mask |= (1u << i);
+                }
+            }
+            else
+            {
+                const gcol_def_t *c = &ndefs[i];
+                int auto_col = (c->flags & GCOL_FLAG_AUTO_INC) ||
+                               ((c->flags & GCOL_FLAG_PRIMARY) && c->type == GCOL_INT);
+                if (auto_col)
+                {
+                    snprintf(nr->vals[i], sizeof(nr->vals[i]), "%d", r + 1);
+                }
+                else if (c->has_default)
+                {
+                    snprintf(nr->vals[i], sizeof(nr->vals[i]), "%s", c->dflt);
+                }
+                else if (c->not_null)
+                {
+                    snprintf(err, errcap, "新增列 %s 为 NOT NULL 且没有 DEFAULT，无法回填 %d 行",
+                             c->name, nrows);
+                    free(nr);
+                    fail = 1;
+                    break;
+                }
+                else
+                {
+                    nr->null_mask |= (1u << i);
+                }
+            }
+        }
+        if (fail)
+        {
+            break;
+        }
+        const char *vptrs[GEN_MAX_COLS];
+        for (int i = 0; i < nnew; i++) vptrs[i] = nr->vals[i];
+        unsigned char tmprow[PAGE_BODY_SIZE];
+        char e2[192];
+        e2[0] = '\0';
+        if (schema_encode_row(&nsch, vptrs, nr->null_mask, nnew, tmprow,
+                              sizeof(tmprow), e2, sizeof(e2)) != 0)
+        {
+            snprintf(err, errcap, "第 %d 行无法转换：%s", r + 1, e2[0] ? e2 : "类型不兼容");
+            free(nr);
+            fail = 1;
+            break;
+        }
+        if (pkcol >= 0)
+        {
+            if (nr->null_mask & (1u << pkcol))
+            {
+                snprintf(err, errcap, "第 %d 行主键 id 为 NULL", r + 1);
+                free(nr);
+                fail = 1;
+                break;
+            }
+            char *end = NULL;
+            long long idv = strtoll(nr->vals[pkcol], &end, 10);
+            if (end == nr->vals[pkcol] || *end != '\0' || idv <= 0)
+            {
+                snprintf(err, errcap, "第 %d 行主键 id 必须为正整数", r + 1);
+                free(nr);
+                fail = 1;
+                break;
+            }
+            for (int q = 0; q < r; q++)
+            {
+                if (pks[q] == (int64_t)idv)
+                {
+                    snprintf(err, errcap, "第 %d 行主键重复: %lld", r + 1, idv);
+                    fail = 1;
+                    break;
+                }
+            }
+            if (fail)
+            {
+                free(nr);
+                break;
+            }
+            pks[r] = (int64_t)idv;
+        }
+        newrows[r] = nr;
+    }
+
+    if (!fail)
+    {
+        if (db_table_drop(pg, &lib, st->table) != 0)
+        {
+            snprintf(err, errcap, "重建表失败（删除旧表出错）");
+            fail = 1;
+        }
+    }
+    db_table_t ntbl;
+    if (!fail)
+    {
+        if (db_table_create_schema(pg, &lib, st->table, &nsch, &ntbl) != 0)
+        {
+            snprintf(err, errcap, "重建表失败（创建新表出错）");
+            fail = 1;
+        }
+    }
+    if (!fail)
+    {
+        for (int r = 0; r < nrows; r++)
+        {
+            const char *vptrs[GEN_MAX_COLS];
+            for (int i = 0; i < nnew; i++) vptrs[i] = newrows[r]->vals[i];
+            gen_insert_out_t go;
+            memset(&go, 0, sizeof(go));
+            char e2[192];
+            e2[0] = '\0';
+            if (genrow_insert(db_path, 0, pg, &ntbl.hdr, &nsch, vptrs,
+                              newrows[r]->null_mask, nnew, &go, e2, sizeof(e2)) != 0)
+            {
+                snprintf(err, errcap, "回填数据失败：%s", e2[0] ? e2 : "未知错误");
+                fail = 1;
+                break;
+            }
+        }
+    }
+    pg->close(pg);
+    if (rows != NULL)
+    {
+        for (int i = 0; i < nrows; i++) free(rows[i]);
+        free(rows);
+    }
+    if (newrows != NULL)
+    {
+        for (int i = 0; i < nrows; i++) free(newrows[i]);
+        free(newrows);
+    }
+    free(pks);
+    if (fail)
+    {
+        return -1;
+    }
+    (void)redo_checkpoint(db_path);
+    snprintf(msg, msgcap, "表 %s 已修改（%d 行，%u 列）", st->table, nrows, (unsigned)nnew);
+    return 0;
+}
 static char *server_exec_sql_locked(server_t *server, const char *sql,
                                     session_slot_t *sess)
 {
-    const char *db_path = server->db_path;
+    const char *db_path = NULL;
+    char db_buf[1024];
+    char derr[256];
+    derr[0] = '\0';
 
     /* 恢复只在进程启动（main）做一次；请求中重放会打断活动事务 */
 
@@ -1299,7 +2359,237 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
     memset(&st, 0, sizeof(st));
     if (sql_parse(sql, &st) != 0)
     {
-        return json_err("SQL 解析失败（支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/DESCRIBE/BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE/CHECKPOINT）");
+        const char *pe = sql_last_error();
+        if (pe != NULL && pe[0] != '\0')
+        {
+            return json_err(pe);
+        }
+        return json_err("SQL 解析失败（支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/ALTER/USE/BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE/CHECKPOINT）");
+    }
+
+    /* CREATE / DROP DATABASE：目录模式下对应增删 <库名>.csdb 文件 */
+    if (st.type == STMT_CREATE_DATABASE || st.type == STMT_DROP_DATABASE)
+    {
+        rows_t r;
+        memset(&r, 0, sizeof(r));
+        if (sess->txn != NULL && sess->txn->is_active(sess->txn))
+        {
+            return json_err("事务内不支持 CREATE/DROP DATABASE，请先 COMMIT 或 ROLLBACK");
+        }
+        if (!db_name_ok(st.db_name))
+        {
+            return json_err("库名非法（只允许字母、数字、下划线、连字符）");
+        }
+        if (!server->is_dir)
+        {
+            char cur[64];
+            db_name_from_path(server->db_path, cur, sizeof(cur));
+            if (cur[0] == '\0') snprintf(cur, sizeof(cur), "csdb");
+            if (st.type == STMT_CREATE_DATABASE && strcmp(cur, st.db_name) == 0)
+            {
+                char extra[128];
+                snprintf(extra, sizeof(extra), "数据库已存在: %s", cur);
+                return json_ok(&r, extra);
+            }
+            return json_err("单文件模式不支持 CREATE/DROP DATABASE");
+        }
+        char path[1024];
+        if (dir_build_db_path(server->db_path, st.db_name, path, sizeof(path)) != 0)
+        {
+            return json_err("库名非法或路径过长");
+        }
+        if (st.type == STMT_CREATE_DATABASE)
+        {
+            if (file_exists_regular(path))
+            {
+                if (st.if_not_exists)
+                {
+                    char extra[128];
+                    snprintf(extra, sizeof(extra), "数据库已存在: %s", st.db_name);
+                    return json_ok(&r, extra);
+                }
+                char em[256];
+                snprintf(em, sizeof(em), "数据库已存在: %s", st.db_name);
+                return json_err(em);
+            }
+            if (dir_create_empty_db(path) != 0)
+            {
+                return json_err("创建数据库文件失败");
+            }
+            char extra[128];
+            snprintf(extra, sizeof(extra), "已创建数据库 %s", st.db_name);
+            return json_ok(&r, extra);
+        }
+        if (!file_exists_regular(path))
+        {
+            if (st.if_exists)
+            {
+                char extra[128];
+                snprintf(extra, sizeof(extra), "数据库不存在: %s", st.db_name);
+                return json_ok(&r, extra);
+            }
+            char em[256];
+            snprintf(em, sizeof(em), "数据库不存在: %s", st.db_name);
+            return json_err(em);
+        }
+        if (remove(path) != 0)
+        {
+            return json_err("删除数据库文件失败");
+        }
+        char side[1200];
+        snprintf(side, sizeof(side), "%s-redo", path);
+        remove(side);
+        snprintf(side, sizeof(side), "%s-undo", path);
+        remove(side);
+        if (strcmp(sess->db_name, st.db_name) == 0)
+        {
+            sess->db_name[0] = '\0';
+        }
+        char extra[128];
+        snprintf(extra, sizeof(extra), "已删除数据库 %s", st.db_name);
+        return json_ok(&r, extra);
+    }
+
+    /* USE <库名>：仅切换当前会话的默认库 */
+    if (st.type == STMT_USE)
+    {
+        rows_t r;
+        memset(&r, 0, sizeof(r));
+        if (!server->is_dir)
+        {
+            char cur[64];
+            db_name_from_path(server->db_path, cur, sizeof(cur));
+            if (strcmp(cur, st.use_db) == 0)
+            {
+                char extra[128];
+                snprintf(extra, sizeof(extra), "当前数据库: %s", cur);
+                return json_ok(&r, extra);
+            }
+            char em[256];
+            snprintf(em, sizeof(em), "数据库不存在: %s（单文件模式仅绑定 %s）",
+                     st.use_db, cur[0] ? cur : "csdb");
+            return json_err(em);
+        }
+        if (!db_name_ok(st.use_db))
+        {
+            return json_err("库名非法（只允许字母、数字、下划线、连字符）");
+        }
+        char path[1024];
+        if (dir_build_db_path(server->db_path, st.use_db, path, sizeof(path)) != 0 ||
+            !file_exists_regular(path))
+        {
+            char em[256];
+            snprintf(em, sizeof(em), "数据库不存在: %s（可用 SHOW DATABASES 查看）", st.use_db);
+            return json_err(em);
+        }
+        if (sess->txn != NULL && sess->txn->is_active(sess->txn))
+        {
+            return json_err("事务内不支持切换数据库，请先 COMMIT 或 ROLLBACK");
+        }
+        snprintf(sess->db_name, sizeof(sess->db_name), "%s", st.use_db);
+        char extra[128];
+        snprintf(extra, sizeof(extra), "已切换到数据库 %s", st.use_db);
+        return json_ok(&r, extra);
+    }
+
+    /* SHOW DATABASES：不需要先选库 */
+    if (st.type == STMT_SHOW_DATABASES)
+    {
+        rows_t r;
+        memset(&r, 0, sizeof(r));
+        if (server->is_dir)
+        {
+            char names[128][64];
+            int n = dir_list_dbs(server->db_path, names, 128);
+            if (n < 0)
+            {
+                free(r.buf);
+                return json_err("数据目录不可读，请检查启动路径");
+            }
+            for (int i = 0; i < n; i++)
+            {
+                if (rows_push(&r, names[i]) != 0)
+                {
+                    free(r.buf);
+                    return json_err("内存不足");
+                }
+            }
+        }
+        else
+        {
+            char dbname[256];
+            db_name_from_path(server->db_path, dbname, sizeof(dbname));
+            if (dbname[0] == '\0')
+            {
+                snprintf(dbname, sizeof(dbname), "csdb");
+            }
+            if (rows_push(&r, dbname) != 0)
+            {
+                free(r.buf);
+                return json_err("内存不足");
+            }
+        }
+        char *out = json_ok_cols(&r, NULL, "[\"Database\"]");
+        free(r.buf);
+        return (out != NULL) ? out : json_err("内存不足");
+    }
+
+    /* SELECT 常量（如 SELECT 1）：不需要数据库 */
+    if (st.type == STMT_QUERY && st.is_const_select)
+    {
+        rows_t r;
+        memset(&r, 0, sizeof(r));
+        char line[4096];
+        size_t pos = 0;
+        line[0] = '\0';
+        for (int i = 0; i < st.nconst; i++)
+        {
+            char cell[768];
+            csv_escape(st.const_vals[i], cell, sizeof(cell));
+            int w = snprintf(line + pos, sizeof(line) - pos, "%s%s",
+                             i > 0 ? "," : "", cell);
+            if (w < 0 || (size_t)w >= sizeof(line) - pos)
+            {
+                free(r.buf);
+                return json_err("内存不足");
+            }
+            pos += (size_t)w;
+        }
+        if (rows_push(&r, line) != 0)
+        {
+            free(r.buf);
+            return json_err("内存不足");
+        }
+        char cols[1024];
+        size_t cpos = 0;
+        cols[0] = '\0';
+        cols[cpos++] = '[';
+        cols[cpos] = '\0';
+        for (int i = 0; i < st.nconst; i++)
+        {
+            int w = snprintf(cols + cpos, sizeof(cols) - cpos, "%s\"%s\"",
+                             i > 0 ? "," : "", st.const_names[i]);
+            if (w < 0 || (size_t)w >= sizeof(cols) - cpos)
+            {
+                free(r.buf);
+                return json_err("内存不足");
+            }
+            cpos += (size_t)w;
+        }
+        snprintf(cols + cpos, sizeof(cols) - cpos, "]");
+        char *out = json_ok_cols(&r, NULL, cols);
+        free(r.buf);
+        return (out != NULL) ? out : json_err("内存不足");
+    }
+
+    /* 其余语句需要已绑定的数据库（单文件自动绑定；目录模式需先 USE） */
+    if (st.type != STMT_SHOW_LOCKS)
+    {
+        if (resolve_session_db(server, sess, db_buf, sizeof(db_buf), derr, sizeof(derr)) != 0)
+        {
+            return json_err(derr);
+        }
+        db_path = db_buf;
     }
 
     /* 显式 CHECKPOINT：刷脏页、写检查点并在无活动事务时压缩 redo */
@@ -1415,9 +2705,11 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
 
     /* DDL 涉及目录页/文件增长，教学版不允许混在 DML 事务里 */
     if ((txn != NULL && txn->is_active(txn)) &&
-        (st.type == STMT_CREATE_TABLE || st.type == STMT_DROP_TABLE))
+        (st.type == STMT_CREATE_TABLE || st.type == STMT_DROP_TABLE ||
+         st.type == STMT_ALTER_TABLE || st.type == STMT_CREATE_INDEX ||
+         st.type == STMT_DROP_INDEX))
     {
-        return json_err("事务内不支持 CREATE/DROP TABLE，请先 COMMIT 或 ROLLBACK");
+        return json_err("事务内不支持 CREATE/DROP/ALTER TABLE，请先 COMMIT 或 ROLLBACK");
     }
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -1557,8 +2849,10 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
             pos += (size_t)n;
             for (int i = 0; i < qst.nproj; i++)
             {
+                const char *col_label = (qst.proj_alias[i][0] != '\0') ? qst.proj_alias[i]
+                                                                    : qst.proj_name[i];
                 n = snprintf(cols + pos, sizeof(cols) - pos, "%s\"%s\"",
-                             i > 0 ? "," : "", qst.proj_name[i]);
+                             i > 0 ? "," : "", col_label);
                 if (n < 0 || (size_t)n >= sizeof(cols) - pos)
                 {
                     sql_collect_free(&sc);
@@ -1579,6 +2873,41 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
     }
     if (st.type == STMT_UPDATE)
     {
+        int use_general = st.nconds > 0 || st.nupd > 1 || st.has_order ||
+                          st.limit > 0 || !st.has_where;
+        if (use_general)
+        {
+            exec_where_out_t wo;
+            memset(&wo, 0, sizeof(wo));
+            int rc = exec_update_where(db_path, txn, &st, &wo);
+            if (rc != 0)
+            {
+                int lock_fail = (lock_mgr_last_error()[0] != '\0');
+                if (txn != NULL && txn->is_active(txn))
+                {
+                    (void)txn->rollback(txn);
+                    sess->txn = NULL;
+                    if (lock_fail)
+                    {
+                        return json_err(lock_mgr_last_error());
+                    }
+                    char em[320];
+                    snprintf(em, sizeof(em), "%s，事务已回滚",
+                             wo.err[0] ? wo.err : "更新失败");
+                    return json_err(em);
+                }
+                if (wo.err[0] != '\0')
+                {
+                    return json_err(wo.err);
+                }
+                return json_db_err("更新失败");
+            }
+            rows_t r;
+            memset(&r, 0, sizeof(r));
+            char extra[96];
+            snprintf(extra, sizeof(extra), "已更新 %d 行", wo.affected);
+            return json_ok(&r, extra);
+        }
         int rc = exec_update(db_path, txn, &st);
         if (rc == 1)
         {
@@ -1602,6 +2931,40 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
     }
     if (st.type == STMT_DELETE)
     {
+        int use_general = st.nconds > 0 || st.has_order || st.limit > 0 || !st.has_where;
+        if (use_general)
+        {
+            exec_where_out_t wo;
+            memset(&wo, 0, sizeof(wo));
+            int rc = exec_delete_where(db_path, txn, &st, &wo);
+            if (rc != 0)
+            {
+                int lock_fail = (lock_mgr_last_error()[0] != '\0');
+                if (txn != NULL && txn->is_active(txn))
+                {
+                    (void)txn->rollback(txn);
+                    sess->txn = NULL;
+                    if (lock_fail)
+                    {
+                        return json_err(lock_mgr_last_error());
+                    }
+                    char em[320];
+                    snprintf(em, sizeof(em), "%s，事务已回滚",
+                             wo.err[0] ? wo.err : "删除失败");
+                    return json_err(em);
+                }
+                if (wo.err[0] != '\0')
+                {
+                    return json_err(wo.err);
+                }
+                return json_db_err("删除失败");
+            }
+            rows_t r;
+            memset(&r, 0, sizeof(r));
+            char extra[96];
+            snprintf(extra, sizeof(extra), "已删除 %d 行", wo.affected);
+            return json_ok(&r, extra);
+        }
         int rc = exec_delete(db_path, txn, &st);
         if (rc == 1)
         {
@@ -1631,6 +2994,7 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
         {
             /* SQL INSERT：先看目标表是通用 schema 表还是旧式学生表 */
             const char *iname = (st.table[0] != '\0') ? st.table : "students";
+            int nrows = st.nins_rows > 0 ? st.nins_rows : 1;
             pager_t *ipg = pager_open_txn(db_path, 1, txn);
             if (ipg == NULL)
             {
@@ -1645,7 +3009,9 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
             }
             if (trc == 1)
             {
+                int rc2 = 0;
                 ipg->close(ipg);
+                (void)rc2;
                 return json_err("表不存在");
             }
             if (trc != 0)
@@ -1655,67 +3021,199 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
             }
             if (itbl.hdr.version == DB_TABLE_VERSION_SCHEMA)
             {
-                ipg->nowait = st.nowait;
-                /* 通用表 INSERT 也走事务：自动提交时创建隐式事务，保证 undo 与页锁 */
+                ipg->close(ipg);
+                /* 通用表 INSERT 走事务：自动提交时创建隐式事务，保证 undo 与页锁 */
                 txn_t *impl_it = NULL;
                 txn_t *itxn = txn;
                 if (itxn == NULL)
                 {
                     if (txn_begin(db_path, &impl_it) != 0)
                     {
-                        ipg->close(ipg);
                         return json_err("插入失败（开启隐式事务失败，活动事务槽位可能已满）");
                     }
                     itxn = impl_it;
-                    ipg->close(ipg);
-                    ipg = pager_open_txn(db_path, 1, itxn);
-                    if (ipg == NULL)
-                    {
-                        (void)impl_it->rollback(impl_it);
-                        return json_err("打开数据文件失败");
-                    }
-                    ipg->nowait = st.nowait;
                 }
+                ipg = pager_open_txn(db_path, 1, itxn);
+                if (ipg == NULL)
+                {
+                    if (impl_it != NULL) (void)impl_it->rollback(impl_it);
+                    return json_err("打开数据文件失败");
+                }
+                ipg->nowait = st.nowait;
                 table_schema_t isch;
                 if (schema_load(ipg, itbl.hdr.meta_page, &isch) != 0)
                 {
                     ipg->close(ipg);
-                    if (impl_it != NULL)
-                    {
-                        (void)impl_it->rollback(impl_it);
-                    }
+                    if (impl_it != NULL) (void)impl_it->rollback(impl_it);
                     return json_err("表结构定义损坏");
                 }
-                const char *vals[GEN_MAX_COLS];
-                memset(vals, 0, sizeof(vals));
-                for (int i = 0; i < st.nins && i < GEN_MAX_COLS; i++)
-                {
-                    vals[i] = st.ins_vals[i];
-                }
-                char errmsg[192];
+                int total = 0;
+                int last_reused = 0;
+                char errmsg[256];
                 errmsg[0] = '\0';
-                gen_insert_out_t go;
-                memset(&go, 0, sizeof(go));
-                int irc = genrow_insert(db_path, (itxn != NULL ? itxn->get_id(itxn) : 0), ipg, &itbl.hdr, &isch,
-                                        vals, st.ins_null, st.nins, &go, errmsg,
-                                        sizeof(errmsg));
-                ipg->close(ipg);
-                if (irc == 1)
+                for (int r = 0; r < nrows; r++)
                 {
-                    if (impl_it != NULL)
+                    const char *vals[GEN_MAX_COLS];
+                    char stor[GEN_MAX_COLS][128];
+                    uint32_t null_mask = 0;
+                    char perr[192];
+                    perr[0] = '\0';
+                    if (prepare_schema_insert_row(ipg, &itbl.hdr, &isch, &st, r,
+                                                  vals, stor, &null_mask,
+                                                  perr, sizeof(perr)) != 0)
                     {
-                        (void)impl_it->rollback(impl_it);
+                        ipg->close(ipg);
+                        if (impl_it != NULL) (void)impl_it->rollback(impl_it);
+                        char em[320];
+                        if (nrows > 1)
+                        {
+                            snprintf(em, sizeof(em), "第 %d 行插入失败：%s", r + 1,
+                                     perr[0] ? perr : "列值非法");
+                        }
+                        else
+                        {
+                            snprintf(em, sizeof(em), "插入失败：%s",
+                                     perr[0] ? perr : "列值非法");
+                        }
+                        return json_err(em);
                     }
+                    gen_insert_out_t go;
+                    memset(&go, 0, sizeof(go));
+                    errmsg[0] = '\0';
+                    int irc = genrow_insert(db_path,
+                                            (itxn != NULL ? itxn->get_id(itxn) : 0),
+                                            ipg, &itbl.hdr, &isch, vals, null_mask,
+                                            (int)isch.ncols, &go, errmsg,
+                                            sizeof(errmsg));
+                    if (irc == 1)
+                    {
+                        ipg->close(ipg);
+                        if (impl_it != NULL) (void)impl_it->rollback(impl_it);
+                        char em[352];
+                        if (nrows > 1)
+                        {
+                            snprintf(em, sizeof(em), "第 %d 行插入失败：%s", r + 1,
+                                     errmsg[0] ? errmsg : "主键冲突或值非法");
+                        }
+                        else
+                        {
+                            snprintf(em, sizeof(em), "插入失败：%s",
+                                     errmsg[0] ? errmsg : "主键冲突或值非法");
+                        }
+                        return json_err(em);
+                    }
+                    if (irc != 0)
+                    {
+                        int lock_fail = (lock_mgr_last_error()[0] != '\0');
+                        ipg->close(ipg);
+                        if (impl_it != NULL)
+                        {
+                            (void)impl_it->rollback(impl_it);
+                            return lock_fail ? json_err(lock_mgr_last_error())
+                                             : json_err("插入失败");
+                        }
+                        if (txn != NULL && txn->is_active(txn))
+                        {
+                            (void)txn->rollback(txn);
+                            sess->txn = NULL;
+                            return lock_fail ? json_err(lock_mgr_last_error())
+                                             : json_err("插入失败，事务已回滚");
+                        }
+                        return json_db_err("插入失败");
+                    }
+                    last_reused = go.reused;
+                    total++;
+                }
+                ipg->close(ipg);
+                if (impl_it != NULL && impl_it->commit(impl_it) != 0)
+                {
+                    return json_err("插入失败（提交隐式事务出错）");
+                }
+                rows_t r;
+                memset(&r, 0, sizeof(r));
+                char extra[160];
+                if (total == 1)
+                {
+                    snprintf(extra, sizeof(extra), "%s",
+                             last_reused ? "已插入 1 行（复用空闲槽）" : "已插入 1 行（追加）");
+                }
+                else
+                {
+                    snprintf(extra, sizeof(extra), "已插入 %d 行", total);
+                }
+                return json_ok(&r, extra);
+            }
+            ipg->close(ipg);
+            /* 旧式学生表：还原成 11 列 CSV 走原有固定布局校验与索引插入 */
+            int64_t auto_next = 0;
+            if (st.nins_cols > 0)
+            {
+                int64_t mx = 0;
+                if (legacy_max_id(db_path, txn, &mx) == 0)
+                {
+                    auto_next = mx + 1;
+                }
+            }
+            txn_t *impl_lg = NULL;
+            txn_t *lg_txn = txn;
+            if (nrows > 1 && lg_txn == NULL)
+            {
+                if (txn_begin(db_path, &impl_lg) != 0)
+                {
+                    return json_err("插入失败（开启隐式事务失败）");
+                }
+                lg_txn = impl_lg;
+            }
+            int total = 0;
+            int last_reused = 0;
+            int64_t last_id = 0;
+            for (int r = 0; r < nrows; r++)
+            {
+                int lrc = legacy_insert_from_row(&st, r,
+                                                 auto_next > 0 ? auto_next + r : 0,
+                                                 &legacy_st);
+                if (lrc == 2)
+                {
+                    if (impl_lg != NULL) (void)impl_lg->rollback(impl_lg);
+                    return json_err("旧式学生表未指定 id 且无法自动生成，请显式提供 id");
+                }
+                if (lrc != 0)
+                {
+                    if (impl_lg != NULL) (void)impl_lg->rollback(impl_lg);
                     char em[256];
-                    snprintf(em, sizeof(em), "插入失败：%s", errmsg);
+                    if (nrows > 1)
+                    {
+                        snprintf(em, sizeof(em), "第 %d 行插入失败：列值不合法（旧式学生表需要 11 列合法值）", r + 1);
+                    }
+                    else
+                    {
+                        snprintf(em, sizeof(em), "插入失败：列值不合法（固定 11 列学生表需要 11 个合法值）");
+                    }
                     return json_err(em);
                 }
-                if (irc != 0)
+                exec_insert_out_t o;
+                memset(&o, 0, sizeof(o));
+                int rc = exec_insert(db_path, lg_txn, &legacy_st, &o);
+                if (rc == 1)
+                {
+                    if (impl_lg != NULL) (void)impl_lg->rollback(impl_lg);
+                    char em[160];
+                    if (nrows > 1)
+                    {
+                        snprintf(em, sizeof(em), "第 %d 行插入失败：ID 已存在", r + 1);
+                    }
+                    else
+                    {
+                        snprintf(em, sizeof(em), "ID 已存在");
+                    }
+                    return json_err(em);
+                }
+                if (rc != 0)
                 {
                     int lock_fail = (lock_mgr_last_error()[0] != '\0');
-                    if (impl_it != NULL)
+                    if (impl_lg != NULL)
                     {
-                        (void)impl_it->rollback(impl_it);
+                        (void)impl_lg->rollback(impl_lg);
                         return lock_fail ? json_err(lock_mgr_last_error())
                                          : json_err("插入失败");
                     }
@@ -1728,24 +3226,35 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
                     }
                     return json_db_err("插入失败");
                 }
-                if (impl_it != NULL && impl_it->commit(impl_it) != 0)
-                {
-                    return json_err("插入失败（提交隐式事务出错）");
-                }
-                rows_t r;
-                memset(&r, 0, sizeof(r));
-                char extra[128];
-                snprintf(extra, sizeof(extra), "%s",
-                         go.reused ? "已插入 1 行（复用空闲槽）" : "已插入 1 行（追加）");
-                return json_ok(&r, extra);
+                last_reused = o.reused;
+                last_id = legacy_st.qid;
+                total++;
             }
-            ipg->close(ipg);
-            /* 旧式学生表：还原成 CSV 走原有 11 列校验与索引插入 */
-            if (legacy_insert_from_vals(&st, &legacy_st) != 0)
+            if (impl_lg != NULL && impl_lg->commit(impl_lg) != 0)
             {
-                return json_err("插入失败：列值不合法（固定 11 列学生表需要 11 个合法值）");
+                return json_err("插入失败（提交隐式事务出错）");
             }
-            use = &legacy_st;
+            rows_t r;
+            memset(&r, 0, sizeof(r));
+            char extra[160];
+            if (total == 1)
+            {
+                if (last_reused)
+                {
+                    snprintf(extra, sizeof(extra), "已插入 ID=%lld（复用空闲槽）",
+                             (long long)last_id);
+                }
+                else
+                {
+                    snprintf(extra, sizeof(extra), "已插入 ID=%lld（追加）",
+                             (long long)last_id);
+                }
+            }
+            else
+            {
+                snprintf(extra, sizeof(extra), "已插入 %d 行", total);
+            }
+            return json_ok(&r, extra);
         }
         exec_insert_out_t o;
         memset(&o, 0, sizeof(o));
@@ -1778,11 +3287,18 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
             snprintf(extra, sizeof(extra), "已插入 ID=%lld（追加）", (long long)use->qid);
         }
         return json_ok(&r, extra);
-    }
-    if (st.type == STMT_SHOW_DATABASES || st.type == STMT_SHOW_TABLES)
+    }    if (st.type == STMT_SHOW_DATABASES || st.type == STMT_SHOW_TABLES)
     {
         char dbname[256];
-        db_name_from_path(db_path, dbname, sizeof(dbname));
+        if (server->is_dir)
+        {
+            snprintf(dbname, sizeof(dbname), "%s",
+                     (sess->db_name[0] != '\0') ? sess->db_name : "csdb");
+        }
+        else
+        {
+            db_name_from_path(db_path, dbname, sizeof(dbname));
+        }
         if (dbname[0] == '\0')
         {
             snprintf(dbname, sizeof(dbname), "csdb");
@@ -1900,6 +3416,14 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
             }
             if (rc == 1)
             {
+                if (st.if_not_exists)
+                {
+                    char extra[160];
+                    snprintf(extra, sizeof(extra), "表 %s 已存在，IF NOT EXISTS 跳过", st.table);
+                    rows_t r;
+                    memset(&r, 0, sizeof(r));
+                    return json_ok(&r, extra);
+                }
                 return json_err("表已存在");
             }
             if (rc != 0)
@@ -1932,6 +3456,14 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
         }
         if (rc == 1)
         {
+            if (st.if_not_exists)
+            {
+                char extra[160];
+                snprintf(extra, sizeof(extra), "表 %s 已存在，IF NOT EXISTS 跳过", st.table);
+                rows_t r;
+                memset(&r, 0, sizeof(r));
+                return json_ok(&r, extra);
+            }
             return json_err("表已存在");
         }
         if (rc != 0)
@@ -1982,6 +3514,35 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
         snprintf(extra, sizeof(extra), "已删除表 %s（页已回收进空闲链）", st.table);
         rows_t r;
         memset(&r, 0, sizeof(r));
+        return json_ok(&r, extra);
+    }
+    if (st.type == STMT_ALTER_TABLE)
+    {
+        char msg[256];
+        char aerr[256];
+        msg[0] = '\0';
+        aerr[0] = '\0';
+        int rc = exec_alter_table(db_path, &st, msg, sizeof(msg), aerr, sizeof(aerr));
+        rows_t r;
+        memset(&r, 0, sizeof(r));
+        if (rc == 1)
+        {
+            return json_err(aerr[0] ? aerr : "表不存在");
+        }
+        if (rc != 0)
+        {
+            char em[320];
+            snprintf(em, sizeof(em), "ALTER TABLE 失败：%s", aerr[0] ? aerr : "未知错误");
+            return json_err(em);
+        }
+        return json_ok(&r, msg);
+    }
+    if (st.type == STMT_CREATE_INDEX || st.type == STMT_DROP_INDEX)
+    {
+        rows_t r;
+        memset(&r, 0, sizeof(r));
+        char extra[160];
+        snprintf(extra, sizeof(extra), "索引语句已接受（教学版仅维护主键索引）");
         return json_ok(&r, extra);
     }
     if (st.type == STMT_DESCRIBE)
@@ -2493,10 +4054,9 @@ static int gql_table_kind(const char *db_path, txn_t *txn, const char *table)
 
 /* v7.0 第4步：GraphQL 通用表插入——input 字段按表 schema 校验、缺省可空列写 NULL，
  * 复用 genrow_insert（主键判重/空闲槽复用/自增维护）并回显插入行 */
-static char *gql_generic_insert(server_t *server, txn_t *txn, const char *table,
+static char *gql_generic_insert(const char *db_path, txn_t *txn, const char *table,
                                 const gql_req_t *req)
 {
-    const char *db_path = server->db_path;
     pager_t *pg = pager_open_txn(db_path, 1, txn);
     if (pg == NULL)
     {
@@ -2545,7 +4105,7 @@ static char *gql_generic_insert(server_t *server, txn_t *txn, const char *table,
     char stor[GEN_MAX_COLS][256];
     memset(vals, 0, sizeof(vals));
     memset(stor, 0, sizeof(stor));
-    unsigned short null_mask = 0;
+    uint32_t null_mask = 0;
     for (int c = 0; c < (int)sch.ncols; c++)
     {
         int found = -1;
@@ -2566,7 +4126,7 @@ static char *gql_generic_insert(server_t *server, txn_t *txn, const char *table,
                 snprintf(em, sizeof(em), "缺少字段 %s", sch.cols[c].name);
                 return gql_error(em);
             }
-            null_mask |= (unsigned short)(1u << c);
+            null_mask |= (1u << c);
             vals[c] = NULL;
             continue;
         }
@@ -2656,7 +4216,13 @@ static char *gql_generic_insert(server_t *server, txn_t *txn, const char *table,
 static char *server_exec_graphql_locked(server_t *server, const char *query,
                                         const char *vars_json, session_slot_t *sess)
 {
-    const char *db_path = server->db_path;
+    char db_buf[1024];
+    char derr[256];
+    if (resolve_session_db(server, sess, db_buf, sizeof(db_buf), derr, sizeof(derr)) != 0)
+    {
+        return gql_error(derr);
+    }
+    const char *db_path = db_buf;
 
     /* 恢复只在进程启动（main）做一次；请求中重放会打断活动事务 */
     txn_t *txn = sess->txn;
@@ -2836,7 +4402,7 @@ static char *server_exec_graphql_locked(server_t *server, const char *query,
         }
         if (kind == 2)
         {
-            return gql_generic_insert(server, txn, tname, &req);
+            return gql_generic_insert(db_path, txn, tname, &req);
         }
         /* 旧式学生表：按 11 列固定顺序编码成 CSV，走原来的固定行插入 */
         for (int i = 0; i < req.npairs; i++)
@@ -3090,6 +4656,16 @@ char *sql_exec_json(const char *db_path, const char *sql, const char *session_id
     server_t server;
     memset(&server, 0, sizeof(server));
     server.db_path = db_path;
+    server.exec_sql = server_exec_sql;
+    return server.exec_sql(&server, sql, session_id);
+}
+
+char *sql_exec_json_ex(const char *db_path, int is_dir, const char *sql, const char *session_id)
+{
+    server_t server;
+    memset(&server, 0, sizeof(server));
+    server.db_path = db_path;
+    server.is_dir = is_dir;
     server.exec_sql = server_exec_sql;
     return server.exec_sql(&server, sql, session_id);
 }

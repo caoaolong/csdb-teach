@@ -12,6 +12,9 @@
  * 打开表拿到 row_desc_t 之后由 stmt_resolve() 按目标表 schema 解析成下标。 */
 #define STMT_MAX_COLS GEN_MAX_COLS
 #define STMT_MAX_ORDER 8
+#define STMT_MAX_CONDS 8
+#define STMT_MAX_UPD GEN_MAX_COLS
+#define STMT_MAX_INS_ROWS 16
 
 /* 语句类型 */
 typedef enum
@@ -32,8 +35,29 @@ typedef enum
     STMT_SAVEPOINT,
     STMT_ROLLBACK_TO,
     STMT_RELEASE_SAVEPOINT,
-    STMT_CHECKPOINT
+    STMT_CHECKPOINT,
+    STMT_USE,
+    STMT_CREATE_DATABASE,
+    STMT_DROP_DATABASE,
+    STMT_ALTER_TABLE,
+    STMT_CREATE_INDEX,
+    STMT_DROP_INDEX
 } stmt_type_t;
+
+/* ALTER TABLE 动作 */
+typedef enum
+{
+    ALTER_NONE = 0,
+    ALTER_ADD_COLUMN,
+    ALTER_DROP_COLUMN,
+    ALTER_MODIFY_COLUMN,
+    ALTER_CHANGE_COLUMN,
+    ALTER_RENAME_TABLE,
+    ALTER_NOOP /* ADD/DROP INDEX、ADD PRIMARY KEY 等仅做兼容接受 */
+} alter_op_t;
+
+/* UPDATE/DELETE 通用 WHERE 谓词（按从左到右的 AND/OR 顺序求值） */
+typedef struct stmt_cond_s stmt_cond_t;
 
 /* 过滤比较符（非 id 列 WHERE 用） */
 typedef enum
@@ -45,6 +69,16 @@ typedef enum
     FILT_LE,
     FILT_LIKE
 } filter_op_t;
+
+struct stmt_cond_s
+{
+    char col_name[GEN_NAME_LEN];
+    filter_op_t op;
+    int val_num;
+    char sval[256];
+    int col; /* 执行期解析后的列下标 */
+    int64_t ival;
+};
 
 /* 第二谓词（AND 复合条件用） */
 typedef struct
@@ -159,9 +193,51 @@ typedef struct
     int if_exists;                          /* DROP TABLE IF EXISTS */
     gcol_def_t coldefs[GEN_MAX_COLS];       /* CREATE TABLE 列定义（ncoldefs=0 表示旧式 11 列学生表） */
     int ncoldefs;
-    char ins_vals[GEN_MAX_COLS][128];       /* SQL INSERT 原始值（已去引号；NULL 见 ins_null） */
-    unsigned short ins_null;                /* bit i = 1 表示第 i 个值为 NULL */
+    char ins_vals[GEN_MAX_COLS][128];       /* SQL INSERT 原始值（旧式学生表兼容） */
+    uint32_t ins_null;                      /* bit i = 1 表示第 i 个值为 NULL */
     int nins;                               /* SQL INSERT 值个数；0=非 SQL 解析器路径（has_row） */
+
+    /* ---- 目录多库 / USE / CREATE DATABASE ---- */
+    char use_db[64];                        /* USE <库名> */
+    char db_name[64];                       /* CREATE/DROP DATABASE <库名> */
+
+    /* ---- 多行 INSERT / 列清单 / DEFAULT ---- */
+    int nins_rows;                          /* 行数（1..STMT_MAX_INS_ROWS）；0=旧路径 */
+    const char *ins_rows[STMT_MAX_INS_ROWS][GEN_MAX_COLS]; /* 指向解析期字符串池 */
+    uint32_t ins_rows_null[STMT_MAX_INS_ROWS];
+    uint32_t ins_rows_default[STMT_MAX_INS_ROWS];
+    int nins_cols;                          /* INSERT INTO t (c1,c2) 列清单个数；0=未指定 */
+    char ins_col_names[GEN_MAX_COLS][GEN_NAME_LEN];
+
+    /* ---- SELECT 列别名 / 常量查询（SELECT 1） ---- */
+    char proj_alias[STMT_MAX_COLS][GEN_NAME_LEN];
+    char sel_alias[STMT_MAX_COLS][GEN_NAME_LEN];
+    char agg_alias[STMT_MAX_COLS][GEN_NAME_LEN];
+    int is_const_select;                    /* 1=无 FROM 的常量查询 */
+    int nconst;
+    char const_vals[STMT_MAX_COLS][256];
+    char const_names[STMT_MAX_COLS][64];
+
+    /* ---- 扩展 UPDATE/DELETE ---- */
+    int nupd;                               /* SET 赋值项数（0=兼容旧单列路径） */
+    char upd_cols[STMT_MAX_UPD][GEN_NAME_LEN];
+    char upd_vals[STMT_MAX_UPD][256];
+    int upd_nulls[STMT_MAX_UPD];
+    int upd_defaults[STMT_MAX_UPD];
+    int upd_replace[STMT_MAX_UPD];          /* 1=SET col = REPLACE(src, from, to) */
+    char upd_rep_cols[STMT_MAX_UPD][GEN_NAME_LEN];
+    char upd_rep_from[STMT_MAX_UPD][256];
+    char upd_rep_to[STMT_MAX_UPD][256];
+    int nconds;                             /* WHERE 条件数；0=无条件 */
+    stmt_cond_t conds[STMT_MAX_CONDS];
+    unsigned char cond_or[STMT_MAX_CONDS];  /* 与上一个条件的连接：1=OR，0=AND */
+
+    /* ---- CREATE TABLE IF NOT EXISTS / ALTER TABLE / INDEX ---- */
+    int if_not_exists;
+    int alter_op;                           /* alter_op_t */
+    char alter_name[GEN_NAME_LEN];          /* 旧列名 / 索引名 */
+    char alter_new_name[GEN_NAME_LEN];      /* 新列名 / 新表名 / 索引名 */
+    gcol_def_t alter_def;                   /* 新增/修改列的定义 */
 } stmt_t;
 
 /* 字符串解析成语句（不碰文件；列名/值校验在这里） */

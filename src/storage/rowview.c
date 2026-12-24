@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "engine.h"
+#include "page.h"
 #include "rowview.h"
 
 static void set_col(row_desc_t *d, int i, const char *name, uint8_t kind, int nullable,
@@ -150,7 +151,8 @@ int row_view_is_null(const row_desc_t *d, const unsigned char *row, int col)
     {
         return 0;
     }
-    unsigned short mask = (unsigned short)(row[1] | ((unsigned short)row[2] << 8));
+    unsigned int mask = (unsigned int)row[1] | ((unsigned int)row[2] << 8) |
+                        ((unsigned int)row[3] << 16) | ((unsigned int)row[4] << 24);
     return (mask & (1u << col)) ? 1 : 0;
 }
 
@@ -411,7 +413,7 @@ int row_view_cell_csv(const row_desc_t *d, const unsigned char *row, int col, ch
         int n = snprintf(out, cap, "%lld", (long long)v);
         return (n < 0 || (size_t)n >= cap) ? -1 : 0;
     }
-    char raw[1088];
+    char raw[PAGE_BODY_SIZE + 64];
     if (row_view_get_text(d, row, col, raw, sizeof(raw)) != 0)
     {
         return -1;
@@ -434,7 +436,7 @@ int row_view_to_csv(const row_desc_t *d, const unsigned char *row, char *out, si
     out[0] = '\0';
     for (int i = 0; i < d->ncols; i++)
     {
-        char cell[2200];
+        char cell[PAGE_BODY_SIZE * 2 + 64];
         if (row_view_cell_csv(d, row, i, cell, sizeof(cell)) != 0)
         {
             return -1;

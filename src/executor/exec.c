@@ -126,7 +126,7 @@ static int emit_row(const row_desc_t *d, const unsigned char *row, exec_row_cb c
         db_print_row((const student_t *)(const void *)row);
         return 0;
     }
-    char csv[4096];
+    char csv[16384];
     if (row_view_to_csv(d, row, csv, sizeof(csv)) != 0)
     {
         return -1;
@@ -1791,6 +1791,735 @@ int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st)
     EXEC_END(impl, 0, 1);
 }
 
+/* ---- 扩展 UPDATE/DELETE：通用条件 / 多赋值 / ORDER BY / LIMIT ---- */
+
+typedef struct
+{
+    uint32_t page;
+    uint16_t slot;
+    unsigned char *row;
+} where_cand_t;
+
+static int resolve_where_conds(const row_desc_t *d, const stmt_t *st, stmt_cond_t *out,
+                               char *err, size_t cap)
+{
+    for (int i = 0; i < st->nconds; i++)
+    {
+        const stmt_cond_t *in = &st->conds[i];
+        int col = row_desc_col_index(d, in->col_name);
+        if (col < 0)
+        {
+            snprintf(err, cap, "未知列: %s", in->col_name);
+            return -1;
+        }
+        out[i] = *in;
+        out[i].col = col;
+        out[i].ival = 0;
+        if (in->op == FILT_LIKE && d->cols[col].kind != ROW_COL_TEXT)
+        {
+            snprintf(err, cap, "LIKE 只支持文本列: %s", in->col_name);
+            return -1;
+        }
+        if (d->cols[col].kind == ROW_COL_INT)
+        {
+            char *end = NULL;
+            long long v = strtoll(in->sval, &end, 10);
+            if (in->sval[0] == '\0' || end == in->sval || *end != '\0')
+            {
+                snprintf(err, cap, "列 %s 需要整数，当前: %s", in->col_name, in->sval);
+                return -1;
+            }
+            if (v > INT32_MAX || v < INT32_MIN)
+            {
+                snprintf(err, cap, "列 %s 数值越界: %s", in->col_name, in->sval);
+                return -1;
+            }
+            out[i].ival = (int64_t)v;
+        }
+    }
+    return 0;
+}
+
+static int where_conds_match(const row_desc_t *d, const unsigned char *row,
+                             const stmt_cond_t *conds, const unsigned char *cond_or, int n)
+{
+    if (n <= 0)
+    {
+        return 1;
+    }
+    int cur = 0;
+    for (int i = 0; i < n; i++)
+    {
+        int m = pred_match_value(d, row, conds[i].col, conds[i].op, conds[i].ival,
+                                 conds[i].sval);
+        if (i == 0)
+        {
+            cur = m;
+        }
+        else if (cond_or[i])
+        {
+            cur = cur || m;
+        }
+        else
+        {
+            cur = cur && m;
+        }
+    }
+    return cur;
+}
+
+static int where_cand_cmp(const void *pa, const void *pb)
+{
+    const where_cand_t *a = (const where_cand_t *)pa;
+    const where_cand_t *b = (const where_cand_t *)pb;
+    return cmp_row_bytes(a->row, b->row);
+}
+
+static int resolve_order_cols(const row_desc_t *d, const stmt_t *st, stmt_order_t *out,
+                              int *nout, char *err, size_t cap)
+{
+    *nout = 0;
+    if (!st->has_order)
+    {
+        return 0;
+    }
+    if (st->norder > STMT_MAX_ORDER)
+    {
+        snprintf(err, cap, "ORDER BY 项过多");
+        return -1;
+    }
+    for (int i = 0; i < st->norder; i++)
+    {
+        out[i] = st->order[i];
+        int col = row_desc_col_index(d, out[i].col_name);
+        if (col < 0)
+        {
+            snprintf(err, cap, "ORDER BY 未知列: %s", out[i].col_name);
+            return -1;
+        }
+        out[i].col = col;
+        *nout = i + 1;
+    }
+    return 0;
+}
+
+/* 扫描收集满足 WHERE 的行副本与位置 */
+static int collect_where_cands(pager_t *pg, const db_header_t *hdr, const row_desc_t *d,
+                               const stmt_cond_t *conds, const unsigned char *cond_or,
+                               int nconds, where_cand_t **out, int *nout)
+{
+    *out = NULL;
+    *nout = 0;
+    where_cand_t *arr = NULL;
+    int n = 0;
+    int cap = 0;
+    uint32_t page = hdr->data_first;
+    uint32_t guard = 0;
+    while (page != 0)
+    {
+        if (++guard > 100000u)
+        {
+            free(arr);
+            return -1;
+        }
+        unsigned char *p = NULL;
+        if (pg->get(pg, page, &p) != 0)
+        {
+            free(arr);
+            return -1;
+        }
+        const page_hdr_t *h = page_hdr_c(p);
+        uint32_t next = h->next_page;
+        for (uint32_t s = 0; s < h->n_slots; s++)
+        {
+            const unsigned char *row = p + page_slot_off(s, hdr->row_size);
+            if (!row_view_alive(d, row))
+            {
+                continue;
+            }
+            if (!where_conds_match(d, row, conds, cond_or, nconds))
+            {
+                continue;
+            }
+            if (n >= cap)
+            {
+                int ncap = (cap == 0) ? 64 : cap * 2;
+                where_cand_t *g = (where_cand_t *)realloc(arr, (size_t)ncap * sizeof(*arr));
+                if (g == NULL)
+                {
+                    free(arr);
+                    return -1;
+                }
+                arr = g;
+                cap = ncap;
+            }
+            arr[n].row = (unsigned char *)malloc(hdr->row_size);
+            if (arr[n].row == NULL)
+            {
+                for (int i = 0; i < n; i++) free(arr[i].row);
+                free(arr);
+                return -1;
+            }
+            arr[n].page = page;
+            arr[n].slot = (uint16_t)s;
+            memcpy(arr[n].row, row, hdr->row_size);
+            n++;
+        }
+        page = next;
+    }
+    *out = arr;
+    *nout = n;
+    return 0;
+}
+
+static void free_where_cands(where_cand_t *arr, int n)
+{
+    if (arr == NULL)
+    {
+        return;
+    }
+    for (int i = 0; i < n; i++)
+    {
+        free(arr[i].row);
+    }
+    free(arr);
+}
+
+/* 学生表固定布局：按 row_desc 偏移写入一个赋值 */
+static int legacy_set_cell(const row_desc_t *d, unsigned char *row, int col,
+                           const char *val, int is_null, char *err, size_t cap)
+{
+    if (col < 0 || col >= d->ncols)
+    {
+        snprintf(err, cap, "未知列");
+        return -1;
+    }
+    const row_col_t *c = &d->cols[col];
+    if (c->kind == ROW_COL_INT)
+    {
+        if (is_null)
+        {
+            snprintf(err, cap, "列 %s 需要整数，当前: NULL", c->name);
+            return -1;
+        }
+        char *end = NULL;
+        long long v = strtoll(val, &end, 10);
+        if (val[0] == '\0' || end == val || *end != '\0' || v > INT32_MAX || v < INT32_MIN)
+        {
+            snprintf(err, cap, "列 %s 需要整数，当前: %s", c->name, val);
+            return -1;
+        }
+        if (c->width == 8)
+        {
+            int64_t x = (int64_t)v;
+            memcpy(row + c->off, &x, 8);
+        }
+        else
+        {
+            int32_t x = (int32_t)v;
+            memcpy(row + c->off, &x, 4);
+        }
+        return 0;
+    }
+    const char *v = is_null ? "NULL" : val;
+    size_t len = strlen(v);
+    if (len >= (size_t)c->width)
+    {
+        len = (size_t)c->width - 1;
+    }
+    memset(row + c->off, 0, c->width);
+    memcpy(row + c->off, v, len);
+    return 0;
+}
+
+/* 文本字面量全量替换（MySQL REPLACE(col, from, to) 的最小实现） */
+static int exec_replace_text(const char *src, const char *from, const char *to,
+                             char *out, size_t cap)
+{
+    size_t fl = strlen(from);
+    size_t tl = strlen(to);
+    size_t pos = 0;
+    const char *p = src;
+    if (fl == 0)
+    {
+        size_t n = strlen(src);
+        if (n + 1 > cap) return -1;
+        memcpy(out, src, n + 1);
+        return 0;
+    }
+    while (*p != '\0')
+    {
+        const char *hit = strstr(p, from);
+        const char *seg_end = (hit != NULL) ? hit : p + strlen(p);
+        size_t seg = (size_t)(seg_end - p);
+        if (pos + seg + 1 > cap) return -1;
+        memcpy(out + pos, p, seg);
+        pos += seg;
+        if (hit == NULL) break;
+        if (pos + tl + 1 > cap) return -1;
+        memcpy(out + pos, to, tl);
+        pos += tl;
+        p = hit + fl;
+    }
+    out[pos] = '\0';
+    return 0;
+}
+
+int exec_update_where(const char *db_path, txn_t *txn, const stmt_t *st, exec_where_out_t *out)
+{
+    if (out != NULL)
+    {
+        memset(out, 0, sizeof(*out));
+    }
+    txn_t *impl = NULL;
+    txn_t *use = txn;
+    if (use == NULL)
+    {
+        if (txn_begin(db_path, &impl) != 0)
+        {
+            if (out) snprintf(out->err, sizeof(out->err), "开启隐式事务失败");
+            return -2;
+        }
+        use = impl;
+    }
+    int final_rc = 0;
+    pager_t *pg = NULL;
+    where_cand_t *cands = NULL;
+    int ncand = 0;
+    db_header_t hdr;
+    row_desc_t desc;
+    table_schema_t sch;
+    int is_schema = 0;
+    int pkcol = -1;
+    char errbuf[256];
+    errbuf[0] = '\0';
+
+    pg = open_table(db_path, use, st->table[0] ? st->table : DEFAULT_TABLE, 1, &hdr, &desc);
+    if (pg == NULL)
+    {
+        snprintf(errbuf, sizeof(errbuf), "表不存在或打开数据文件失败: %s", st->table);
+        final_rc = -2;
+        goto done;
+    }
+    pg->nowait = st->nowait;
+    is_schema = desc.is_schema;
+    pkcol = row_desc_pk_col(&desc);
+    if (is_schema && schema_load(pg, hdr.meta_page, &sch) != 0)
+    {
+        snprintf(errbuf, sizeof(errbuf), "表结构定义损坏");
+        final_rc = -2;
+        goto done;
+    }
+
+    stmt_cond_t conds[STMT_MAX_CONDS];
+    memset(conds, 0, sizeof(conds));
+    if (resolve_where_conds(&desc, st, conds, errbuf, sizeof(errbuf)) != 0)
+    {
+        final_rc = -2;
+        goto done;
+    }
+
+    int ucol[STMT_MAX_UPD];
+    const char *uval[STMT_MAX_UPD];
+    int unull[STMT_MAX_UPD];
+    int repcol[STMT_MAX_UPD];
+    int nupd = st->nupd > 0 ? st->nupd : 1;
+    for (int i = 0; i < nupd; i++)
+    {
+        const char *cn = (st->nupd > 0) ? st->upd_cols[i] : st->upd_col_name;
+        const char *cv = (st->nupd > 0) ? st->upd_vals[i] : st->upd_val;
+        int nullf = (st->nupd > 0) ? st->upd_nulls[i] : st->upd_is_null;
+        int deff = (st->nupd > 0) ? st->upd_defaults[i] : 0;
+        repcol[i] = -1;
+        if (st->nupd > 0 && st->upd_replace[i])
+        {
+            repcol[i] = row_desc_col_index(&desc, st->upd_rep_cols[i]);
+            if (repcol[i] < 0)
+            {
+                snprintf(errbuf, sizeof(errbuf), "未知列: %s", st->upd_rep_cols[i]);
+                final_rc = -2;
+                goto done;
+            }
+        }
+        int col = row_desc_col_index(&desc, cn);
+        if (col < 0)
+        {
+            snprintf(errbuf, sizeof(errbuf), "未知列: %s", cn);
+            final_rc = -2;
+            goto done;
+        }
+        if (!is_schema && col == 0)
+        {
+            snprintf(errbuf, sizeof(errbuf), "id 列禁止修改（会破坏索引顺序）");
+            final_rc = -2;
+            goto done;
+        }
+        if (deff)
+        {
+            if (!is_schema || !sch.cols[col].has_default)
+            {
+                snprintf(errbuf, sizeof(errbuf), "列 %s 没有默认值", cn);
+                final_rc = -2;
+                goto done;
+            }
+            uval[i] = sch.cols[col].dflt;
+            unull[i] = 0;
+        }
+        else
+        {
+            uval[i] = cv;
+            unull[i] = nullf;
+        }
+        ucol[i] = col;
+    }
+
+    stmt_order_t ord[STMT_MAX_ORDER];
+    int norder = 0;
+    if (resolve_order_cols(&desc, st, ord, &norder, errbuf, sizeof(errbuf)) != 0)
+    {
+        final_rc = -2;
+        goto done;
+    }
+
+    if (collect_where_cands(pg, &hdr, &desc, conds, st->cond_or, st->nconds,
+                            &cands, &ncand) != 0)
+    {
+        snprintf(errbuf, sizeof(errbuf), "扫描数据失败");
+        final_rc = -2;
+        goto done;
+    }
+    if (out) out->matched = ncand;
+
+    if (norder > 0 && ncand > 1)
+    {
+        g_sort_desc = &desc;
+        g_sort_order = ord;
+        g_sort_norder = norder;
+        qsort(cands, (size_t)ncand, sizeof(cands[0]), where_cand_cmp);
+    }
+    int limit = (st->limit > 0 && st->limit < ncand) ? st->limit : ncand;
+    char repold[PAGE_BODY_SIZE];
+    char repnew[PAGE_BODY_SIZE];
+    for (int i = 0; i < limit; i++)
+    {
+        row_loc_t loc;
+        loc.page = cands[i].page;
+        loc.slot = cands[i].slot;
+        if (pg->lock_row(pg, loc.page, loc.slot, LOCK_EXCLUSIVE) != 0)
+        {
+            snprintf(errbuf, sizeof(errbuf), "%s", lock_mgr_last_error()[0] ? lock_mgr_last_error() : "加锁失败");
+            final_rc = -1;
+            goto done;
+        }
+        long long off = db_slot_to_off(loc.page, loc.slot, hdr.row_size);
+        unsigned char cur[PAGE_BODY_SIZE];
+        unsigned char next[PAGE_BODY_SIZE];
+        if (off < 0 || hdr.row_size > sizeof(cur) ||
+            pg->read(pg, off, cur, hdr.row_size) != 0)
+        {
+            snprintf(errbuf, sizeof(errbuf), "读取行失败");
+            final_rc = -2;
+            goto done;
+        }
+        if (!row_view_alive(&desc, cur) ||
+            !where_conds_match(&desc, cur, conds, st->cond_or, st->nconds))
+        {
+            continue;
+        }
+        memcpy(next, cur, hdr.row_size);
+        for (int j = 0; j < nupd; j++)
+        {
+            const char *useval = uval[j];
+            int usenull = unull[j];
+            if (repcol[j] >= 0)
+            {
+                const char *oldsrc = "";
+                if (!row_view_is_null(&desc, cur, repcol[j]))
+                {
+                    if (row_view_get_text(&desc, cur, repcol[j], repold, sizeof(repold)) != 0)
+                    {
+                        snprintf(errbuf, sizeof(errbuf), "读取 REPLACE 源列失败");
+                        final_rc = -2;
+                        goto done;
+                    }
+                    oldsrc = repold;
+                }
+                if (exec_replace_text(oldsrc, st->upd_rep_from[j], st->upd_rep_to[j],
+                                      repnew, sizeof(repnew)) != 0)
+                {
+                    snprintf(errbuf, sizeof(errbuf), "REPLACE 结果过长");
+                    final_rc = -2;
+                    goto done;
+                }
+                useval = repnew;
+                usenull = 0;
+            }
+            if (is_schema)
+            {
+                char e2[192];
+                e2[0] = '\0';
+                if (schema_encode_cell(&sch, ucol[j], useval != NULL ? useval : "",
+                                       usenull, next, e2, sizeof(e2)) != 0)
+                {
+                    snprintf(errbuf, sizeof(errbuf), "%s",
+                             e2[0] ? e2 : "列值非法");
+                    final_rc = -2;
+                    goto done;
+                }
+            }
+            else if (legacy_set_cell(&desc, next, ucol[j], useval ? useval : "",
+                                     usenull, errbuf, sizeof(errbuf)) != 0)
+            {
+                final_rc = -2;
+                goto done;
+            }
+        }
+        int pk_changed = 0;
+        int64_t old_id = 0;
+        int64_t new_id = 0;
+        if (pkcol >= 0)
+        {
+            if (row_view_get_int(&desc, cur, pkcol, &old_id) != 0 ||
+                row_view_get_int(&desc, next, pkcol, &new_id) != 0)
+            {
+                snprintf(errbuf, sizeof(errbuf), "主键值非法");
+                final_rc = -2;
+                goto done;
+            }
+            if (new_id <= 0)
+            {
+                snprintf(errbuf, sizeof(errbuf), "主键列 id 必须为正整数");
+                final_rc = -2;
+                goto done;
+            }
+            pk_changed = (new_id != old_id);
+            if (pk_changed)
+            {
+                row_loc_t dup;
+                int lrc = btree_lookup(pg, &hdr, new_id, &dup);
+                if (lrc == 0)
+                {
+                    snprintf(errbuf, sizeof(errbuf), "主键已存在: %lld", (long long)new_id);
+                    final_rc = -2;
+                    goto done;
+                }
+                if (lrc < 0)
+                {
+                    snprintf(errbuf, sizeof(errbuf), "索引查找失败");
+                    final_rc = -1;
+                    goto done;
+                }
+            }
+        }
+        if (pg->write_row(pg, loc.page, loc.slot, page_slot_off(loc.slot, hdr.row_size),
+                          next, hdr.row_size) != 0)
+        {
+            snprintf(errbuf, sizeof(errbuf), "更新失败");
+            final_rc = -2;
+            goto done;
+        }
+        if (pk_changed)
+        {
+            if (btree_delete(pg, &hdr, old_id) != 0 ||
+                btree_insert(pg, &hdr, new_id, loc) != 0)
+            {
+                snprintf(errbuf, sizeof(errbuf), "主键索引同步失败");
+                final_rc = -2;
+                goto done;
+            }
+        }
+        if (out) out->affected++;
+    }
+    if (out != NULL && out->affected > 0 && pg->log_dirty(pg) != 0)
+    {
+        snprintf(errbuf, sizeof(errbuf), "更新失败");
+        final_rc = -2;
+        goto done;
+    }
+
+done:
+    free_where_cands(cands, ncand);
+    if (pg != NULL)
+    {
+        pg->close(pg);
+    }
+    if (impl != NULL)
+    {
+        if (final_rc == 0)
+        {
+            if (impl->commit(impl) != 0)
+            {
+                final_rc = -2;
+                if (out && out->err[0] == '\0') snprintf(out->err, sizeof(out->err), "提交隐式事务失败");
+            }
+        }
+        else
+        {
+            (void)impl->rollback(impl);
+        }
+    }
+    if (out != NULL && final_rc != 0)
+    {
+        snprintf(out->err, sizeof(out->err), "%s", errbuf[0] ? errbuf : "更新失败");
+    }
+    return final_rc;
+}
+
+int exec_delete_where(const char *db_path, txn_t *txn, const stmt_t *st, exec_where_out_t *out)
+{
+    if (out != NULL)
+    {
+        memset(out, 0, sizeof(*out));
+    }
+    txn_t *impl = NULL;
+    txn_t *use = txn;
+    if (use == NULL)
+    {
+        if (txn_begin(db_path, &impl) != 0)
+        {
+            if (out) snprintf(out->err, sizeof(out->err), "开启隐式事务失败");
+            return -2;
+        }
+        use = impl;
+    }
+    int final_rc = 0;
+    pager_t *pg = NULL;
+    where_cand_t *cands = NULL;
+    int ncand = 0;
+    db_header_t hdr;
+    row_desc_t desc;
+    int pkcol = -1;
+    char errbuf[256];
+    errbuf[0] = '\0';
+
+    pg = open_table(db_path, use, st->table[0] ? st->table : DEFAULT_TABLE, 1, &hdr, &desc);
+    if (pg == NULL)
+    {
+        snprintf(errbuf, sizeof(errbuf), "表不存在或打开数据文件失败: %s", st->table);
+        final_rc = -2;
+        goto done;
+    }
+    pg->nowait = st->nowait;
+    pkcol = row_desc_pk_col(&desc);
+
+    stmt_cond_t conds[STMT_MAX_CONDS];
+    memset(conds, 0, sizeof(conds));
+    if (resolve_where_conds(&desc, st, conds, errbuf, sizeof(errbuf)) != 0)
+    {
+        final_rc = -2;
+        goto done;
+    }
+    stmt_order_t ord[STMT_MAX_ORDER];
+    int norder = 0;
+    if (resolve_order_cols(&desc, st, ord, &norder, errbuf, sizeof(errbuf)) != 0)
+    {
+        final_rc = -2;
+        goto done;
+    }
+    if (collect_where_cands(pg, &hdr, &desc, conds, st->cond_or, st->nconds,
+                            &cands, &ncand) != 0)
+    {
+        snprintf(errbuf, sizeof(errbuf), "扫描数据失败");
+        final_rc = -2;
+        goto done;
+    }
+    if (out) out->matched = ncand;
+    if (norder > 0 && ncand > 1)
+    {
+        g_sort_desc = &desc;
+        g_sort_order = ord;
+        g_sort_norder = norder;
+        qsort(cands, (size_t)ncand, sizeof(cands[0]), where_cand_cmp);
+    }
+    int limit = (st->limit > 0 && st->limit < ncand) ? st->limit : ncand;
+    for (int i = 0; i < limit; i++)
+    {
+        row_loc_t loc;
+        loc.page = cands[i].page;
+        loc.slot = cands[i].slot;
+        if (pg->lock_row(pg, loc.page, loc.slot, LOCK_EXCLUSIVE) != 0)
+        {
+            snprintf(errbuf, sizeof(errbuf), "%s", lock_mgr_last_error()[0] ? lock_mgr_last_error() : "加锁失败");
+            final_rc = -1;
+            goto done;
+        }
+        long long off = db_slot_to_off(loc.page, loc.slot, hdr.row_size);
+        unsigned char cur[PAGE_BODY_SIZE];
+        if (off < 0 || hdr.row_size > sizeof(cur) ||
+            pg->read(pg, off, cur, hdr.row_size) != 0)
+        {
+            snprintf(errbuf, sizeof(errbuf), "读取行失败");
+            final_rc = -2;
+            goto done;
+        }
+        if (!row_view_alive(&desc, cur) ||
+            !where_conds_match(&desc, cur, conds, st->cond_or, st->nconds))
+        {
+            continue;
+        }
+        int64_t old_id = 0;
+        if (pkcol >= 0 && row_view_get_int(&desc, cur, pkcol, &old_id) != 0)
+        {
+            snprintf(errbuf, sizeof(errbuf), "主键值非法");
+            final_rc = -2;
+            goto done;
+        }
+        int64_t tomb = TOMBSTONE_ID;
+        int64_t old_head = (int64_t)hdr.free_slot_head;
+        unsigned char tbuf[16];
+        memcpy(tbuf, &tomb, 8);
+        memcpy(tbuf + 8, &old_head, 8);
+        if (pg->write_row(pg, loc.page, loc.slot, page_slot_off(loc.slot, hdr.row_size),
+                          tbuf, hdr.row_size < 16 ? hdr.row_size : 16) != 0)
+        {
+            snprintf(errbuf, sizeof(errbuf), "删除失败");
+            final_rc = -2;
+            goto done;
+        }
+        hdr.free_slot_head = (uint64_t)off;
+        if (db_header_store(pg, &hdr) != 0 ||
+            (pkcol >= 0 && btree_delete(pg, &hdr, old_id) != 0))
+        {
+            snprintf(errbuf, sizeof(errbuf), "删除失败");
+            final_rc = -2;
+            goto done;
+        }
+        if (out) out->affected++;
+    }
+    if (out != NULL && out->affected > 0 && pg->log_dirty(pg) != 0)
+    {
+        snprintf(errbuf, sizeof(errbuf), "删除失败");
+        final_rc = -2;
+        goto done;
+    }
+
+done:
+    free_where_cands(cands, ncand);
+    if (pg != NULL)
+    {
+        pg->close(pg);
+    }
+    if (impl != NULL)
+    {
+        if (final_rc == 0)
+        {
+            if (impl->commit(impl) != 0)
+            {
+                final_rc = -2;
+                if (out && out->err[0] == '\0') snprintf(out->err, sizeof(out->err), "提交隐式事务失败");
+            }
+        }
+        else
+        {
+            (void)impl->rollback(impl);
+        }
+    }
+    if (out != NULL && final_rc != 0)
+    {
+        snprintf(out->err, sizeof(out->err), "%s", errbuf[0] ? errbuf : "删除失败");
+    }
+    return final_rc;
+}
 int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_out_t *out)
 {
     txn_t *impl = NULL;

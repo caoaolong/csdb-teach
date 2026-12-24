@@ -13,4 +13,7 @@
  * 成功 0，失败非 0（错误已打印）。 */
 int sql_parse(const char *sql, stmt_t *out);
 
+/* 最近一次 sql_parse 的详细错误信息（线程局部缓冲；空串表示无） */
+const char *sql_last_error(void);
+
 #endif

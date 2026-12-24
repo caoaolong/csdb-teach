@@ -33,6 +33,20 @@ int exec_range_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct time
 int exec_update(const char *db_path, txn_t *txn, const stmt_t *st);
 int exec_delete(const char *db_path, txn_t *txn, const stmt_t *st);
 
+/* 扩展 WHERE / 多赋值 / ORDER BY / LIMIT 的 UPDATE/DELETE。
+ * 成功返回 0，affected 为实际影响行数；失败返回 -1/-2 并写 err。 */
+typedef struct
+{
+    int affected;
+    int matched;
+    char err[256];
+} exec_where_out_t;
+
+int exec_update_where(const char *db_path, txn_t *txn, const stmt_t *st,
+                      exec_where_out_t *out);
+int exec_delete_where(const char *db_path, txn_t *txn, const stmt_t *st,
+                      exec_where_out_t *out);
+
 /* 插入结果（供入口打印） */
 typedef struct
 {

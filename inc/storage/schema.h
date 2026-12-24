@@ -12,8 +12,8 @@
  *
  * 行布局（定长、不跨页，行宽 = 8 + 各列定长宽度）：
  *   [0]      行存活标志：1=有效行，0=已删除/空闲
- *   [1..2]   uint16 小端 NULL 位图（第 i 位=1 表示第 i 列为 NULL）
- *   [3..7]   保留（0）
+ *   [1..4]   uint32 小端 NULL 位图（第 i 位=1 表示第 i 列为 NULL）
+ *   [5..7]   保留（0）
  *   [8..]    各列定长文本，左对齐，不足补 0；NULL 列全 0
  * 用文本存储是为了让页面查看工具和 CSV 输出天然可读：
  *   decimal(p,s) 按定点十进制规范化（补足小数位、带符号位宽度）
@@ -22,10 +22,13 @@
  *   int 存十进制文本
  */
 
-#define GEN_MAX_COLS 16
+#define GEN_MAX_COLS 32
 #define GEN_NAME_LEN 32
 #define GEN_DEFAULT_LEN 32
 #define GEN_ROW_HDR 8
+#define GCOL_FLAG_AUTO_INC 0x01u
+#define GCOL_FLAG_PRIMARY  0x02u
+#define GCOL_FLAG_TRUNCATE 0x04u /* 超长文本按行内宽截断（text/longtext/blob） */
 
 typedef enum
 {
@@ -42,7 +45,7 @@ typedef struct
     uint8_t type;            /* gcol_type_t */
     uint8_t not_null;        /* 1=NOT NULL */
     uint8_t has_default;     /* 1=DEFAULT 非 NULL */
-    uint8_t pad;             /* 对齐填充 */
+    uint8_t flags;           /* GCOL_FLAG_AUTO_INC / GCOL_FLAG_PRIMARY */
     uint16_t width;          /* 行内定长字节数（schema 构建时计算） */
     uint16_t arg1;           /* decimal/numeric: precision；varchar/char: 长度 */
     uint16_t arg2;           /* decimal/numeric: scale */
@@ -87,7 +90,7 @@ int schema_pk_col(const table_schema_t *s);
  * 列数不足/列值非法/NOT NULL 列为 NULL 返回非 0，原因写入 err。
  * row 缓冲至少 s->row_size 字节。 */
 int schema_encode_row(const table_schema_t *s, const char *const *vals,
-                      unsigned short null_mask, int nvals,
+                      uint32_t null_mask, int nvals,
                       unsigned char *row, size_t row_cap, char *err, size_t errcap);
 
 /* v7.0 第4步：按 schema 校验并编码单列值到已有行（UPDATE 用）。
@@ -116,7 +119,7 @@ typedef struct
 
 int genrow_insert(const char *db_path, uint32_t txn_id, pager_t *pg, db_header_t *hdr,
                   const table_schema_t *s, const char *const *vals,
-                  unsigned short null_mask, int nvals,
+                  uint32_t null_mask, int nvals,
                   gen_insert_out_t *out, char *err, size_t errcap);
 
 /* 通用表全表扫描（按数据页链 + 槽位），每行回调一条 CSV；
@@ -125,5 +128,9 @@ typedef int (*gen_csv_cb)(const char *csv, void *ctx);
 
 int genrow_scan_csv(pager_t *pg, const db_header_t *hdr, const table_schema_t *s,
                     int limit, gen_csv_cb cb, void *ctx);
+
+/* 扫描通用表，求某整数列当前最大值；*found=1 表示至少找到一行非 NULL 值。返回 0/-1 */
+int genrow_max_int(pager_t *pg, const db_header_t *hdr, const table_schema_t *s,
+                   int col, int64_t *max_out, int *found);
 
 #endif

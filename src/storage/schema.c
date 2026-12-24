@@ -22,6 +22,115 @@ static int dec_width(int p, int s)
     return p + 1 + (s > 0 ? 1 : 0);
 }
 
+static int schema_col_elastic(const gcol_def_t *c)
+{
+    return c->type == GCOL_VARCHAR || c->type == GCOL_CHAR;
+}
+
+static int schema_col_long_prio(const gcol_def_t *c)
+{
+    return c->type == GCOL_VARCHAR && (c->flags & GCOL_FLAG_TRUNCATE) &&
+           c->arg1 >= 2048;
+}
+
+/* 在指定列组内按“水位线”压缩宽度：小列保留声明宽度，只压缩大列。
+ * budget 为该组可用总字节数。 */
+static void schema_shrink_group(table_schema_t *s, int want_long, uint32_t budget)
+{
+    uint32_t need = 0;
+    uint32_t maxw = 0;
+    int cnt = 0;
+    for (int i = 0; i < (int)s->ncols; i++)
+    {
+        const gcol_def_t *c = &s->cols[i];
+        if (!schema_col_elastic(c) || schema_col_long_prio(c) != want_long)
+        {
+            continue;
+        }
+        uint32_t ow = c->arg1;
+        if (ow > c->width)
+        {
+            ow = c->width;
+        }
+        need += ow;
+        if (ow > maxw)
+        {
+            maxw = ow;
+        }
+        cnt++;
+    }
+    if (cnt == 0 || need <= budget)
+    {
+        return;
+    }
+    uint32_t lo = 1;
+    uint32_t hi = maxw;
+    while (lo < hi)
+    {
+        uint32_t mid = lo + (hi - lo + 1) / 2;
+        uint32_t sum = 0;
+        for (int i = 0; i < (int)s->ncols; i++)
+        {
+            const gcol_def_t *c = &s->cols[i];
+            if (!schema_col_elastic(c) || schema_col_long_prio(c) != want_long)
+            {
+                continue;
+            }
+            uint32_t ow = c->arg1;
+            if (ow > c->width) ow = c->width;
+            sum += (ow < mid) ? ow : mid;
+        }
+        if (sum <= budget)
+        {
+            lo = mid;
+        }
+        else
+        {
+            hi = mid - 1;
+        }
+    }
+    uint32_t cap = lo;
+    uint32_t used = 0;
+    for (int i = 0; i < (int)s->ncols; i++)
+    {
+        gcol_def_t *c = &s->cols[i];
+        if (!schema_col_elastic(c) || schema_col_long_prio(c) != want_long)
+        {
+            continue;
+        }
+        uint32_t ow = c->arg1;
+        if (ow > c->width) ow = c->width;
+        uint32_t nw = (ow < cap) ? ow : cap;
+        if (nw < 1) nw = 1;
+        c->width = (uint16_t)nw;
+        used += nw;
+    }
+    uint32_t rem = (budget > used) ? budget - used : 0;
+    while (rem > 0)
+    {
+        int progressed = 0;
+        for (int i = 0; i < (int)s->ncols && rem > 0; i++)
+        {
+            gcol_def_t *c = &s->cols[i];
+            if (!schema_col_elastic(c) || schema_col_long_prio(c) != want_long)
+            {
+                continue;
+            }
+            uint32_t ow = c->arg1;
+            if (ow > (uint32_t)c->width)
+            {
+                c->width++;
+                rem--;
+                progressed = 1;
+            }
+        }
+        if (!progressed)
+        {
+            break;
+        }
+    }
+}
+
 void schema_type_name(const gcol_def_t *c, char *out, size_t cap)
 {
     switch ((gcol_type_t)c->type)
@@ -111,6 +220,19 @@ int schema_from_coldefs(table_schema_t *out, const gcol_def_t *defs, int ncols,
                 return -1;
             }
             c.not_null = 1;
+            c.flags |= GCOL_FLAG_PRIMARY;
+        }
+        if (c.flags & GCOL_FLAG_AUTO_INC)
+        {
+            if (c.type != GCOL_INT)
+            {
+                if (err != NULL && errcap > 0)
+                {
+                    snprintf(err, errcap, "AUTO_INCREMENT 列 %s 必须是 int 类型", c.name);
+                }
+                return -1;
+            }
+            c.not_null = 1;
         }
         int w = 0;
         switch ((gcol_type_t)c.type)
@@ -134,7 +256,7 @@ int schema_from_coldefs(table_schema_t *out, const gcol_def_t *defs, int ncols,
             break;
         case GCOL_VARCHAR:
         case GCOL_CHAR:
-            if (c.arg1 < 1 || c.arg1 > 1024)
+            if (c.arg1 < 1 || c.arg1 > 65535)
             {
                 if (err != NULL && errcap > 0)
                 {
@@ -157,18 +279,89 @@ int schema_from_coldefs(table_schema_t *out, const gcol_def_t *defs, int ncols,
             }
             return -1;
         }
-        if (off + (uint32_t)w > PAGE_BODY_SIZE)
+        if (w > 65535)
         {
             if (err != NULL && errcap > 0)
             {
-                snprintf(err, errcap, "行宽超出单页容量（列太多或 varchar 太长）");
+                snprintf(err, errcap, "列 %s 的宽度过大", c.name);
             }
             return -1;
         }
         c.width = (uint16_t)w;
-        c.off = (uint16_t)off;
+        c.off = 0;
         out->cols[i] = c;
         off += (uint32_t)w;
+    }
+    /* 行必须能放进单个数据页：固定宽度列不压缩；longtext 大字段优先保留空间，
+ * 其余 varchar/char 按水位线压缩（小列保留声明宽度），确保页内至少能放一行。 */
+    if (off > PAGE_BODY_SIZE)
+    {
+        uint32_t fixed = GEN_ROW_HDR;
+        uint32_t long_need = 0;
+        uint32_t normal_need = 0;
+        int n_long = 0;
+        int n_normal = 0;
+        for (int i = 0; i < ncols; i++)
+        {
+            const gcol_def_t *c = &out->cols[i];
+            if (schema_col_elastic(c))
+            {
+                if (schema_col_long_prio(c))
+                {
+                    long_need += c->width;
+                    n_long++;
+                }
+                else
+                {
+                    normal_need += c->width;
+                    n_normal++;
+                }
+            }
+            else
+            {
+                fixed += c->width;
+            }
+        }
+        if (fixed > PAGE_BODY_SIZE ||
+            PAGE_BODY_SIZE - fixed < (uint32_t)(n_long + n_normal))
+        {
+            if (err != NULL && errcap > 0)
+            {
+                snprintf(err, errcap, "行宽超出单页容量（列太多或列宽太长）");
+            }
+            return -1;
+        }
+        uint32_t budget = PAGE_BODY_SIZE - fixed;
+        uint32_t long_budget = (budget > (uint32_t)n_normal) ? budget - (uint32_t)n_normal : 0;
+        if (long_budget < (uint32_t)n_long)
+        {
+            long_budget = (uint32_t)n_long;
+        }
+        if (n_long > 0)
+        {
+            schema_shrink_group(out, 1, long_budget);
+        }
+        uint32_t used_long = 0;
+        for (int i = 0; i < ncols; i++)
+        {
+            const gcol_def_t *c = &out->cols[i];
+            if (schema_col_elastic(c) && schema_col_long_prio(c))
+            {
+                used_long += c->width;
+            }
+        }
+        uint32_t normal_budget = budget - used_long;
+        if (n_normal > 0)
+        {
+            schema_shrink_group(out, 0, normal_budget);
+        }
+        /* 两个组都不超预算，但若长列未用满预算且普通列已压到最小，忽略剩余 */
+    }
+    off = GEN_ROW_HDR;
+    for (int i = 0; i < ncols; i++)
+    {
+        out->cols[i].off = (uint16_t)off;
+        off += out->cols[i].width;
     }
     if (off < GEN_ROW_MIN)
     {
@@ -360,7 +553,8 @@ int schema_encode_cell(const table_schema_t *s, int col, const char *val, int is
     }
     const gcol_def_t *c = &s->cols[col];
     unsigned char *dst = row + c->off;
-    unsigned short mask = (unsigned short)(row[1] | ((unsigned short)row[2] << 8));
+    uint32_t mask = (uint32_t)row[1] | ((uint32_t)row[2] << 8) |
+                    ((uint32_t)row[3] << 16) | ((uint32_t)row[4] << 24);
     if (is_null)
     {
         if (c->not_null)
@@ -371,10 +565,12 @@ int schema_encode_cell(const table_schema_t *s, int col, const char *val, int is
             }
             return -1;
         }
-        mask = (unsigned short)(mask | (1u << col));
+        mask |= (1u << col);
         memset(dst, 0, c->width);
         row[1] = (unsigned char)(mask & 0xffu);
         row[2] = (unsigned char)((mask >> 8) & 0xffu);
+        row[3] = (unsigned char)((mask >> 16) & 0xffu);
+        row[4] = (unsigned char)((mask >> 24) & 0xffu);
         return 0;
     }
     if (val == NULL)
@@ -386,6 +582,7 @@ int schema_encode_cell(const table_schema_t *s, int col, const char *val, int is
         return -1;
     }
     char tmp[128];
+    const char *src = tmp;
     switch ((gcol_type_t)c->type)
     {
     case GCOL_DECIMAL:
@@ -416,7 +613,7 @@ int schema_encode_cell(const table_schema_t *s, int col, const char *val, int is
     }
     case GCOL_VARCHAR:
     case GCOL_CHAR:
-        snprintf(tmp, sizeof(tmp), "%s", val);
+        src = val;
         break;
     case GCOL_DATE:
         if (valid_date(val, tmp, sizeof(tmp)) != 0)
@@ -431,26 +628,35 @@ int schema_encode_cell(const table_schema_t *s, int col, const char *val, int is
     default:
         return -1;
     }
-    size_t len = strlen(tmp);
+    size_t len = strlen(src);
     if (len > c->width)
     {
-        if (err != NULL && errcap > 0)
+        if (c->flags & GCOL_FLAG_TRUNCATE)
         {
-            snprintf(err, errcap, "列 %s 的值过长（上限 %u 字节）: %s", c->name,
-                     (unsigned)c->width, val);
+            len = c->width;
         }
-        return -1;
+        else
+        {
+            if (err != NULL && errcap > 0)
+            {
+                snprintf(err, errcap, "列 %s 的值过长（上限 %u 字节）: %s", c->name,
+                         (unsigned)c->width, val);
+            }
+            return -1;
+        }
     }
-    memcpy(dst, tmp, len);
+    memcpy(dst, src, len);
     memset(dst + len, 0, c->width - len);
-    mask = (unsigned short)(mask & ~(1u << col));
+    mask &= ~(1u << col);
     row[1] = (unsigned char)(mask & 0xffu);
     row[2] = (unsigned char)((mask >> 8) & 0xffu);
+    row[3] = (unsigned char)((mask >> 16) & 0xffu);
+    row[4] = (unsigned char)((mask >> 24) & 0xffu);
     return 0;
 }
 
 int schema_encode_row(const table_schema_t *s, const char *const *vals,
-                      unsigned short null_mask, int nvals,
+                      uint32_t null_mask, int nvals,
                       unsigned char *row, size_t row_cap, char *err, size_t errcap)
 {
     if (s == NULL || row == NULL || s->magic != TABLE_SCHEMA_MAGIC)
@@ -501,6 +707,7 @@ int schema_encode_row(const table_schema_t *s, const char *const *vals,
             return -1;
         }
         char tmp[128];
+        const char *src = tmp;
         switch ((gcol_type_t)c->type)
         {
         case GCOL_DECIMAL:
@@ -531,7 +738,7 @@ int schema_encode_row(const table_schema_t *s, const char *const *vals,
         }
         case GCOL_VARCHAR:
         case GCOL_CHAR:
-            snprintf(tmp, sizeof(tmp), "%s", v);
+            src = v;
             break;
         case GCOL_DATE:
             if (valid_date(v, tmp, sizeof(tmp)) != 0)
@@ -546,22 +753,31 @@ int schema_encode_row(const table_schema_t *s, const char *const *vals,
         default:
             return -1;
         }
-        size_t len = strlen(tmp);
+        size_t len = strlen(src);
         if (len > c->width)
         {
-            if (err != NULL && errcap > 0)
+            if (c->flags & GCOL_FLAG_TRUNCATE)
             {
-                snprintf(err, errcap, "列 %s 的值过长（上限 %u 字节）: %s", c->name,
-                         (unsigned)c->width, v);
+                len = c->width;
             }
-            return -1;
+            else
+            {
+                if (err != NULL && errcap > 0)
+                {
+                    snprintf(err, errcap, "列 %s 的值过长（上限 %u 字节）: %s", c->name,
+                             (unsigned)c->width, v);
+                }
+                return -1;
+            }
         }
-        memcpy(dst, tmp, len);
+        memcpy(dst, src, len);
         memset(dst + len, 0, c->width - len);
     }
 
     row[1] = (unsigned char)(null_mask & 0xffu);
     row[2] = (unsigned char)((null_mask >> 8) & 0xffu);
+    row[3] = (unsigned char)((null_mask >> 16) & 0xffu);
+    row[4] = (unsigned char)((null_mask >> 24) & 0xffu);
     return 0;
 }
 
@@ -612,7 +828,7 @@ int schema_load(pager_t *pg, uint32_t meta_page, table_schema_t *out)
 
 int genrow_insert(const char *db_path, uint32_t txn_id, pager_t *pg, db_header_t *hdr,
                   const table_schema_t *s, const char *const *vals,
-                  unsigned short null_mask, int nvals,
+                  uint32_t null_mask, int nvals,
                   gen_insert_out_t *out, char *err, size_t errcap)
 {
     if (pg == NULL || hdr == NULL || s == NULL)
@@ -895,6 +1111,77 @@ int genrow_scan_csv(pager_t *pg, const db_header_t *hdr, const table_schema_t *s
             }
         }
         page = h->next_page;
+    }
+    return 0;
+}
+
+int genrow_max_int(pager_t *pg, const db_header_t *hdr, const table_schema_t *s,
+                   int col, int64_t *max_out, int *found)
+{
+    if (pg == NULL || hdr == NULL || s == NULL || col < 0 || col >= (int)s->ncols)
+    {
+        return -1;
+    }
+    if (found != NULL)
+    {
+        *found = 0;
+    }
+    if (hdr->row_size != s->row_size || hdr->row_size == 0)
+    {
+        return -1;
+    }
+    row_desc_t d;
+    if (row_desc_schema(&d, s) != 0 || d.cols[col].kind != ROW_COL_INT)
+    {
+        return -1;
+    }
+    uint32_t page = hdr->data_first;
+    uint32_t rpp = db_rows_per_page(hdr->row_size);
+    uint32_t guard = 0;
+    int64_t best = 0;
+    int any = 0;
+    while (page != 0)
+    {
+        if (++guard > 100000u)
+        {
+            return -1;
+        }
+        unsigned char *p = NULL;
+        if (pg->get(pg, page, &p) != 0)
+        {
+            return -1;
+        }
+        const page_hdr_t *h = page_hdr_c(p);
+        if (h->page_type != PT_DATA || h->n_slots > rpp)
+        {
+            return -1;
+        }
+        for (uint32_t i = 0; i < h->n_slots; i++)
+        {
+            const unsigned char *row = p + PAGE_BODY_OFF + (size_t)i * hdr->row_size;
+            if (row[0] != 1 || row_view_is_null(&d, row, col))
+            {
+                continue;
+            }
+            int64_t v = 0;
+            if (row_view_get_int(&d, row, col, &v) == 0)
+            {
+                if (!any || v > best)
+                {
+                    best = v;
+                    any = 1;
+                }
+            }
+        }
+        page = h->next_page;
+    }
+    if (max_out != NULL)
+    {
+        *max_out = best;
+    }
+    if (found != NULL)
+    {
+        *found = any;
     }
     return 0;
 }

@@ -11,7 +11,7 @@
  * 块里再挂该表的页链、索引根与空闲链。 */
 
 #define DB_MAGIC_V4 "CSDBD004"
-#define DB_TABLE_MAX 32
+#define DB_TABLE_MAX 96
 #define DB_TABLE_NAME_LEN 32
 
 /* 库头（page 0 页体偏移 0 起，40 字节） */
@@ -80,5 +80,8 @@ int db_table_store(pager_t *pg, const db_table_t *tbl);
 
 /* 列出全部表名（最多 max 个），返回实际个数；-1 表示目录损坏 */
 int db_table_list(pager_t *pg, db_lib_t *lib, char names[][DB_TABLE_NAME_LEN], int max);
+
+/* 表重命名：0 成功；1 旧表不存在或新名已存在；-1 错误 */
+int db_table_rename(pager_t *pg, db_lib_t *lib, const char *old_name, const char *new_name);
 
 #endif

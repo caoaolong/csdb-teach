@@ -9,6 +9,12 @@
  * db_path 由 --serve 绑定，WAL 恢复在内部做。 */
 char *sql_exec_json(const char *db_path, const char *sql, const char *session_id);
 
+/* 同 sql_exec_json，但显式指定 db_path 是否为目录多库模式（MySQL 协议前端使用）。 */
+char *sql_exec_json_ex(const char *db_path, int is_dir, const char *sql, const char *session_id);
+
+/* 释放 MySQL 等短连接创建的会话槽位（需先结束该会话事务）。 */
+void sql_session_release(const char *session_id);
+
 /* 执行一条 GraphQL，返回 GraphQL 响应 JSON（调用方 free）。
  * vars_json 为 variables 对象原文（如 {"id":2}），NULL 表示无变量。
  * session_id 同 sql_exec_json（可为 NULL）。 */
