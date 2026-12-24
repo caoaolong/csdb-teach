@@ -1107,6 +1107,19 @@ static int server_listen(server_t *server)
     return 0;
 }
 
+static void server_print_banner(void)
+{
+    fputs(
+        " ██████╗███████╗██████╗ ██████╗ \n"
+        "██╔════╝██╔════╝██╔══██╗██╔══██╗\n"
+        "██║     ███████╗██║  ██║██████╔╝\n"
+        "██║     ╚════██║██║  ██║██╔══██╗\n"
+        "╚██████╗███████║██████╔╝██████╔╝\n"
+        " ╚═════╝╚══════╝╚═════╝ ╚═════╝ \n"
+        "\n",
+        stderr);
+}
+
 static int server_run(server_t *server)
 {
     if (server == NULL || !server->listening)
@@ -1114,20 +1127,12 @@ static int server_run(server_t *server)
         return 1;
     }
 
-    if (server->initial_db[0] != '\0')
-    {
-        fprintf(stderr, "csdb 服务已启动: %s (dir=%s, default-db=%s)\n",
-                server->addr, server->db_dir, server->initial_db);
-    }
-    else
-    {
-        fprintf(stderr, "csdb 服务已启动: %s (dir=%s, 未指定默认库，请先 USE <库名>)\n",
-                server->addr, server->db_dir);
-    }
-    fprintf(stderr, "接口: POST /sql {\"sql\":\"SELECT * FROM students WHERE id = 1\"}\n");
-    fprintf(stderr, "      POST /graphql {\"query\":\"{ student(id: 1) { id name } }\"}\n");
-    fprintf(stderr, "      另支持 SHOW DATABASES / SHOW TABLES\n");
-    fprintf(stderr, "服务运行中；按 Ctrl+C 停止（或执行 Stop-Process -Name csdbm -Force）\n");
+    server_print_banner();
+    fprintf(stderr, "接口列表:\n");
+    fprintf(stderr, "  GET  /health\n");
+    fprintf(stderr, "  POST /sql\n");
+    fprintf(stderr, "  POST /graphql\n");
+    fprintf(stderr, "服务启动状态: 已启动 %s\n", server->addr);
     fflush(stderr);
 
     for (;;)

@@ -1038,11 +1038,6 @@ int redo_recover(const char *db_path)
         }
     }
 
-    if (rc_ok == 0)
-    {
-        fprintf(stderr, "Redo 恢复: 重放 %d 页, 回滚 %u 个未提交事务\n",
-                applied, (unsigned)nuncommitted);
-    }
     free(insts);
     return rc_ok;
 }
