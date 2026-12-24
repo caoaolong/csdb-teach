@@ -19,6 +19,7 @@ struct pager
     txn_t *txn; /* 所属事务（可 NULL）：标脏时交给它捕获撤销前像 */
     int no_redo; /* 1 = 不写 redo（import 重建临时库时用，完成后原子替换/重置日志） */
     int no_lock; /* 1 = 跳过页锁（回滚/保存点还原时由事务自身持锁） */
+    int nowait;  /* 1 = 锁冲突立即失败（SQL NOWAIT：不让出闸门等待） */
     uint32_t lock_owner; /* 非事务句柄（自动提交/DDL）的唯一临时锁所有者 */
     uint32_t npage;
     int cursor; /* 兼容字段（缓存淘汰游标已迁到全局缓冲池） */

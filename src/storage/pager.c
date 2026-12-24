@@ -159,6 +159,28 @@ static uint32_t pager_lock_owner(const pager_t *pg)
     return pg->lock_owner; /* 自动提交 / DDL：本 pager 句柄独有的临时 owner */
 }
 
+/* 页帧当前写者（与 mark_dirty_common 的归属口径一致：事务内=txn_id，否则 0=自动提交） */
+static uint32_t pager_writer_id(const pager_t *pg)
+{
+    if (pg != NULL && pg->txn != NULL && pg->txn->is_active != NULL &&
+        pg->txn->is_active(pg->txn))
+    {
+        return pg->txn->get_id(pg->txn);
+    }
+    return 0;
+}
+
+/* 修改页字节之前先“认领”缓冲池页帧：把上一个写者尚未落 redo 的差异段按它自己的
+ * txn_id 写出，避免同页多事务写入时差异段被归属到最后一个写者（v6.3）。 */
+static int pager_claim(pager_t *pg, uint32_t page_no)
+{
+    if (pg == NULL || pg->pool == NULL)
+    {
+        return 0;
+    }
+    return pg->pool->claim(pg->pool, pg->path, page_no, pager_writer_id(pg));
+}
+
 static int pager_lock_page(pager_t *pg, uint32_t page_no, int mode)
 {
     if (pg == NULL || pg->no_lock)
@@ -166,7 +188,8 @@ static int pager_lock_page(pager_t *pg, uint32_t page_no, int mode)
         return 0;
     }
     lock_mgr_t *lm = lock_mgr_default();
-    int rc = lm->acquire(lm, pg->path, page_no, pager_lock_owner(pg), mode);
+    int rc = lm->acquire_ex(lm, pg->path, page_no, LOCK_SLOT_NONE,
+                            pager_lock_owner(pg), mode, pg->nowait);
     return rc == 0 ? 0 : -1;
 }
 
@@ -289,8 +312,6 @@ const char *page_type_name(uint16_t type)
         return "index-leaf";
     case PT_IDX_INNER:
         return "index-inner";
-    case PT_OVERFLOW:
-        return "overflow";
     default:
         return "unknown";
     }
@@ -385,7 +406,8 @@ int pager_lock_row(pager_t *pg, uint32_t page_no, uint16_t slot, int mode)
     {
         fr->pinned++;
     }
-    int rc = lm->acquire_row(lm, pg->path, page_no, slot, pager_lock_owner(pg), mode);
+    int rc = lm->acquire_ex(lm, pg->path, page_no, (uint32_t)slot,
+                            pager_lock_owner(pg), mode, pg->nowait);
     if (fr != NULL)
     {
         fr->pinned--;
@@ -417,10 +439,15 @@ static int mark_dirty_common(pager_t *pg, uint32_t page_no, int capture_full)
         return -1;
     }
     fr->dirty = 1;
-    fr->txn_id = (pg->txn != NULL && pg->txn->is_active(pg->txn))
-                     ? pg->txn->get_id(pg->txn)
-                     : 0;
+    fr->txn_id = pager_writer_id(pg);
     fr->no_redo = pg->no_redo;
+    /* 死锁牺牲者代价评估：事务内每修改一行/一页记 1 分（COMMIT/ROLLBACK 释放锁时清零）；
+     * 非事务句柄（自动提交/DDL 的临时 owner）不记代价。 */
+    if (!pg->no_lock && fr->txn_id != 0)
+    {
+        lock_mgr_t *lm = lock_mgr_default();
+        lm->add_cost(lm, fr->txn_id, 1);
+    }
     return 0;
 }
 
@@ -458,6 +485,10 @@ int pager_write_row(pager_t *pg, uint32_t page_no, uint16_t slot,
     {
         return -1;
     }
+    if (pager_claim(pg, page_no) != 0)
+    {
+        return -1;
+    }
     if (pg->txn != NULL && pg->txn->is_active(pg->txn) &&
         pg->txn->capture_row != NULL &&
         pg->txn->capture_row(pg->txn, pg->path, page_no, page_off,
@@ -487,6 +518,10 @@ int pager_restore_row(pager_t *pg, uint32_t page_no, uint32_t page_off,
     {
         return -1;
     }
+    if (pager_claim(pg, page_no) != 0)
+    {
+        return -1;
+    }
     memcpy(page + page_off, image, len);
     return mark_dirty_common(pg, page_no, 0);
 }
@@ -503,6 +538,10 @@ int pager_restore_page(pager_t *pg, uint32_t page_no, const unsigned char *image
     }
     unsigned char *page = NULL;
     if (pg->get(pg, page_no, &page) != 0)
+    {
+        return -1;
+    }
+    if (pager_claim(pg, page_no) != 0)
     {
         return -1;
     }
@@ -623,6 +662,10 @@ int pager_write(pager_t *pg, int64_t off, const void *buf, size_t len)
     }
     unsigned char *page = NULL;
     if (pg->get(pg, page_no, &page) != 0)
+    {
+        return -1;
+    }
+    if (pager_claim(pg, page_no) != 0)
     {
         return -1;
     }

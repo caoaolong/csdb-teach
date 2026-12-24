@@ -212,6 +212,27 @@ static bufpool_frame_t *pool_acquire(bufpool_t *pool, const char *path, uint32_t
     return NULL;
 }
 
+static int pool_claim(bufpool_t *pool, const char *path, uint32_t page_no, uint32_t txn_id)
+{
+    bufpool_frame_t *fr = pool_find(pool, path, page_no);
+    if (fr == NULL)
+    {
+        return 0; /* 尚未进缓冲池的页不可能有未写 redo 的修改 */
+    }
+    if (fr->dirty && fr->txn_id != txn_id &&
+        memcmp(fr->data, fr->clean, PAGE_SIZE) != 0)
+    {
+        /* 帧里还留着上一个写者尚未落 redo 的差异段：先按它的 txn_id 写出去
+         * （no_redo 帧的 frame_log 是不记日志的空操作） */
+        if (frame_log(pool, fr) != 0)
+        {
+            return -1;
+        }
+    }
+    fr->txn_id = txn_id;
+    return 0;
+}
+
 static int pool_log_path(bufpool_t *pool, const char *path)
 {
     if (pool == NULL || path == NULL)
@@ -427,6 +448,7 @@ bufpool_t *bufpool_default(void)
         g_pool.find = pool_find;
         g_pool.acquire = pool_acquire;
         g_pool.log_frame = frame_log;
+        g_pool.claim = pool_claim;
         g_pool.log_path = pool_log_path;
         g_pool.flush_path = pool_flush_path;
         g_pool.dirty_count = pool_dirty_count;

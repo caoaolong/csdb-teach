@@ -13,6 +13,7 @@
 #include "page.h"
 #include "pager.h"
 #include "record.h"
+#include "rowview.h"
 
 /* 去掉主文件后缀后换成 ".dbi" 的路径推导（沿用旧名；WAL 已改为追加 -wal） */
 void derive_dbi_path(const char *db_path, char *out, size_t cap)
@@ -84,9 +85,18 @@ int build_index_table(const char *db_path, const char *table)
         return -1;
     }
     db_header_t hdr = tbl.hdr;
-    if (hdr.row_size != sizeof(student_t))
+    /* v7.0：学生表与通用 schema 表都通过统一行视图读取主键列（名为 id 的 int 列） */
+    row_desc_t desc;
+    if (row_desc_load(pg, &hdr, &desc) != 0)
     {
         fprintf(stderr, "不是 CSDB v4 数据文件或版本不支持: %s\n", db_path);
+        pg->close(pg);
+        return -1;
+    }
+    int pk = row_desc_pk_col(&desc);
+    if (pk < 0)
+    {
+        fprintf(stderr, "表 %s 没有 int 类型的主键列 id，无法建立主键索引\n", table);
         pg->close(pg);
         return -1;
     }
@@ -113,10 +123,15 @@ int build_index_table(const char *db_path, const char *table)
         uint32_t next = h->next_page;
         for (uint32_t s = 0; s < h->n_slots; s++)
         {
-            const student_t *r = (const student_t *)(const void *)(p + page_slot_off(s, hdr.row_size));
-            if (r->id <= 0)
+            const unsigned char *row = p + page_slot_off(s, hdr.row_size);
+            if (!row_view_alive(&desc, row))
             {
                 continue;
+            }
+            int64_t key = 0;
+            if (row_view_get_int(&desc, row, pk, &key) != 0)
+            {
+                continue; /* 主键为 NULL/非法文本的行不建索引项 */
             }
             if (n == cap)
             {
@@ -131,7 +146,7 @@ int build_index_table(const char *db_path, const char *table)
                 arr = g;
                 cap = ncap;
             }
-            arr[n].key = r->id;
+            arr[n].key = key;
             arr[n].page = page;
             arr[n].slot = (uint16_t)s;
             arr[n].pad = 0;

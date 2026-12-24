@@ -8,7 +8,6 @@
 #include "pager.h"
 #include "record.h"
 #include "schema.h"
-#include "vrow.h"
 
 static int name_eq(const char *a, const char *b)
 {
@@ -261,10 +260,8 @@ int db_table_create_schema(pager_t *pg, db_lib_t *lib, const char *name,
         fprintf(stderr, "表名非法: %s（字母数字下划线，1..31 字符）\n", name ? name : "");
         return -1;
     }
-    if (schema == NULL || schema->magic != TABLE_SCHEMA_MAGIC || schema->version != 2 ||
-        schema->ncols == 0 || schema->ncols > GEN_MAX_COLS || schema->nkeys > GEN_MAX_KEYS ||
-        (schema->row_size != 0 &&
-         (schema->row_size < 16 || schema->row_size > PAGE_BODY_SIZE)))
+    if (schema == NULL || schema->magic != TABLE_SCHEMA_MAGIC || schema->ncols == 0 ||
+        schema->row_size < 16 || schema->row_size > PAGE_BODY_SIZE)
     {
         fprintf(stderr, "表结构定义非法\n");
         return -1;
@@ -420,14 +417,7 @@ int db_table_drop(pager_t *pg, db_lib_t *lib, const char *name)
         return -1;
     }
 
-    /* 数据页链：变长表还要先回收每行大列的溢出页链 */
-    int varlen_drop = (t.hdr.version == DB_TABLE_VERSION_SCHEMA && t.hdr.row_size == 0);
-    table_schema_t dsch;
-    memset(&dsch, 0, sizeof(dsch));
-    if (varlen_drop && schema_load(pg, t.hdr.meta_page, &dsch) != 0)
-    {
-        return -1;
-    }
+    /* 数据页链 */
     uint32_t page = t.hdr.data_first;
     uint32_t guard = 0;
     while (page != 0 && guard < 0x100000u)
@@ -437,94 +427,8 @@ int db_table_drop(pager_t *pg, db_lib_t *lib, const char *name)
         {
             return -1;
         }
-        const page_hdr_t *ph = page_hdr_c(p);
-        if (ph->page_no != page || ph->page_type != PT_DATA)
-        {
-            return -1;
-        }
-        uint32_t next = ph->next_page;
-        uint32_t *heads = NULL;
-        size_t nheads = 0;
-        size_t hcap = 0;
-        if (varlen_drop)
-        {
-            uint32_t nslots = ph->n_slots;
-            if (nslots > PAGE_BODY_SIZE / VROW_SLOT_SIZE)
-            {
-                free(heads);
-                return -1;
-            }
-            for (uint32_t i = 0; i < nslots; i++)
-            {
-                const vrow_slot_t *sl =
-                    (const vrow_slot_t *)(const void *)(p + PAGE_BODY_OFF +
-                                                        (size_t)i * VROW_SLOT_SIZE);
-                if (sl->len == 0)
-                {
-                    continue;
-                }
-                if (sl->off < PAGE_BODY_OFF || (uint32_t)sl->off + sl->len > PAGE_SIZE)
-                {
-                    free(heads);
-                    return -1;
-                }
-                uint32_t local[GEN_MAX_COLS];
-                int hn = vrow_row_overflow_heads(&dsch, p + sl->off, sl->len, local,
-                                                GEN_MAX_COLS);
-                if (hn < 0)
-                {
-                    free(heads);
-                    return -1;
-                }
-                for (int j = 0; j < hn; j++)
-                {
-                    if (nheads == hcap)
-                    {
-                        size_t ncap = (hcap == 0) ? 8 : hcap * 2;
-                        uint32_t *nh = (uint32_t *)realloc(heads, ncap * sizeof(uint32_t));
-                        if (nh == NULL)
-                        {
-                            free(heads);
-                            return -1;
-                        }
-                        heads = nh;
-                        hcap = ncap;
-                    }
-                    heads[nheads++] = local[j];
-                }
-            }
-        }
+        uint32_t next = page_hdr(p)->next_page;
         push_free_page(pg, lib, page);
-        /* 溢出页链逐页挂回库空闲页链（先于数据页回收已经复制完 heads，安全） */
-        for (size_t hi = 0; hi < nheads; hi++)
-        {
-            uint32_t op = heads[hi];
-            uint32_t oguard = 0;
-            while (op != 0)
-            {
-                if (++oguard > 0x100000u)
-                {
-                    free(heads);
-                    return -1;
-                }
-                unsigned char *qp = NULL;
-                if (pg->get(pg, op, &qp) != 0)
-                {
-                    free(heads);
-                    return -1;
-                }
-                const page_hdr_t *qh = page_hdr_c(qp);
-                if (qh->page_no != op || qh->page_type != PT_OVERFLOW)
-                {
-                    free(heads);
-                    return -1;
-                }
-                uint32_t onext = qh->next_page;
-                push_free_page(pg, lib, op);
-                op = onext;
-            }
-        }
-        free(heads);
         page = next;
         guard++;
     }

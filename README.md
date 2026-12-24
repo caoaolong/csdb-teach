@@ -2,7 +2,7 @@
 
 教学用的小型关系数据库：从 4KB 页、B+ 树索引、WAL 一直做到 SQL / GraphQL 接口，配套终端客户端、JDBC 驱动、二进制文件查看器和数据生成器。C11 写引擎，Node.js/Java 写外围工具。
 
-当前版本 **v7**：单文件多表（`CSDBD004` / 表结构 `CSDBTBL1`），索引内嵌在数据文件里，页级校验和 + 预写日志；支持 MySQL dump 风格的多库、schema v2 自定义列/新类型/约束、变长行 slotted 页 + 溢出页，以及通用表 INSERT/UPDATE/SELECT。
+当前版本 **v4**：单文件多表（`CSDBD004`），索引内嵌在数据文件里，页级校验和 + 预写日志。
 
 ## 目录结构
 
@@ -11,18 +11,13 @@ main.c                  CLI 入口：import / index / --serve
 inc/                    头文件
   parser/               SQL 词法与语法、GraphQL 解析、语句结构
   executor/             执行器（点查、范围、扫描、更新、删除、插入）
-  storage/              page / pager / record / btree / catalog / schema / vrow / redo / undo / engine / index
+  storage/              page / pager / record / btree / catalog / redo / undo / engine / index
   command/              HTTP 服务、CSV 导入
 src/                    对应实现
 scripts/
   regress.ps1           全链路回归（构建 → 导入 → serve → SQL/GraphQL → fm）
-  pig-smoke.ps1         pig.sql / pig_config.sql 冒烟与 -Verify 验收断言
-  jdbc-smoke.ps1        JDBC 驱动冒烟（URL 选库、schema/vrow、更新计数、并发事务）
+  jdbc-smoke.ps1        JDBC 最小驱动冒烟（构建 → 起库 → 查询/更新/事务）
   import.sql            SQLite 风格的表结构参考（教学对照用）
-tests/
-  pig.sql               817 条 MySQL dump 业务库测试数据
-  pig_config.sql        62 条 MySQL dump 配置库测试数据（含 2 条 UPDATE）
-  vrow_storage_test.c   变长行 / 溢出页存储单测
 third_party/
   mongoose/             HTTP 服务（单文件 C 库）
   compat/               MinGW 缺的 alloca.h
@@ -42,8 +37,6 @@ build/                  构建产物与样例库（已 gitignore）
 make          # 产出 build/csdbm.exe
 make clean    # 只删构建产物，保留 *.csv / *.csdb / *.csdb-redo / *.csdb-undo
 ```
-
-Windows 构建会把 `csdbm.exe` 链接为 GUI 子系统程序：从桌面、快捷方式或后台 `Start-Process` 启动不会弹出命令行窗口；从终端启动时会附着父控制台保留正常输出，重定向到管道/文件时仍可被脚本捕获。
 
 工具需要 Node.js >= 18：
 
@@ -69,10 +62,8 @@ cd tools/csdb-jdbc && mvn -DskipTests package
 # 2. 重建 B+ 树索引（索引损坏或手工改过数据文件后）
 ./build/csdbm.exe build/students.csdb index
 
-# 3. 起 HTTP 服务：第一个参数是工作目录（目录下每个 <库名>.csdb 是一个数据库）
-#    --db 可选，指定新会话未 USE 时的初始库；省略则会话需先执行 USE <库名>
-#    前台运行并输出启动日志，Ctrl+C 停止；后台运行可用 Start-Process -WindowStyle Hidden
-./build/csdbm.exe build --serve 18080 --db students
+# 3. 起 HTTP 服务（启动时先按 <库>.csdb-redo / .csdb-undo 恢复）
+./build/csdbm.exe build/students.csdb --serve 18080
 ```
 
 CSV 需要 11 列、首行表头：`id,student_no,name,gender,age,major,grade,course,score,email,phone`。没有现成数据可以用 `tools/csdb-gd` 生成。
@@ -130,22 +121,20 @@ curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -
 
 | 语句 | 支持范围 |
 | ---- | ---- |
-| 多库 | `CREATE DATABASE [IF NOT EXISTS] 库名 [DEFAULT CHARACTER SET ...] [COLLATE ...]`、`USE 库名`（库名映射为工作目录下的 `<库名>.csdb`）、`SHOW DATABASES`；启动语法 `csdbm <工作目录> --serve <port> [--db <初始库名>]`，未指定 `--db` 时新会话需先 `USE`；`SET NAMES ...` / `SET FOREIGN_KEY_CHECKS = ...` 为兼容 no-op。事务内拒绝 `USE` / `CREATE DATABASE` |
-| `SELECT`（旧式学生表） | `SELECT [DISTINCT] 列清单\|* FROM 表 [WHERE …] [ORDER BY 列 [DESC]] [LIMIT n]`；`WHERE` 支持 `id = / BETWEEN / >= > <= <`，非 id 列支持 `= >= > <= <` 与文本列 `LIKE`（`%` 匹配任意串、`_` 匹配单个 UTF-8 字符，均走扫描，不支持 `BETWEEN`）；最多两个谓词，用 `AND` / `OR` 连接。`DISTINCT` 按最终投影行去重，可与普通 `ORDER BY/LIMIT` 组合，不支持与聚合/GROUP BY 同用 |
-| `SELECT`（自定义列通用表） | `SELECT *` / 列清单 / 聚合清单 `FROM 表 [WHERE pred [AND pred ...]] [ORDER BY 单列 [ASC\|DESC]] [LIMIT n]`；列名保持 schema 文本匹配（支持反引号），`WHERE` 支持 `= != <> < <= > >=` 与 `= NULL` / `!= NULL` 形式（与 NULL 比较按 SQL UNKNOWN 不命中），条件间仅支持 `AND`；聚合支持 `COUNT(*\|列)`、`SUM/AVG(数值列)`、`MIN/MAX(任意列)`；支持 `USE` 当前库查询与 `EXPLAIN` 简易计划（SCAN/WHERE/PROJECT/AGGREGATE/SORT/LIMIT）。暂不支持 `GROUP BY / HAVING / DISTINCT / LIKE / OR` |
-| 聚合（旧式学生表） | `SELECT COUNT(*\|列)、SUM/AVG(数值列)、MIN/MAX(任意列) …`，可多个并列，可带上述 `WHERE`；配合 `GROUP BY 单列` 时每组一行，选择列只能是分组列或聚合，可用 `HAVING 聚合 比较符 值` 过滤分组；分组结果可按分组键或 SELECT 中出现的聚合表达式 `ORDER BY`，排序完成后再 `LIMIT`；无 `GROUP BY` 时结果固定单行，空集 `COUNT=0`、其余为 `NULL`（空字段） |
-| `EXPLAIN` | `EXPLAIN SELECT …` 返回计划行：学生表展示访问路径（主键点查/范围、过滤扫描、全表扫描）、`AND/OR` 谓词、`GROUP BY/HAVING`、`DISTINCT`、投影/聚合、排序与 `LIMIT`；通用表展示 SCAN/WHERE/PROJECT/AGGREGATE/SORT/LIMIT；不真正执行查询 |
-| `INSERT` | 通用表：`INSERT INTO 表 [(列清单)] VALUES (...)`，支持部分列清单、`NULL`、`DEFAULT`、`CURRENT_TIMESTAMP/NOW()`、MySQL 转义（`\n \r \t \' \" \\`）、主键/唯一键查重、`AUTO_INCREMENT`；旧式学生表保持按 11 列位置给值。单行 VALUES |
-| `UPDATE` | 旧式学生表保持 `UPDATE 表 SET 单列 = 常量 WHERE id = N`；通用表（含 vrow 变长表）支持 `UPDATE 表 SET 列 = 常量\|NULL\|NOW()\|REPLACE(源列, from, to) [, 列 = ...] [WHERE pred [AND pred ...]]`，谓词比较符同通用表 SELECT，未命中返回 0 行；支持事务回滚。`REPLACE` 为二进制全量非递归替换，`NOW()` 生成当前本地时间 |
-| `DELETE` | `DELETE FROM 表 WHERE id = N`（按 id 删除，槽位回收进空闲链；当前仅固定 11 列学生表路径） |
-| `CREATE / DROP` | `CREATE TABLE 表名`（无列定义）建旧式 11 列学生表；`CREATE TABLE 表名 (列定义..., 主键/唯一键/索引/外键约束...) [表选项]` 建 schema v2 通用表。类型支持 `bigint / int(integer) / tinyint / smallint / decimal(p,s)(numeric) / varchar(n) / char(n) / text(tinytext/mediumtext/longtext) / blob(tinyblob/mediumblob/longblob) / date / time / datetime[(n)] / timestamp` 与 `unsigned`、显示宽度；列属性支持 `NOT NULL / NULL / DEFAULT 常量 / DEFAULT CURRENT_TIMESTAMP[(n)] / ON UPDATE CURRENT_TIMESTAMP / AUTO_INCREMENT`；表级支持 `PRIMARY KEY (单/复合) USING BTREE`、`UNIQUE KEY`、`KEY/INDEX`、`CONSTRAINT ... FOREIGN KEY ... REFERENCES ...`；表选项支持 `ENGINE / AUTO_INCREMENT=N / DEFAULT CHARSET / COLLATE / ROW_FORMAT / COMMENT`（字符集/排序规则/注释/非唯一索引/外键只解析不参与约束执行）。`DROP TABLE [IF EXISTS]` 回收表数据页、索引页、溢出页与元数据页。单库最多 64 张表，单表最多 32 列 |
-| `SHOW` | `SHOW DATABASES`（扫描工作目录下 `*.csdb`）、`SHOW TABLES`（当前库表清单，上限 `DB_TABLE_MAX=64`） |
-| `DESCRIBE` | `DESCRIBE 表`：前 3 列固定 `Column,Type,Null`；固定学生表返回 11 列定义；通用表返回各自列名 / 类型 / 可空性 |
+| `SELECT` | `SELECT [DISTINCT] 列清单\|* FROM 表 [WHERE …] [ORDER BY 列 [DESC]] [LIMIT n]`；`WHERE` 支持 `id = / BETWEEN / >= > <= <`，非 id 列支持 `= >= > <= <` 与文本列 `LIKE`（`%` 匹配任意串、`_` 匹配单个 UTF-8 字符，均走扫描，不支持 `BETWEEN`）；最多两个谓词，用 `AND` / `OR` 连接。`DISTINCT` 按最终投影行去重，可与普通 `ORDER BY/LIMIT` 组合，不支持与聚合/GROUP BY 同用 |
+| 聚合 | `SELECT COUNT(*\|列)、SUM/AVG(数值列)、MIN/MAX(任意列) …`，可多个并列，可带上述 `WHERE`；配合 `GROUP BY 单列` 时每组一行，选择列只能是分组列或聚合，可用 `HAVING 聚合 比较符 值` 过滤分组；分组结果可按分组键或 SELECT 中出现的聚合表达式 `ORDER BY`，排序完成后再 `LIMIT`；无 `GROUP BY` 时结果固定单行，空集 `COUNT=0`、其余为 `NULL`（空字段） |
+| `EXPLAIN` | `EXPLAIN SELECT …` 返回计划行：访问路径（主键点查/范围、过滤扫描、全表扫描）、`AND/OR` 谓词、`GROUP BY/HAVING`、`DISTINCT`、投影/聚合、排序与 `LIMIT`；不真正执行查询 |
+| `INSERT` | `INSERT INTO 表 VALUES (...)`，按目标表列数给值，常量可带引号，支持 `NULL`；可加尾部 `NOWAIT`（通用表 INSERT 的 NOWAIT 在打开页面/索引锁冲突时立即报错） |
+| `UPDATE` | `UPDATE 表 SET 单列 = 值 WHERE id = N [NOWAIT]`（一次只能改一列，固定 11 列学生表；`NOWAIT` 锁冲突立即报错） |
+| `DELETE` | `DELETE FROM 表 WHERE id = N [NOWAIT]`（按 id 删除，槽位回收进空闲链，固定 11 列学生表；`NOWAIT` 锁冲突立即报错） |
+| `SHOW` | `SHOW DATABASES`（当前文件即一个库）、`SHOW TABLES`、`SHOW LOCKS`（当前持有/等待锁数 + waits/timeouts/deadlocks/victim_aborts/nowait_denied/wait_ms 统计） |
+| `CREATE / DROP` | `CREATE TABLE 表名 [(列 类型 [约束], ...)]`、`DROP TABLE [IF EXISTS] 表名`；类型支持 `decimal(p,s)`、`int`、`varchar(n)`、`char(n)`、`date`，约束支持 `NOT NULL / NULL / DEFAULT`。表名限字母数字下划线、1–31 字符，单库最多 32 张表，单表最多 16 列 |
+| `DESCRIBE` | `DESCRIBE 表`：固定学生表返回 11 列定义；通用表返回各自列名 / 类型 / 可空性 |
 | 事务 | `BEGIN`（或 `START TRANSACTION`）、`COMMIT`、`ROLLBACK`；支持 `SAVEPOINT 名称`、`ROLLBACK [WORK] TO [SAVEPOINT] 名称`、`RELEASE SAVEPOINT 名称`（保存点可嵌套，回滚到保存点保留该保存点并丢弃其后保存点，RELEASE 丢弃命名保存点及其后保存点；事务提交/回滚/崩溃恢复时保存点一并清除）。事务内支持 INSERT/UPDATE/DELETE，DDL 需在事务外执行 |
 
-**两种表结构并存**：`CREATE TABLE 表名`（不带列定义）建的是旧式固定 11 列学生结构（280B 行）；`CREATE TABLE 表名 (列定义...)` 建 schema v2 通用表（`GSC2`，32 列 / 8 键定义），schema 存在表元数据页 `TABLE_SCHEMA_OFF` 处。通用表若列数 ≤ 16 且各列定长宽度之和 ≤ `PAGE_BODY_SIZE`，仍以定长兼容行存储（复用旧扫描/UPDATE 路径）；否则 `row_size=0` 走 `vrow.c` 的 slotted 数据页 + 行记录 v2 + `PT_OVERFLOW` 溢出链。旧 `GSC1` schema 文件只读兼容加载为 v2。通用表 `DELETE` 与 GraphQL 仍未接入，GraphQL 继续面向旧式学生表。
+**两种表结构并存 + 统一行视图（v7.0）**：`CREATE TABLE 表名`（不带列定义）建的是旧的固定 11 列学生结构（280B 行）；`CREATE TABLE 表名 (列定义...)` 建通用表（v4.7），列定义与行宽存本表元数据页，行按 schema 定长编码（`decimal` 按定点文本规范化，NULL 用位图）。v7.0 新增 `rowview.h/rowview.c` 统一行视图：学生表与通用表的列名/偏移/类型/行宽收敛为 `row_desc_t`，执行器只通过 `row_view_alive / is_null / get_int / get_text / get_decimal / cmp / cell_csv / to_csv` 读行，不再直接解引用 `student_t`。v7.0 第 3 步起解析器只做语法解析、列名统一延迟到执行期按目标表 `row_desc_t` 解析（`stmt_resolve / stmt_resolve_pred`），学生表与通用表共用同一执行路径；通用表已支持全部 `SELECT` 形态、`UPDATE`/`DELETE`（行级写 + 主键索引同步）与 GraphQL 查询/变更（`insertStudent/updateStudent/deleteStudent` + `table` 参数）。**通用表主键约定**：带列定义的表里名为 `id` 的列必须是 `int`（建表时校验类型并强制 NOT NULL），成为主键：值必须为正整数且全表唯一，`INSERT` 先判重再写行并维护内嵌 B+ 树索引（`index_root/index_height`），`DROP TABLE` 回收整棵索引树；没有 `id int` 列的通用表不建索引，只能全表扫描；`csdbm <库> index [表名]` 可为指定通用表按 `id` 列重建索引。
 
-仓库自带 `tests/test.sql`（Oracle 经典 emp/dept 建表与插数脚本）、`tests/pig_config.sql`（62 条 MySQL dump 配置库）与 `tests/pig.sql`（817 条业务库）；后者可用 `scripts\pig-smoke.ps1` 端到端执行与验收。
+仓库自带 `tests/test.sql`（Oracle 经典 emp/dept 建表与插数脚本），可直接 `node dist/cli.js -P 18080 -f ../../tests/test.sql` 执行。
 
 ## GraphQL 能力边界
 
@@ -160,101 +149,89 @@ curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -
 
 ## JDBC 驱动
 
-`tools/csdb-jdbc` 提供最小 JDBC 驱动，通过 HTTP `/sql` 适配当前服务，URL 支持连接服务端 `--db` 初始库或直接指定多库：
+`tools/csdb-jdbc` 提供最小 JDBC 驱动，通过 HTTP `/sql` 适配当前服务，URL 为：
 
 ```text
-jdbc:csdb://127.0.0.1:18270
-jdbc:csdb://127.0.0.1:18270/pig
-jdbc:csdb://127.0.0.1:18270/?database=pig_config
+jdbc:csdb://127.0.0.1:18080
 ```
 
-支持 `Statement` 查询/更新、内存 `ResultSet`、列元数据、`getCatalog/setCatalog` 映射当前库与 `USE`、`isValid` 健康探测，以及 `setAutoCommit/commit/rollback` 到服务端事务的映射；DML 更新计数解析服务端影响行数（通用表未命中 `UPDATE` 返回 `0`）。暂不支持 `PreparedStatement` 和 GUI 工具所需的完整 `DatabaseMetaData`。详见 [`tools/csdb-jdbc/README.md`](tools/csdb-jdbc/README.md)。
+支持 `Statement` 查询/更新、内存 `ResultSet`、列元数据，以及 `setAutoCommit/commit/rollback` 到服务端事务的映射；暂不支持 `PreparedStatement` 和 GUI 工具所需的完整 `DatabaseMetaData`。详见 [`tools/csdb-jdbc/README.md`](tools/csdb-jdbc/README.md)。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18270
+powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 ```
 
-## 文件格式（v7）
+## 文件格式（v5）
 
 ```
 page 0        40B 页头 + 40B 库头（CSDBD004 / version=4 / 表数 / 目录页号 / 库级空闲页链）
 目录页        40B 页头 + N × 40B 槽（表名 32B + 表块页号）
-表块页        每表一个：40B 页头 + 56B 表头（CSDBTBL1）+ 32B 表名 = 88B；
-              带列定义的通用表在页体偏移 128（TABLE_SCHEMA_OFF）处存 schema v2（GSC2，最多 32 列 / 8 键定义）
-定长数据页    PT_DATA：40B 页头 + 14 × 280B 槽位（旧式学生表）；通用定长兼容表同理按定长行槽排列，prev/next 串成全表扫描链
-slotted 数据页 PT_DATA（vrow）：40B 页头 + 自页体起点向右的 4B 槽目录（off/len，len=0 空闲）+ 自页尾向左的行记录，页内可压缩整理
-溢出页        PT_OVERFLOW：40B 页头 + 4056B 数据碎片，next_page 串链；首页 reserved 存整列总长度，n_slots 存本页有效字节数
+表块页        每表一个：40B 页头 + 56B 表头（CSDBTBL1）+ 32B 表名
+数据页        40B 页头 + 14 × 280B 槽位，prev/next 串成全表扫描链
 索引叶页      253 × 16B，id → (数据页, 槽位)
 索引内部页    253 × 16B，子树最小 key → 子页号
 空闲页        page_type=0，挂在库级或表级 free_page_head 链上
 ```
 
-- 页头 40B：页号、类型（`PT_FREE=0 / PT_META=1 / PT_DATA=2 / PT_IDX_LEAF=3 / PT_IDX_INNER=4 / PT_OVERFLOW=5`）、层、条目数、prev/next、整页 FNV-1a 校验和、页级 `page_lsn`（最后一次写入该页的 redo LSN）。
-- 表目录与表块：库头 `db_lib_t` 40B，`DB_TABLE_MAX=64`、表名上限 31 字符；每表一个 `db_table_t`（88B = `db_header_t` 56B + 表名 32B），表头 `magic=CSDBTBL1`，`version=1` 为固定 11 列学生结构、`version=2` 为通用 schema 表。`DROP TABLE` 将数据页、索引页、溢出页与元数据页回收进空闲页链。
-- schema v2：`TABLE_SCHEMA_MAGIC=0x32435347`（"GSC2"）、`version=2`，支持 32 列、8 个键定义（主键/唯一键/普通索引/外键，单键最多 6 列）；`gcol_def_t` 80B、`gkey_def_t` 40B。旧 `GSC1`（version=1）仍只读兼容加载为 v2；`schema->row_size>0` 为定长兼容行，`row_size=0` 为变长行。
-- 变长行存储（`vrow.c`）：行记录 v2 布局为 `[alive 1B][flags 1B][ncols 1B][NULL 位图 ceil(ncols/8)B][每列 4B 描述符][列数据...]`。描述符 bit31=1 表示溢出（低 31 位为溢出首页页号），bit31=0 表示内联（bits[15:0] 行内偏移、bits[30:16] 长度）。单列超过 `VROW_INLINE_MAX=1024` 或行记录超过 `VROW_MAX_ROW_BYTES=4000` 时将大列写入 `PT_OVERFLOW` 链（单列上限 65535B，页体 4056B 全用于数据，溢出页由表空闲页链分配）；读取时按需读溢出列，删除/更新/`DROP TABLE` 沿描述符回收溢出链；slotted 数据页支持空闲槽复用与页内压缩整理。
-- 删除旧式定长行打墓碑（`id <= 0`），槽位进空闲槽链；`insert` 优先复用空闲槽，再考虑新页；变长行删除直接将槽 `len` 置 0。
+- 页头 40B：页号、类型、层、条目数、prev/next、整页 FNV-1a 校验和、页级 `page_lsn`（最后一次写入该页的 redo LSN）。
+- 删除行打墓碑（`id <= 0`），槽位进空闲槽链；`insert` 优先复用空闲槽，再考虑新页。
 - 缓冲池（`bufpool.c`）：进程级共享 64 帧 CLOCK 缓存，所有 `pager` 句柄复用；页帧记录 `data / clean / dirty / txn_id / no_redo`。事务内单条语句只改缓存并写 `REDO_PAGE`（`pg->log_dirty`），不立即写数据页；脏页在淘汰、显式 `flush`、CHECKPOINT 或进程退出 `atexit` 时刷盘，写盘前保证对应 redo 已 `fsync`（WAL）。截断/原子替换文件时失效对应页帧。`pager` 的 `FILE*` 关闭 stdio 缓冲，避免与缓冲池刷盘句柄读到旧页。
 - Redo：`<库>.csdb-redo`，只记页级物理差异字节段（REDO_PAGE）与 TXN_BEGIN/COMMIT/ABORT、CHECKPOINT。数据页落盘前必须先追加 REDO_PAGE 并 `fsync`；LSN 是记录结束处的逻辑字节位置。CHECKPOINT（`redo_checkpoint`）按每批 16 页分批刷该库全部脏页，追加 CHECKPOINT 记录；仅当全部脏页刷完、无活动事务时才压缩日志（重置 `base_lsn` 并截断到 32B 文件头）并清空 undo。`redo_maybe_checkpoint` 在脏页 ≥ 48 或 redo ≥ 1MB 且当前无活动事务时自动触发 CHECKPOINT。
-- Undo：`<库>.csdb-undo`，保存未提交事务的前像：结构性页修改记整页前像 `UNDO_PAGE`（同事务同页只记一次），行级 UPDATE 记行片段前像 `UNDO_ROW`（页内偏移 + 长度 + 旧字节，同事务同页同片段只记一次）；页/行被修改前先落盘并 `fsync`。多活动事务下按 `txn_id` 隔离，COMMIT/ROLLBACK 只通过 `undo_remove_txn` 删除本事务记录、保留其它活动事务前像；无活动事务的检查点才整体清空，只保留 32B 文件头。回滚（含保存点回滚）先还原整页前像再按行前像写回行片段，避免同页并发事务的其它行修改被整页覆盖；崩溃恢复同样分两遍应用整页/行前像。
-- 并发控制（`lock.h/lock.c`）：进程级锁管理器 `lock_mgr_t`（函数指针对象），锁键为 `(db_path, page_no, slot)`：页锁 `slot=LOCK_SLOT_NONE`，行锁用真实槽位。页 S 与页 S 兼容、页 S 与行锁兼容、页 X 与同页所有行锁冲突；行锁仅同槽位冲突（S/S 兼容，任一 X 互斥），不同槽位互不阻塞。普通 UPDATE 走 `pager_write_row`：只取行 X 不取页 X，只捕获 `UNDO_ROW`；点查/范围/全表扫描读取有效行前取行 S 防脏读；B+ 树分裂/合并、页分配、INSERT/DELETE 的结构写仍取页 X 与 `LOCK_PAGE_EXTENT` 伪页锁。事务句柄以 `txn_id` 为锁所有者，严格 2PL：锁持有到 COMMIT/ROLLBACK 统一释放；非事务 pager 句柄通过 `new_owner()` 申请唯一临时 owner，`pager_close` 只释放本句柄请求的锁。冲突时登记等待者并在条件变量上睡眠（默认等锁超时 1000ms），等待期间通过 `engine_gate_leave_for_wait()` 临时让出存储闸门，让持锁会话的 COMMIT/ROLLBACK 或其它会话继续执行；释放锁时广播唤醒等待者，成功后自动继续本语句。等待前用 wait-for graph（DFS 判环）做死锁检测，检测到环时当前请求者被选为牺牲者并回滚其事务，返回“检测到死锁，当前事务被选为牺牲者并回滚”；超时返回“锁等待超时（目标页正被其他会话锁定）”；S→X 升级若仍有其它持有者同样按死锁处理。
+- Undo：`<库>.csdb-undo`，保存未提交事务的前像：结构性页修改记整页前像 `UNDO_PAGE`（同事务同页只记一次），行级 UPDATE / DELETE（墓碑与空闲链后继两段字节）以及复用空闲槽的 INSERT 记行片段前像 `UNDO_ROW`（页内偏移 + 长度 + 旧字节，同事务同页同片段只记一次）；页/行被修改前先落盘并 `fsync`。多活动事务下按 `txn_id` 隔离，COMMIT/ROLLBACK 只通过 `undo_remove_txn` 删除本事务记录、保留其它活动事务前像；无活动事务的检查点才整体清空，只保留 32B 文件头。回滚（含保存点回滚）先还原整页前像再按行前像写回行片段，避免同页并发事务的其它行修改被整页覆盖；崩溃恢复同样分两遍应用整页/行前像。
+- 并发控制（`lock.h/lock.c`）：进程级锁管理器 `lock_mgr_t`（函数指针对象），锁键为 `(db_path, page_no, slot)`：页锁 `slot=LOCK_SLOT_NONE`，行锁用真实槽位。页 S 与页 S 兼容、页 S 与行锁兼容、页 X 与同页所有行锁冲突；行锁仅同槽位冲突（S/S 兼容，任一 X 互斥），不同槽位互不阻塞。普通 UPDATE 与 DELETE 走 `pager_write_row`：只取行 X 不取页 X，只捕获 `UNDO_ROW`（DELETE 写墓碑与空闲槽链后继两段；表头空闲链指针写入元数据页仍持元数据页 X）；复用空闲槽的 INSERT 也改走行级写路径（行 X + 行 UNDO_ROW，不取数据页 X、不改页头）；追加新槽的 INSERT、B+ 树分裂/合并、索引页删除/插入、页分配的结构写仍取页 X 与 `LOCK_PAGE_EXTENT` 伪页锁。事务句柄以 `txn_id` 为锁所有者，严格 2PL：锁持有到 COMMIT/ROLLBACK 统一释放；非事务 pager 句柄通过 `new_owner()` 申请唯一临时 owner，`pager_close` 只释放本句柄请求的锁。冲突时登记等待者并在条件变量上睡眠（默认等锁超时 1000ms），等待期间通过 `engine_gate_leave_for_wait()` 临时让出存储闸门，让持锁会话的 COMMIT/ROLLBACK 或其它会话继续执行；释放锁时广播唤醒等待者，成功后自动继续本语句。等待前用 wait-for graph（DFS 找环）做死锁检测；S→X 升级若仍有其它持有者（例如别的会话读索引页留下的页 S）与普通冲突一样进入等待队列，环由 wait-for graph 判定；检测到环时按事务代价（`add_cost` 累计的已修改行/页数，释放 owner 时清零）选牺牲者：环上代价最小的事务被标记为牺牲者并唤醒，其等待请求返回“检测到死锁，当前事务被选为牺牲者并回滚”并由服务端回滚该事务，代价相同时请求者自己当牺牲者；请求者不是牺牲者时继续等锁，直到牺牲者回滚释放后成功。`NOWAIT`（`UPDATE/DELETE/INSERT ... NOWAIT`）：冲突时不让出闸门、不登记等待者，立即返回 `LOCK_WAIT_NOWAIT` 与“NOWAIT：目标行/页正被其他会话锁定，立即返回”；等锁超时返回“锁等待超时（目标页正被其他会话锁定）”。`SHOW LOCKS` 返回当前持有/等待数与累计统计（`waits/timeouts/deadlocks/victim_aborts/nowait_denied/wait_ms`）。缓冲池页帧新增 `claim`（认领）：修改页字节前若帧内还有上一个写者尚未落 redo 的脏差异，先把差异段按原 `txn_id` 写出 `REDO_PAGE` 再切换写者，使同页多事务交错写入时 redo 归属按事务切分。
 - 服务端并发模型（`serve.c` + `gate.h/gate.c`）：mongoose 事件循环只负责收发 HTTP，`/sql` 与 `/graphql` 请求复制参数后交给 16 线程固定工作线程池异步执行，结果用 `mg_wakeup` 回到事件循环再写响应；每个会话有独立互斥量保证同一会话请求串行（事务句柄不会被并发改写），不同会话可并行进入。所有存储引擎调用持有进程级 `engine_gate`，使缓冲池、事务登记、redo/undo 文件与锁表无需各自加锁；唯一让出闸门的位置是等锁。等待者栈上仍使用的页帧通过 `pinned`（`pager_get` 等锁期间）和 `lock_mgr->has_any_holder()`（只保护正在等的所有者持有的页）禁止淘汰。
 - 事务模型：最多 8 个活动事务，事务状态收在 `txn_t` 对象里，由调用方（服务端会话表）持有句柄；事务内每条语句只写脏页 redo 并留脏页在缓冲池，不逐语句刷数据页、也不打 CHECKPOINT。COMMIT 只保证 redo 提交点落盘：先补齐尚未写日志的脏页 redo，再写 TXN_COMMIT，随后只删除本事务 undo 并释放本事务全部页锁，数据页留待后续淘汰或 CHECKPOINT 刷盘；自动提交语句通过隐式事务执行同样的加锁/undo/提交流程，并按阈值触发 `redo_maybe_checkpoint`。`ROLLBACK` 用 undo 前像整页还原（跳过本事务新页）、截断本事务新页、释放本事务锁并做一次完整 CHECKPOINT；`CHECKPOINT` 需在事务外显式执行（`STMT_CHECKPOINT`）。Redo 日志中 TXN_BEGIN/COMMIT/ABORT 按 `txn_id` 配对，TXN_GROW 记录事务首次扩展文件页的起始页号；进程崩溃后启动时 `redo_recover` 重放已提交页变化、按 undo 还原所有未提交事务并只截断未提交事务新页，最后补 ABORT/CHECKPOINT。
 
 ## 测试
 
 ```powershell
-# 全链路回归：构建 + 小库导入 + 起服务 + SQL/GraphQL + fm 校验（305 例）
-powershell -ExecutionPolicy Bypass -File scripts\regress.ps1 -Port 18252
-
-# MySQL dump 冒烟与验收：pig_config.sql 62 条 + pig.sql 817 条，-Verify 40 项断言
-powershell -ExecutionPolicy Bypass -File scripts\pig-smoke.ps1 -Port 18250 -Only all -Verify -Strict
+# 全链路回归：构建 + 工具新鲜度预检 + 小库导入 + 起服务 + SQL/GraphQL + fm 校验（564 例）
+powershell -ExecutionPolicy Bypass -File scripts\regress.ps1 -Port 18093
 ```
 
-覆盖：范围查询与比较符、`LIKE`、`DISTINCT`、投影/排序/LIMIT、`AND/OR` 组合、聚合/GROUP BY/HAVING/聚合排序、事务保存点、缓冲池脏页延迟落盘与淘汰回滚、COMMIT 不刷页（redo 重放/崩溃恢复）、自动提交延迟落盘与显式 `CHECKPOINT`、多活动事务与页级 S/X 锁（同页写写阻塞超时/不同页并行、防脏读、COMMIT 释放锁后可见、按事务清理 undo、双事务崩溃只回滚未提交事务）、多线程真实等锁（等待期间其它会话查询不受阻、提交唤醒等待者无需重试、死锁检测并回滚牺牲者、超时语义保留）、行级锁（同页不同行并发 UPDATE、同行写写等待并唤醒、点查/范围/全表扫描防脏读、行级 Undo 回滚不覆盖同页其它行、保存点行级回滚、同页并发行更新崩溃恢复）、DDL（建表/删表/隔离/DESCRIBE）、CRUD、GraphQL 单表与多表、fm 元数据与下探、B+ 树借条与合并、页校验和损坏拒绝。
-
-`pig-smoke.ps1` 覆盖：客户端引号/注释感知 SQL 拆分、多库建库/切换、48 张表建表与 634 行数据导入、19 张有数据表行数汇总、`gen_template` 大字段（id=7 为 2498 字符、id=43 为 15397 字符）、`DESCRIBE`/`EXPLAIN`、配置库 2 条 `UPDATE`（多列 SET + AND、`REPLACE()`/`NOW()`）、未命中 UPDATE 0 行与 `REPLACE` 未命中内容不变、事务内读己写与 `ROLLBACK` 恢复（配置库 + `gen_template` 变长行表）。`-NoBuild` 可跳过重新构建，`-KeepArtifacts` 保留临时库。
-
-变长行 / 溢出页存储单测 `tests/vrow_storage_test.c`（直接调用存储层，覆盖定长/变长边界、slotted 页压缩、`PT_OVERFLOW` 读写与回收；编译命令见文件头注释）：
-
-```powershell
-# 已构建 build\vrow_storage_test.exe 时直接运行
-.\build\vrow_storage_test.exe
-```
+覆盖：范围查询与比较符、`LIKE`、`DISTINCT`、投影/排序/LIMIT、`AND/OR` 组合、聚合/GROUP BY/HAVING/聚合排序、事务保存点、缓冲池脏页延迟落盘与淘汰回滚、COMMIT 不刷页（redo 重放/崩溃恢复）、自动提交延迟落盘与显式 `CHECKPOINT`、多活动事务与页级 S/X 锁（同页写写阻塞超时/不同页并行、防脏读、COMMIT 释放锁后可见、按事务清理 undo、双事务崩溃只回滚未提交事务）、多线程真实等锁（等待期间其它会话查询不受阻、提交唤醒等待者无需重试、死锁检测并回滚牺牲者、超时语义保留）、行级锁（同页不同行并发 UPDATE、同行写写等待并唤醒、点查/范围/全表扫描防脏读、行级 Undo 回滚不覆盖同页其它行、保存点行级回滚、同页并发行更新崩溃恢复）、v6.3 并发线收尾（DELETE 行级写与行级回滚还原、空闲槽复用 INSERT 行级写与回滚、NOWAIT 立即拒绝、SHOW LOCKS 统计、按事务代价选死锁牺牲者、提交/未提交删除崩溃恢复、页帧认领下的同页交错写崩溃恢复）、v7.0 第 1/2 步（统一行视图下通用表主键约束、SELECT */点查/范围/排序/LIMIT/EXPLAIN、事务回滚主键索引、非首列主键、无主键表、260 行触发单叶分裂为两层、`index 表名` 重建与无主键拒绝、DROP 后不可查）、v7.0 第 3 步（列名延迟到执行期按表 schema 解析：通用表列投影、任意列 WHERE/LIKE、decimal 按数值比较与聚合、NULL 不参与聚合、GROUP BY/HAVING、多列 ORDER BY 各自 ASC/DESC、16 列上限、未知列/LIKE 用在非文本列/SUM 文本列拒绝、EXPLAIN 多列排序与分组、GraphQL 通用表字段投影与未知字段校验）、v7.0 第 4 步（通用表 UPDATE/DELETE：改名/改 decimal/置 NULL/类型与长度校验/未知列拒绝/改主键 id 同步改索引 key 与重复或非正拒绝、行级墓碑删除与空闲槽复用行级写、事务内更新+删除+复用插入回滚还原行与索引、保存点回滚、同页不同行并发行级锁与同行 NOWAIT、通用表 GraphQL 插入（含小数字面量/可空省略 NULL/主键判重/未知字段/缺 NOT NULL 字段）/更新/删除回显、NOT NULL 列置 NULL 拒绝、无主键表 UPDATE/DELETE 拒绝）、DDL（建表/删表/隔离/DESCRIBE）、CRUD、GraphQL 单表与多表、fm 元数据与下探、B+ 树借条与合并、页校验和损坏拒绝。
 
 工具自带单元测试：
 
 ```bash
 cd tools/csdb-fm && npm test && npm run smoke
-cd tools/csdb-client && npm test   # 13 例，含 SQL 文件拆分/引号语句测试
+cd tools/csdb-client && npm test
 cd tools/csdb-gd && npm test
 ```
+
+当前结果：`csdb-fm` 21/21（内存 fixture 已同步 40B 页头与 253 条索引容量）+ TUI 冒烟通过；`csdb-client` 4/4；`csdb-gd` 11/11。`csdb-fm` 仍是只读 v4 学生布局查看器（多表库只展开目录第一张表；通用 schema 表的行按 `student_t` 固定布局解码的限制见其 README）。
 
 JDBC 驱动冒烟（含双连接并发等待/提交唤醒/死锁牺牲者回滚）：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18270
+powershell -ExecutionPolicy Bypass -File scripts\jdbc-smoke.ps1 -Port 18130
 ```
+
+驱动代码仍只依赖 HTTP `/sql`，v7.0 第 3/4 步未改 `/sql` 返回格式；本机无 JDK/Maven，本轮未重跑该冒烟。
 
 ## 已知限制（教学定位）
 
-- **并发控制是行级锁 MVP + 进程级存储闸门**：已支持最多 8 个活动事务、16 线程异步请求、页/行 S/X 锁、条件变量等待队列和 wait-for graph 死锁检测。UPDATE 已有行已行级并发（同页不同行互不阻塞），但 INSERT/DELETE 及 B+ 树分裂/合并、页分配仍持页 X 或 EXTENT 锁，不是完全并发的行级 DML；没有间隙锁/MVCC/可切换隔离级别，扫描仍按读已提交加行 S（未提交行会阻塞读，不是快照读）。同页多事务写入时缓冲池页帧 `txn_id` 与 `REDO_PAGE` 差异段归属仍按整页记录，极端并发下 redo 归属存在边界窗口（崩溃恢复依赖行前像 Undo 校正未提交行），尚未做到 redo 行级归属。存储执行仍由进程级 `engine_gate` 串行化，多个请求只有在等锁时才真正并行推进，不是多核并行存储引擎；同会话请求由会话锁串行。死锁检测固定选择“当前发起冲突请求的事务”作为牺牲者并回滚整个事务（不做回滚代价评估），也不支持 `NOWAIT`；工作线程池固定 16 个，超过 16 个请求同时等锁会占满线程池。保存点前像只保存在事务内存中（不写独立日志），崩溃时仍按 Undo 回滚整个未提交事务。
+- **并发控制是行级锁 + 进程级存储闸门**：已支持最多 8 个活动事务、16 线程异步请求、页/行 S/X 锁、条件变量等待队列、wait-for graph 死锁检测与代价评估牺牲者、`NOWAIT` 与 `SHOW LOCKS` 统计。UPDATE、DELETE 的数据页修改与复用空闲槽的 INSERT 已走行级写路径（行 X 锁 + 行片段 `UNDO_ROW`）；但 DELETE/INSERT 仍要改表头空闲链（元数据页 X 锁）与索引页（B+ 树索引页 X 锁，含 S→X 升级等待），这些锁持有到提交，所以同一张表上只要还有别的事务通过索引读过同一索引叶页（页 S 持到提交），另一个事务的 INSERT/DELETE 就会等锁直至超时或对方提交；纯 UPDATE 之间可真正按行并发。真正按行/键并发的 DML 还需要索引页行级锁或键值级锁（latch+锁分离）、间隙锁/MVCC；没有可切换隔离级别，扫描仍按读已提交加行 S（未提交行会阻塞读，不是快照读）。redo 差异段已按事务切换点用页帧 `claim` 切分归属（极端交错写不再依赖行前像 Undo 校正已提交数据），但仍是“整帧差异段”粒度而非行级 redo 记录。存储执行仍由进程级 `engine_gate` 串行化，多个请求只有在等锁时才真正并行推进，不是多核并行存储引擎；同会话请求由会话锁串行。`NOWAIT` 只支持 UPDATE/DELETE/INSERT；工作线程池固定 16 个，超过 16 个请求同时等锁会占满线程池。保存点前像只保存在事务内存中（不写独立日志），崩溃时仍按 Undo 回滚整个未提交事务。回归脚本会把旧 dist 的工具自动重建，避免工具落后于数据格式。
 - **DDL 不支持事务**：`CREATE/DROP TABLE` 必须在事务外执行；不带列定义的 `CREATE TABLE` 仍只建表名，沿用 280B/11 列学生结构。
-- **通用表查询能力有限**：自定义列通用表已支持 `SELECT *` / 列投影 / WHERE（仅 AND）/ COUNT・SUM・AVG・MIN・MAX 聚合 / 单列 ORDER BY / LIMIT / `EXPLAIN`，以及 INSERT（列清单、DEFAULT/NULL/NOW()/转义、唯一键查重、AUTO_INCREMENT）、UPDATE（多列 SET、`REPLACE()`、`NOW()`、AND 谓词、0 行返回）与 `DESCRIBE`；暂不支持 `GROUP BY / HAVING / DISTINCT / LIKE / OR`，通用表 `DELETE` 与 GraphQL 仍未接入。固定 11 列学生表保留原有完整查询能力（含 DISTINCT/LIKE/OR/GROUP BY/HAVING 与单列 UPDATE/DELETE）。
-- **只索引主键**：固定学生表使用 B+ 树按 id 索引；通用表的主键/唯一键查重在写入时全表扫描，非主键列过滤也走全表扫描；没有二级索引、JOIN、子查询。聚合支持 `GROUP BY` 单列、`HAVING` 聚合谓词，以及按分组键或 SELECT 聚合值排序；暂不支持多列分组、`GROUP BY` 表达式、`ROLLUP`、`DISTINCT` 与聚合/GROUP BY 混用，也不能按未出现在 SELECT 中的聚合排序。`LIKE` 不支持 `ESCAPE` 和字符集排序规则；`AVG` 保留两位小数，整数 `SUM` 可能溢出。
+- **通用表读写能力（v7.0 第 4 步完成）**：解析器只做语法解析、列名统一延迟到执行期按目标表 `row_desc_t` 解析（`stmt_t` 列下标上限 11 → 16，列名 31 字节），学生表与通用表共用同一执行路径。通用表已支持全部 `SELECT` 形态：列投影（`SELECT *` 返回 schema 列名列表）、任意列 `WHERE`（`= / >= / > / <= / < / LIKE` 及与 `id` 点查/范围/`AND`/`OR` 组合）、`DISTINCT`、`LIMIT`、`ORDER BY` 多列（每列独立 `ASC/DESC`，含按 `GROUP BY` 列或 SELECT 中聚合值排序）、聚合 `COUNT(*) / COUNT(col) / SUM / AVG / MIN / MAX`（NULL 不参与，`decimal` 列按数值比较、聚合、排序：`SUM/AVG` 输出两位小数，`MIN/MAX` 输出原始文本）、单列 `GROUP BY` + `HAVING`、`EXPLAIN` 计划、`DESCRIBE`、`INSERT`（主键判重/自增索引维护/空闲槽复用/事务回滚）与 `DROP`；`UPDATE 表 SET 列 = 值 WHERE id = N`（单列赋值，按 schema 校验类型/长度/NOT NULL，可置 NULL；改 `id` 时同步删除旧主键 key、插入新 key 并判重/校验正整数，行级写：行 X 锁 + 行片段 `UNDO_ROW`）；`DELETE FROM 表 WHERE id = N`（行级墓碑 + 空闲链头更新 + 主键索引删除，事务/保存点回滚完整还原行与索引）；GraphQL 通用表查询按字段名投影（上限 16 字段，NULL→null、int→数字、其余字符串，`__typename` 为 `"Row"`，未知字段在执行期报错）与变更 `insertStudent/updateStudent/deleteStudent` 带 `table` 参数按 schema 列名校验、缺省可空列写 NULL、回显变更后行（GraphQL 数值字面量支持小数）。仍未支持：GraphQL 通用表筛选参数（仅支持 `id / minId / maxId / first` 参数，无任意列过滤）；`UPDATE` 仍为单列赋值（多列需分多条语句）；通用表上的 `INSERT` 按列数位置取值（不支持部分列名清单）；没有 `id int` 列的通用表没有主键索引，只能全表扫描，按 `WHERE id` 的查询/UPDATE/DELETE 报错。`LIKE` 只支持文本列（`varchar/char/date`），整数/小数列用 `LIKE` 报错。
+- **只索引主键**：非 id 列过滤走全表扫描；没有二级索引、JOIN、子查询。聚合支持 `GROUP BY` 单列、`HAVING` 聚合谓词，以及按分组键或 SELECT 聚合值排序；暂不支持多列分组、`GROUP BY` 表达式、`ROLLUP`、`DISTINCT` 与聚合/GROUP BY 混用，也不能按未出现在 SELECT 中的聚合排序。`LIKE` 不支持 `ESCAPE` 和字符集排序规则；`AVG` 保留两位小数，整数 `SUM` 可能溢出。
 - **固定学生表结构不变**：不带列定义创建的仍是 280B 行宽、11 列；文本列定长，超长截断。
-- **多库按文件隔离**：每个库是工作目录下的独立 `<库名>.csdb`（`CREATE DATABASE` / `USE` / `SHOW DATABASES` 管理，启动时 `--db` 可选指定初始库，每个库首次访问时做一次 redo 恢复），单库最多 64 张表、单表最多 32 列；没有跨库查询、用户/权限/鉴权。
+- **单文件单库**：一个 `.csdb` 就是一个库，最多 32 张表，没有用户/权限/鉴权。
 - 磁盘格式按小端写死；换大端机器需要 C 端和 csdb-fm 一起改。
 
 ## 下一步
 
-- 查询层：通用表补 `GROUP BY / HAVING / DISTINCT / LIKE / OR` 与通用 `DELETE`/GraphQL；固定学生表补两表 JOIN、条件范围 UPDATE/DELETE，或非 id 列二级索引 + 优化器选索引。
-- 并发控制：MVCC / 快照隔离或可切换隔离级别；把行锁扩展到 DELETE/INSERT 与索引键范围（间隙锁）；死锁牺牲者选择引入代价评估与 `NOWAIT`/锁等待统计；把工作线程池改为请求级非阻塞锁等待，并将 redo 页差异归属细化到事务/行级。
+- 查询层：两表 JOIN（嵌套循环起步）、非 id 列二级索引 + 优化器选索引、`IN`、多列 `GROUP BY`、多列 `UPDATE` 赋值、GraphQL 任意列过滤参数。
+- 工具层（可选增强）：`csdb-fm` 支持切换多表并解析通用 schema 表（列定义在 `TABLE_SCHEMA_OFF`）的行；有 JDK 环境时补跑 `scripts\jdbc-smoke.ps1` 并给 JDBC 冒烟增加通用表查询/变更用例。
+- 并发控制（后续真正缺的部分）：索引叶页的行级/键值级锁（消除 INSERT/DELETE 与其它事务索引读的页级互斥）；间隙锁防止范围幻读；MVCC / 快照隔离或可切换隔离级别；把工作线程池改为请求级非阻塞锁等待；把 redo 页差异归属从“整帧差异段按事务切分”细化到行级 redo 记录。
 
 ## 版本
 
-- **v7.1-workdir**（当前）：服务启动从“单个 `.csdb` 文件路径”改为“工作目录 + 可选 `--db <初始库名>`”；`csdbm <工作目录> --serve <port> [--db <库名>]`，目录下每个 `<库名>.csdb` 为一个数据库。`CREATE DATABASE` / `USE` / `SHOW DATABASES` 全部基于工作目录管理；未指定 `--db` 时会话需先 `USE`，需要当前库的 SQL/GraphQL 返回明确提示；每个库在本进程首次访问时按需做 redo/undo 恢复，启动时只恢复初始库。`csdbm.exe` 使用控制台子系统：终端内启动会阻塞并输出启动日志（Ctrl+C 停止），测试脚本后台启动时使用 `-WindowStyle Hidden` 避免弹窗。`regress.ps1` / `pig-smoke.ps1` / `jdbc-smoke.ps1` 及客户端/JDBC 文档已同步为工作目录启动；回归 305/305、pig 879/879 与 40 项验收、JDBC 双冒烟通过。
-- **v7.0-mysqldump**：面向 `tests/pig.sql` / `tests/pig_config.sql` 的 MySQL dump 兼容与变长行存储。多库（`CREATE DATABASE` / `USE` / `SHOW DATABASES`，独立 `.csdb` 文件，动态 SQL/JSON 请求体、客户端引号/注释感知 SQL 拆分）；schema v2（`GSC2`，32 列 / 8 键，补全 tinyint/smallint/bigint/decimal/varchar/char/text/blob/date/time/datetime/timestamp、unsigned、NOT NULL/DEFAULT/CURRENT_TIMESTAMP/ON UPDATE/AUTO_INCREMENT、主键/唯一键/索引/外键与表选项解析）；变长行存储（slotted 数据页、行记录 v2、`PT_OVERFLOW` 溢出链、页内压缩、DROP 回收溢出页）；通用表 INSERT（部分列清单、DEFAULT/NULL/NOW()、MySQL 转义、唯一键查重、AUTO_INCREMENT）、UPDATE（多列 SET、`REPLACE()`、`NOW()`、AND 谓词、未命中 0 行与事务回滚）；通用表 SELECT（`*`/投影、WHERE AND、COUNT/SUM/AVG/MIN/MAX、ORDER BY、LIMIT、`EXPLAIN`）与动态输出缓冲。新增 `scripts/pig-smoke.ps1`（`pig_config 62/62`、`pig 817/817`、`-Verify` 40 项断言）；JDBC 驱动支持 URL 库路径/多库 `USE`、`getCatalog/setCatalog`、`isValid`、服务端影响行数解析与 schema/vrow 冒烟；Windows 构建链接 `-mwindows` 并附着父控制台，后台启动 `csdbm.exe` 不再弹出命令行窗口；回归 305/305、客户端 `npm test` 13/13、`vrow_storage_test` 通过。
+- **v7.0-step5-wrapup（当前）**：v7.0 收尾与工具层核对。`csdb-fm` 单元测试的内存 fixture 仍按 v5 之前的 32B 页头 / 254 条索引容量构造，7 例失败；已把 fixture 页头、页体偏移统一改为 `PAGE_HEADER_SIZE=40` / `PAGE_BODY_OFF=40`（库头魔数在页体偏移 40），索引容量断言改为 `IDX_REC_CAP == 253`，其余断言随偏移更新，`npm test` 21/21 通过；`csdb-fm/README.md` 页头说明同步为 40B（新增 `page_lsn`）、容量 253，并在已知限制中注明只按固定 11 列学生结构解析表块与行、不解析通用 schema 表（`version=2`）列定义。`csdb-client`（4/4）、`csdb-gd`（11/11）单元测试通过；`csdb-fm` TUI 冒烟对新导入库通过。JDBC 驱动只通过 HTTP `/sql` 访问服务（v7.0 第 3/4 步未改返回格式），本机无 JDK/Maven，`scripts\jdbc-smoke.ps1` 未重跑。引擎代码未改，全量回归保持 564 例通过。
+- **v7.0-step4-generic-writes**：通用表写路径与 GraphQL 变更。`stmt_t` 新增延迟 UPDATE 字段（`upd_col_name / upd_val[256] / upd_is_null`）与 `stmt_parse_update_raw()`：`sql.c` 的 `UPDATE` 只记录列名与文本值，执行期在 `exec_update` 按目标表分支处理——学生表仍转成 `stmt_parse_update` 的固定布局 `assign`（保持原校验/错误），通用表用新增 `schema_encode_cell()` 按 `table_schema_t` 校验编码单列（int 范围、decimal 精度、varchar/char/date 与长度、NULL 位图与 NOT NULL 拒绝）；`UPDATE` 走行级写：行 X 锁 + 行后读当前行校验存活与主键一致 + `pager_write_row` 整行写（行片段 `UNDO_ROW`），改 `id` 列时新值须正整数且不与他人重复，先删旧 key、再插新 key（同一事务内撤销/重做覆盖行与索引页）。`DELETE` 通用表路径：行 X 锁 + 校验存活与主键 + 16 字节行级写墓碑与空闲链后继 + 表头空闲链更新 + 主键索引删除；无主键表 UPDATE/DELETE 报错。`genrow_insert` 空闲槽复用改走行级写（行 X 锁 + 探测首字节非存活 + `pager_write_row`，不取数据页 X 锁、不改页头）；并修复同事务“DELETE → 复用空闲槽 INSERT → ROLLBACK”的撤销区间重叠问题：复用插入把行拆成前 16 字节与尾部两段写，与 DELETE 的 16 字节行片段撤销区间不重叠，回滚后原行完整还原（`exec_insert` 学生表复用槽路径同步改为分段写）。`serve.c` GraphQL：`gql_table_kind()` 探测目标表是通用 schema 表还是旧式学生表；通用表 `insertStudent` 按 schema 列名校验（未知字段、缺 NOT NULL 列、缺省可空列写 NULL）、`schema_encode_row` + `genrow_insert` 并回显行视图；`updateStudent` 逐字段 `stmt_parse_update_raw` + `exec_update` 后回显；`deleteStudent` 回显行视图快照（`gql_collect` 新增通用表首行快照 `snap_desc/snap_row/snap_is_schema` 与 `gql_snap_obj()`）；旧式学生表与旧式 11 列布局表保持原三列逻辑。GraphQL 词法数字 token 支持小数（`score: 77.5`，执行期按列类型解析）。回归：原 `gt-unsup-update/delete` 2 例改为正向断言（临时行 9），新增 70 例 `q4-* / q4-nn-* / gql-q4-*`（更新/删除可见性、decimal 与 NULL、类型/长度/NOT NULL/未知列拒绝、改主键与重复/非正拒绝、空闲槽复用、事务内更新+改主键+删除+复用插入回滚、保存点回滚、同页不同行并发行级锁与同行 NOWAIT、无主键表写拒绝、GraphQL 通用表插入/小数字面量/省略可空列/主键判重/未知字段/缺 NOT NULL 字段/更新/删除回显/变更后查询），回归 492 → 564 例。已知边界：`UPDATE` 仍只支持单列赋值；GraphQL 通用表无任意列过滤参数；JDBC 冒烟本环境无 JDK/Maven 未重跑。
+- **v7.0-step3-deferred-columns**：解析器列名延迟到执行期按表 schema 解析。`stmt_t` 改为保存列名（`proj_name / sel_col_name / agg_col_name / group_col_name / having.col_name / filter_col_name / pred2.col_name / order[].col_name`）与解析后的列下标两套字段，列下标上限 11 → 16（`STMT_MAX_COLS = GEN_MAX_COLS`），`ORDER BY` 改为 `stmt_order_t order[8]` 多列结构（每列独立 `desc`，聚合排序项存函数与参数列名）；新增 `stmt_resolve()` / `stmt_resolve_pred()` 在打开表拿到 `row_desc_t` 后完成列名校验、下标解析与类型校验：未知列、`LIKE` 只支持文本列、`SUM/AVG` 只支持数值列、整型/小数列要求数字字面量、`HAVING` 文本/数值阈值选择。`sql.c` 的 SELECT 列表/聚合/WHERE 非 id 过滤/AND-OR 第二谓词/GROUP BY/HAVING/ORDER BY 全部只记名字；`GROUP BY` 非分组列、`ORDER BY` 未选中聚合等语义校验改为按名字比较。`rowview` 新增 `ROW_COL_DECIMAL`：通用表 `decimal` 列在比较（`row_view_cmp`）、`WHERE` 比较符、`SUM/AVG/MIN/MAX` 聚合、`HAVING`、分组/多列排序中按数值处理（`SUM/AVG` 两位小数，`MIN/MAX` 输出原始文本，NULL 不参与）；`row_view_get_int` 拒绝小数列，新增 `row_view_get_decimal` / `row_desc_col_is_numeric`。执行器：`exec_query_cb` 排序分支收集后按结果行描述符解析 `ORDER BY` 多列；AND 第二谓词在首行描述符上解析；全表/过滤/OR 扫描解析后执行；`exec_aggregate_cb` 先载入目标表描述符（空表聚合也能解析列名），聚合累加器支持 decimal 双精度之和/最值，分组输出记录改为多列排序键（每列独立 ASC/DESC）。`serve.c` 去掉“通用表只放行 `SELECT *`”的限制，查询入口统一用表 `row_desc_t` 做 `stmt_resolve` 并返回精确错误；`sql_collect_row` 按列名取投影列，`EXPLAIN` 计划按列名/多列 ORDER BY 生成，聚合列名按 SELECT 项列名/聚合参数名生成（不再依赖学生表列下标）。GraphQL：`parse_selection` 不再按学生表列白名单拒绝字段（只收集字段名，上限 16、列名 31 字节），执行期用 `gql_validate_fields` 按目标表 schema 校验并报“未知字段 X”。新增 80 例回归（`q3-*` / `wide-*` / `gql-generic-*`：通用表列投影、点查投影、NULL 字段、任意列 WHERE/LIKE、decimal 数值比较非字典序、AND/OR/BETWEEN 组合、未知列/LIKE 非文本/SUM 文本拒绝、多列 ORDER BY 混合 ASC/DESC、聚合含 NULL/decimal、GROUP BY/HAVING、分组多列排序、EXPLAIN、16 列投影/过滤/聚合、16 字段 GraphQL 投影与未知字段校验），原 `gt-unsup-*` 3 例改为正向断言，回归 412 → 492 例。当时边界（v7.0 第 4 步已完成）：通用表 `UPDATE/DELETE`、GraphQL 变更与 `genrow_insert` 空闲槽复用行级写；GraphQL 通用表无任意列过滤参数；JDBC 冒烟本环境无 JDK/Maven 未重跑。
+- **v7.0-rowview-pk**：第 1 步统一行视图 + 第 2 步通用表主键 B+ 树索引。新增 `rowview.h/rowview.c`（`row_desc_t` / `row_view_t` 及存活、NULL、整数、文本、比较、CSV、主键列查找接口），学生表（固定 11 列）与通用 schema 表（按列定义）的描述符统一，`exec_row_cb` 改为接收 `const row_view_t *`，执行器的扫描、范围、点查、ORDER BY、过滤、AND/OR、聚合/GROUP BY/HAVING（NULL 不参与 COUNT(col)/SUM/AVG/MIN/MAX）、UPDATE/DELETE/INSERT 全部改走行视图，不再直接解引用 `student_t`；`row_vec_t` 按值保存描述符副本。通用表接入 serve 统一执行器：移除 `SELECT *` 走 `genrow_scan_csv` 的特判，放行与列下标无关的 `SELECT * [WHERE id …] [ORDER BY id] [LIMIT n] [DISTINCT]` 与 `EXPLAIN`，其余形态明确报“通用表暂不支持该查询形态（v7.0 第 3 步支持）”，UPDATE/DELETE 明确报“通用表暂不支持（v7.0 第 4 步）”；GraphQL 通用表结果按 schema 列名输出 JSON（NULL→null、int→数字）。主键约定：带列定义的表列名 `id` 必须为 `int`（建表校验并强制 NOT NULL），值须为正整数且全表唯一（`genrow_insert` 先 `btree_lookup` 判重再写行并 `btree_insert` 维护索引）；`index.c:build_index_table` 通用化，`csdbm <库> index [表名]` 可为通用表重建主键索引，无 `id int` 列的表报错；修复 `btree_insert` 树高为 1 的单叶根满分裂时把旧叶误按内部页读取的缺陷（按 `index_height == 1` 取旧叶最小键，新根两路内部页，树高变 2）。新增 53 例 `gt-*` 回归（`gt`/`gt2`/`gt_nopk`/`gt_big`：建表与 id 类型校验、主键非空/正数/判重、SELECT */点查/范围/比较符/ORDER BY/LIMIT/EXPLAIN、不支持形态、事务回滚移除与提交保留索引项、非首列主键、无主键表、260 行单叶分裂后点查与范围、停服 `index gt_big` 重建与 `index gt_nopk` 拒绝、DROP 后不可查），回归 359 → 412 例。当时边界（v7.0 第 3 步已放开）：通用表列投影/非 id 过滤/聚合/多列排序与 GraphQL 字段投影待第 3 步；通用表 UPDATE/DELETE 与 `genrow_insert` 空闲槽复用行级写待第 4 步；JDBC 冒烟本环境无 JDK/Maven 未重跑。
+- **v6.3-concurrency-wrap-up**：并发控制线收尾。DELETE 改走行级写路径：先取行 X 锁再校验，墓碑与空闲槽链后继两段用 `pager_write_row`（行 X + 行片段 `UNDO_ROW`），不再取数据页 X / 捕获整页前像（表头空闲链仍写元数据页 X、索引删除仍索引页 X）；复用空闲槽的 INSERT 同样走行级写路径并校验槽位仍是墓碑，槽位异常拒绝覆盖；append INSERT / B+ 树结构写仍页 X。缓冲池新增 `claim`（页帧认领）：写前发现帧内留有别的事务未落 redo 的差异段时，先按原 `txn_id` 写出 `REDO_PAGE` 再切换写者，收窄同页多事务交错写的 redo 归属窗口。锁管理器：新增 NOWAIT（`acquire_ex(..., nowait)`，冲突立即返回 `LOCK_WAIT_NOWAIT`，`UPDATE/DELETE/INSERT ... NOWAIT`）、`SHOW LOCKS` 统计（`waits/timeouts/deadlocks/victim_aborts/nowait_denied/wait_ms` 与当前持有/等待数）、按事务代价（`add_cost` 累计修改行/页数，释放清零）选死锁牺牲者（代价最小者被唤醒返回死锁错误并回滚，请求者继续等锁；代价相同仍由请求者牺牲）；S→X 升级不再直接判死锁，与普通冲突一样等锁并由 wait-for 环检测判定。回归脚本增加工具新鲜度预检（src 比 dist 新则自动 `npm run build`）；新增 54 例 v6.3 回归（`v63-*`：DELETE 行级回滚还原、空闲槽复用行级写与回滚、NOWAIT 立即失败、SHOW LOCKS 统计、代价牺牲者、提交/未提交删除崩溃恢复、页帧认领下的同页交错写崩溃恢复），回归 305 → 359 例。已知边界：索引页仍持页 X；通用表 INSERT 复用槽未改行级路径；NOWAIT 仅 DML；JDBC 冒烟本环境无 JDK/Maven 未重跑。
 - **v6.2-row-lock**：行级锁（Record Lock）MVP。锁管理器锁键从 `(db_path,page_no)` 扩展为 `(db_path,page_no,slot)`（页锁 `LOCK_SLOT_NONE`），兼容矩阵为页 S 与行锁兼容、页 X 排斥同页全部行锁、不同槽位互不冲突；pager 新增 `lock_row / write_row / restore_row`，普通 UPDATE 改走行 X 锁与行级写路径，不再取页 X / 捕获整页前像；点查、范围与全表扫描读取有效行前取行 S 防脏读；Undo 新增变长 `UNDO_ROW` 行片段前像（页内偏移 + 长度），事务/保存点回滚与崩溃恢复均按“先整页、后行前像”两遍还原，避免同页其它并发事务的行修改被整页覆盖；`undo_remove_txn` 支持变长记录清理。新增 30 例行锁回归（`rl-*`：同页不同行并发写、同行等待唤醒、点查/范围/全表防脏读、行级回滚隔离、保存点行级回滚、同页并发行更新崩溃恢复），回归 275 → 305 例；JDBC 双冒烟通过。已知边界：INSERT/DELETE 与 B+ 树结构写仍为页级锁，redo 页归属仍按整页记录。
 - **v6.1-wait-deadlock**：多线程异步服务 + 锁等待队列 + 死锁检测。mongoose 事件循环与 16 线程工作线程池分离（`mg_wakeup` 回传响应），会话级互斥量 + 进程级 `engine_gate` 保护共享状态；等锁时让出闸门并睡眠在条件变量上，释放锁广播唤醒，默认超时改为 1000ms；非事务 pager 改用唯一临时锁 owner，避免并发自动提交共享 owner=0 误释放；缓冲池淘汰跳过等锁线程 pinned/持锁页帧。锁管理器新增 `new_owner / has_any_holder`，等待前用 wait-for graph DFS 检测环，死锁时当前请求者作为牺牲者返回错误并由服务端回滚事务。新增 18 例回归（真实等锁被提交唤醒、等待期间其它会话不被阻塞、死锁检测与牺牲者回滚、超时保留），回归 257 → 275 例；JDBC 新增双连接并发冒烟 `JdbcConcurrentSmoke`（真实等待/提交唤醒/死锁回滚）并接入 `jdbc-smoke.ps1`。
 - **v6.0-concurrency**：多活动事务（上限 8）与页级 S/X 锁。新增 `lock.h/lock.c` 锁管理器对象（`db_path+page_no` 粒度、`LOCK_PAGE_EXTENT` 文件增长伪锁、100ms 等锁超时、S→X 升级冲突检测）；`txn_t` 以 txn_id 作为锁所有者，COMMIT/ROLLBACK 只清本事务 undo 并释放本事务锁（严格 2PL）；`undo_remove_txn` 按事务重写 undo 文件；`redo_recover` 按 txn_id 追踪交错事务并依据 `REDO_TXN_GROW` 只截断未提交事务新页；`pager` 读数据/索引页加 S 锁、写路径预加 X 锁，B+ 树/记录/目录写页前先锁；自动提交 DML 与 schema 表 INSERT 改为隐式事务；服务端同会话重复 BEGIN 拒绝、锁错误透出。新增并发回归 24 例（多活动事务、同页写写阻塞、不同页并行、防脏读、本会话读己写、提交释放锁、undo 按事务保留、双事务崩溃恢复），回归 233 → 257 例。

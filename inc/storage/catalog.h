@@ -11,7 +11,7 @@
  * 块里再挂该表的页链、索引根与空闲链。 */
 
 #define DB_MAGIC_V4 "CSDBD004"
-#define DB_TABLE_MAX 64
+#define DB_TABLE_MAX 32
 #define DB_TABLE_NAME_LEN 32
 
 /* 库头（page 0 页体偏移 0 起，40 字节） */
@@ -64,9 +64,8 @@ int db_table_lookup(pager_t *pg, db_lib_t *lib, const char *name, db_table_t *ou
 /* 建表：分配表元数据页并登记目录（同名已存在返回 1） */
 int db_table_create(pager_t *pg, db_lib_t *lib, const char *name, db_table_t *out);
 
-/* 通用表建表（v4.7）：带列定义，hdr.version=2、row_size=schema->row_size
- * （0 表示变长行，Phase 4 接入），并把 schema 存到该表 meta 页页体
- * TABLE_SCHEMA_OFF 处。
+/* 通用表建表（v4.7）：带列定义，hdr.version=2、row_size=schema->row_size，
+ * 并把 schema 存到该表 meta 页页体 TABLE_SCHEMA_OFF 处。
  * 0 成功；1 同名已存在；-1 错误（含 schema 落盘失败）。 */
 int db_table_create_schema(pager_t *pg, db_lib_t *lib, const char *name,
                            const table_schema_t *schema, db_table_t *out);

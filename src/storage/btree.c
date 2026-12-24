@@ -462,17 +462,29 @@ int btree_insert(pager_t *pg, db_header_t *hdr, int64_t key, row_loc_t loc)
         upchild = npar;
     }
 
-    /* 根也满了：抬高一层，新建根 */
+    /* 根也满了：抬高一层，新建根。
+     * 树高 1 时旧根就是叶子：本次叶子分裂得到 page（左，最小键 tmp[0].key）与
+     * upchild（右）；不能按内部页去读旧根。树高 >1 时旧根是内部页。 */
     {
         uint32_t oldroot = hdr->index_root;
-        unsigned char *op = NULL;
-        page_hdr_t *oh = NULL;
-        if (page_fetch(pg, oldroot, PT_IDX_INNER, &op, &oh) != 0)
+        int64_t oldmin = 0;
+        uint16_t oldlevel = 0;
+        if (hdr->index_height == 1)
         {
-            return -1;
+            oldmin = tmp[0].key;
+            oldlevel = 0;
         }
-        int64_t oldmin = page_rec(op, 0)->key;
-        uint16_t oldlevel = oh->level;
+        else
+        {
+            unsigned char *op = NULL;
+            page_hdr_t *oh = NULL;
+            if (page_fetch(pg, oldroot, PT_IDX_INNER, &op, &oh) != 0)
+            {
+                return -1;
+            }
+            oldmin = page_rec(op, 0)->key;
+            oldlevel = oh->level;
+        }
 
         uint32_t root = 0;
         if (page_alloc(pg, hdr, &root) != 0 ||

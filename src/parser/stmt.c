@@ -84,6 +84,276 @@ int stmt_col_is_int(int idx)
     return COLS[idx].type == COL_INT32;
 }
 
+/* ---------- v7.0 第3步：执行期列名解析 ---------- */
+
+static int resolve_col(const row_desc_t *d, const char *name, const char *ctx,
+                       int *out, char *err, size_t cap)
+{
+    int c = row_desc_col_index(d, name);
+    if (c < 0)
+    {
+        snprintf(err, cap, "SQL 错误：%s未知列 %s", ctx, name);
+        return 1;
+    }
+    *out = c;
+    return 0;
+}
+
+static int lex_int64(const char *s, int64_t *out)
+{
+    if (s == NULL || s[0] == '\0')
+    {
+        return 1;
+    }
+    char *end = NULL;
+    long long v = strtoll(s, &end, 10);
+    if (end == s || *end != '\0')
+    {
+        return 1;
+    }
+    *out = (int64_t)v;
+    return 0;
+}
+
+static int lex_double(const char *s, double *out)
+{
+    if (s == NULL || s[0] == '\0')
+    {
+        return 1;
+    }
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (end == s || *end != '\0')
+    {
+        return 1;
+    }
+    *out = v;
+    return 0;
+}
+
+int stmt_resolve_pred(const row_desc_t *d, const stmt_pred_t *in, stmt_pred_t *out,
+                      char *err, size_t cap)
+{
+    if (d == NULL || in == NULL || out == NULL)
+    {
+        return 1;
+    }
+    if (out != in)
+    {
+        *out = *in;
+    }
+    int c = 0;
+    if (resolve_col(d, in->col_name, "AND/OR ", &c, err, cap) != 0)
+    {
+        return 1;
+    }
+    uint8_t kind = d->cols[c].kind;
+    if (in->op == FILT_LIKE && kind != ROW_COL_TEXT)
+    {
+        snprintf(err, cap, "SQL 错误：LIKE 只支持文本列");
+        return 1;
+    }
+    out->col = c;
+    out->ival = 0;
+    if (kind == ROW_COL_INT)
+    {
+        int64_t v = 0;
+        if (!in->val_num || lex_int64(in->sval, &v) != 0)
+        {
+            snprintf(err, cap, "SQL 错误：列 %s 需要整数，当前: %s", in->col_name, in->sval);
+            return 1;
+        }
+        out->ival = v;
+    }
+    else if (kind == ROW_COL_DECIMAL)
+    {
+        double dv = 0.0;
+        if (!in->val_num || lex_double(in->sval, &dv) != 0)
+        {
+            snprintf(err, cap, "SQL 错误：列 %s 需要数字，当前: %s", in->col_name, in->sval);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int stmt_resolve(stmt_t *st, const row_desc_t *d, char *err, size_t errcap)
+{
+    if (err != NULL && errcap > 0)
+    {
+        err[0] = '\0';
+    }
+    if (st == NULL || d == NULL)
+    {
+        return 1;
+    }
+    int c = -1;
+    for (int i = 0; i < st->nproj; i++)
+    {
+        if (resolve_col(d, st->proj_name[i], "", &c, err, errcap) != 0)
+        {
+            return 1;
+        }
+        st->proj[i] = c;
+    }
+    if (st->nsel > 0)
+    {
+        for (int i = 0; i < st->nsel; i++)
+        {
+            if (!st->sel_is_agg[i])
+            {
+                if (resolve_col(d, st->sel_col_name[i], "", &c, err, errcap) != 0)
+                {
+                    return 1;
+                }
+                st->sel_ref[i] = c;
+            }
+        }
+    }
+    for (int i = 0; i < st->nagg; i++)
+    {
+        if (st->agg_col_name[i][0] == '\0')
+        {
+            st->agg_col[i] = -1;
+            continue;
+        }
+        if (resolve_col(d, st->agg_col_name[i], "", &c, err, errcap) != 0)
+        {
+            return 1;
+        }
+        if ((st->agg_func[i] == AGG_SUM || st->agg_func[i] == AGG_AVG) &&
+            !ROW_COL_IS_NUMERIC(d->cols[c].kind))
+        {
+            snprintf(err, errcap, "SQL 错误：SUM/AVG 只支持数值列");
+            return 1;
+        }
+        st->agg_col[i] = c;
+    }
+    if (st->has_group)
+    {
+        if (resolve_col(d, st->group_col_name, "GROUP BY ", &c, err, errcap) != 0)
+        {
+            return 1;
+        }
+        st->group_col = c;
+    }
+    if (st->is_filter)
+    {
+        if (resolve_col(d, st->filter_col_name, "WHERE ", &c, err, errcap) != 0)
+        {
+            return 1;
+        }
+        uint8_t kind = d->cols[c].kind;
+        if (st->filter_op == FILT_LIKE && kind != ROW_COL_TEXT)
+        {
+            snprintf(err, errcap, "SQL 错误：LIKE 只支持文本列");
+            return 1;
+        }
+        st->filter_col = c;
+        st->filter_int = 0;
+        if (kind == ROW_COL_INT)
+        {
+            int64_t v = 0;
+            if (!st->filter_val_num || lex_int64(st->filter_str, &v) != 0)
+            {
+                snprintf(err, errcap, "SQL 错误：列 %s 需要整数，当前: %s",
+                         st->filter_col_name, st->filter_str);
+                return 1;
+            }
+            st->filter_int = v;
+        }
+        else if (kind == ROW_COL_DECIMAL)
+        {
+            double dv = 0.0;
+            if (!st->filter_val_num || lex_double(st->filter_str, &dv) != 0)
+            {
+                snprintf(err, errcap, "SQL 错误：列 %s 需要数字，当前: %s",
+                         st->filter_col_name, st->filter_str);
+                return 1;
+            }
+        }
+    }
+    if (st->has_pred2)
+    {
+        stmt_pred_t rp;
+        if (stmt_resolve_pred(d, &st->pred2, &rp, err, errcap) != 0)
+        {
+            return 1;
+        }
+        st->pred2 = rp;
+    }
+    if (st->having.active)
+    {
+        stmt_having_t *h = &st->having;
+        if (h->col_name[0] == '\0')
+        {
+            h->col = -1;
+        }
+        else
+        {
+            if (resolve_col(d, h->col_name, "HAVING ", &c, err, errcap) != 0)
+            {
+                return 1;
+            }
+            if ((h->func == AGG_SUM || h->func == AGG_AVG) &&
+                !ROW_COL_IS_NUMERIC(d->cols[c].kind))
+            {
+                snprintf(err, errcap, "SQL 错误：SUM/AVG 只支持数值列");
+                return 1;
+            }
+            h->col = c;
+        }
+        int is_mm = (h->func == AGG_MIN || h->func == AGG_MAX);
+        h->text_val = (is_mm && h->col >= 0 && d->cols[h->col].kind == ROW_COL_TEXT) ? 1 : 0;
+        if (h->text_val)
+        {
+            snprintf(h->sval, sizeof(h->sval), "%s", h->raw_val);
+        }
+        else
+        {
+            if (!h->raw_is_num || lex_double(h->raw_val, &h->dval) != 0)
+            {
+                snprintf(err, errcap, "SQL 错误：HAVING 阈值须为数字");
+                return 1;
+            }
+        }
+    }
+    for (int i = 0; i < st->norder; i++)
+    {
+        stmt_order_t *o = &st->order[i];
+        if (o->order_is_agg)
+        {
+            o->col = -1;
+            if (o->agg_col_name[0] == '\0')
+            {
+                o->order_agg_col = -1;
+                continue;
+            }
+            if (resolve_col(d, o->agg_col_name, "ORDER BY ", &c, err, errcap) != 0)
+            {
+                return 1;
+            }
+            if ((o->order_agg_func == AGG_SUM || o->order_agg_func == AGG_AVG) &&
+                !ROW_COL_IS_NUMERIC(d->cols[c].kind))
+            {
+                snprintf(err, errcap, "SQL 错误：SUM/AVG 只支持数值列");
+                return 1;
+            }
+            o->order_agg_col = c;
+        }
+        else
+        {
+            if (resolve_col(d, o->col_name, "ORDER BY ", &c, err, errcap) != 0)
+            {
+                return 1;
+            }
+            o->col = c;
+            o->order_agg_col = -1;
+        }
+    }
+    return 0;
+}
+
 /* id 字符串校验（delete/insert 要求 id > 0） */
 static int check_qid(const char *id_str, int positive, int64_t *out)
 {
@@ -137,6 +407,21 @@ int stmt_parse_delete(const char *id_str, stmt_t *out)
     memset(out, 0, sizeof(*out));
     out->type = STMT_DELETE;
     return check_qid(id_str, 1, &out->qid);
+}
+
+int stmt_parse_update_raw(const char *id_str, const char *column,
+                          const char *value, int is_null, stmt_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->type = STMT_UPDATE;
+    if (check_qid(id_str, 1, &out->qid) != 0)
+    {
+        return 1;
+    }
+    snprintf(out->upd_col_name, sizeof(out->upd_col_name), "%s", column != NULL ? column : "");
+    snprintf(out->upd_val, sizeof(out->upd_val), "%s", value != NULL ? value : "");
+    out->upd_is_null = is_null ? 1 : 0;
+    return 0;
 }
 
 int stmt_parse_update(const char *id_str, const char *column,

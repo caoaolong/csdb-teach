@@ -5,12 +5,13 @@
 #include <time.h>
 
 #include "stmt.h"
+#include "rowview.h"
 
 /* 前向声明：显式事务句柄（见 storage/txn.h）；自动提交语句传 NULL */
 typedef struct txn txn_t;
 
-/* 行回调：emit 一行，ctx 透传；返回非 0 则中止扫描 */
-typedef int (*exec_row_cb)(const void *row, void *ctx);
+/* 行回调：emit 一行视图（desc + 行字节指针），ctx 透传；返回非 0 则中止扫描 */
+typedef int (*exec_row_cb)(const row_view_t *rv, void *ctx);
 
 /* 执行器：拿语句调存储，不碰字符串。
  * 成功返回 0；1 业务失败（未找到/已存在）；-1 索引损坏；-2 IO 错误。
