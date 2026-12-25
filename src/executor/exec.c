@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <errno.h>
 
 #include "btree.h"
 #include "catalog.h"
@@ -81,6 +82,11 @@ static pager_t *open_table(const char *db_path, txn_t *txn, const char *table,
 
 /* 默认表名（语句未给 FROM 表名时使用） */
 #define DEFAULT_TABLE "students"
+
+static int resolve_where_conds(const row_desc_t *d, const stmt_t *st, stmt_cond_t *out,
+                               char *err, size_t cap);
+static int where_stmt_match(const stmt_t *st, const row_desc_t *d,
+                            const unsigned char *row, const stmt_cond_t *resolved);
 
 static pager_t *open_db(const char *db_path, txn_t *txn, const stmt_t *st,
                         int writable, db_header_t *hdr, row_desc_t *desc)
@@ -245,6 +251,7 @@ static int apply_filter_op(int cmp, filter_op_t op)
     switch (op)
     {
     case FILT_EQ: return cmp == 0;
+    case FILT_NE: return cmp != 0;
     case FILT_GT: return cmp > 0;
     case FILT_GE: return cmp >= 0;
     case FILT_LT: return cmp < 0;
@@ -630,6 +637,15 @@ int exec_scan_all_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct t
         pg->close(pg);
         return -1;
     }
+    stmt_cond_t wconds[STMT_MAX_CONDS];
+    memset(wconds, 0, sizeof(wconds));
+    if (rs.where_root >= 0 &&
+        resolve_where_conds(&desc, &rs, wconds, rerr, sizeof(rerr)) != 0)
+    {
+        fprintf(stderr, "%s\n", rerr);
+        pg->close(pg);
+        return -1;
+    }
     const stmt_t *sst = &rs;
     uint32_t page = hdr.data_first;
     uint64_t emitted = 0;
@@ -665,6 +681,13 @@ int exec_scan_all_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct t
                 if (!first_cond_match(&desc, row, sst, pk) &&
                     !pred_match_value(&desc, row, sst->pred2.col, sst->pred2.op,
                                       sst->pred2.ival, sst->pred2.sval))
+                {
+                    continue;
+                }
+            }
+            else if (sst->where_root >= 0)
+            {
+                if (!where_stmt_match(sst, &desc, row, wconds))
                 {
                     continue;
                 }
@@ -1823,15 +1846,11 @@ static int resolve_where_conds(const row_desc_t *d, const stmt_t *st, stmt_cond_
         if (d->cols[col].kind == ROW_COL_INT)
         {
             char *end = NULL;
+            errno = 0;
             long long v = strtoll(in->sval, &end, 10);
-            if (in->sval[0] == '\0' || end == in->sval || *end != '\0')
+            if (in->sval[0] == '\0' || end == in->sval || *end != '\0' || errno == ERANGE)
             {
-                snprintf(err, cap, "列 %s 需要整数，当前: %s", in->col_name, in->sval);
-                return -1;
-            }
-            if (v > INT32_MAX || v < INT32_MIN)
-            {
-                snprintf(err, cap, "列 %s 数值越界: %s", in->col_name, in->sval);
+                snprintf(err, cap, "列 %s 需要 int64 整数，当前: %s", in->col_name, in->sval);
                 return -1;
             }
             out[i].ival = (int64_t)v;
@@ -1866,6 +1885,49 @@ static int where_conds_match(const row_desc_t *d, const unsigned char *row,
         }
     }
     return cur;
+}
+
+static int where_wexpr_match(const row_desc_t *d, const unsigned char *row,
+                             const stmt_wexpr_t *nodes, int root,
+                             const stmt_cond_t *conds)
+{
+    if (root < 0)
+    {
+        return 1;
+    }
+    const stmt_wexpr_t *n = &nodes[root];
+    switch (n->kind)
+    {
+    case WEX_LEAF:
+        if (n->cond_index < 0)
+        {
+            return 0;
+        }
+        return pred_match_value(d, row, conds[n->cond_index].col,
+                                conds[n->cond_index].op,
+                                conds[n->cond_index].ival,
+                                conds[n->cond_index].sval);
+    case WEX_AND:
+        return where_wexpr_match(d, row, nodes, n->left, conds) &&
+               where_wexpr_match(d, row, nodes, n->right, conds);
+    case WEX_OR:
+        return where_wexpr_match(d, row, nodes, n->left, conds) ||
+               where_wexpr_match(d, row, nodes, n->right, conds);
+    case WEX_NOT:
+        return !where_wexpr_match(d, row, nodes, n->left, conds);
+    }
+    return 0;
+}
+
+static int where_stmt_match(const stmt_t *st, const row_desc_t *d,
+                           const unsigned char *row, const stmt_cond_t *resolved)
+{
+    if (st != NULL && st->where_root >= 0 && st->nwexpr > 0)
+    {
+        return where_wexpr_match(d, row, st->wexpr, st->where_root, resolved);
+    }
+    return where_conds_match(d, row, resolved, st != NULL ? st->cond_or : NULL,
+                             st != NULL ? st->nconds : 0);
 }
 
 static int where_cand_cmp(const void *pa, const void *pb)
@@ -2222,7 +2284,7 @@ int exec_update_where(const char *db_path, txn_t *txn, const stmt_t *st, exec_wh
             goto done;
         }
         if (!row_view_alive(&desc, cur) ||
-            !where_conds_match(&desc, cur, conds, st->cond_or, st->nconds))
+            !where_stmt_match(st, &desc, cur, conds))
         {
             continue;
         }
@@ -2453,7 +2515,7 @@ int exec_delete_where(const char *db_path, txn_t *txn, const stmt_t *st, exec_wh
             goto done;
         }
         if (!row_view_alive(&desc, cur) ||
-            !where_conds_match(&desc, cur, conds, st->cond_or, st->nconds))
+            !where_stmt_match(st, &desc, cur, conds))
         {
             continue;
         }

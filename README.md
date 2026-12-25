@@ -58,6 +58,23 @@ cd tools/csdb-gd     && npm install && npm run build
 ./build/csdbm.exe build/students.csdb --serve 18080 --mysql-port 18081
 ```
 
+### 运行模式 `--mode`
+
+支持 `prod`（默认）和 `dev` 两种运行模式：
+
+```bash
+./build/csdbm.exe build/data --serve 18270 --mysql-port 18271            # prod（默认，当前生产行为）
+./build/csdbm.exe build/data --serve 18270 --mysql-port 18271 --mode dev # 开发模式
+```
+
+`dev` 模式会在目标旁创建开发目录：目录目标为 `<目录>.csdb-dev/`，单文件目标为 `<文件>-dev/`（如 `students.csdb-dev/`）。目录内包含：
+
+- `changes.log`：改动摘要（JSONL），记录除 `SELECT/SHOW/DESCRIBE` 之外的所有 SQL、执行结果、耗时与回滚提示
+- `backups/`：`DELETE`、`UPDATE`、`ALTER TABLE`、`DROP TABLE` 执行前的整表快照 SQL（含原始结构和数据，可直接执行恢复）；`DROP DATABASE` 执行前保存完整 `.csdb` 文件
+- `baseline/<run>/`：服务启动时各 `.csdb` 的基线快照，可整体回滚到本次启动前
+
+`prod` 模式不创建任何开发日志或备份，保持原有行为。
+
 CSV 需要 11 列、首行表头：`id,student_no,name,gender,age,major,grade,course,score,email,phone`。没有现成数据可以用 `tools/csdb-gd` 生成。
 
 ### 客户端

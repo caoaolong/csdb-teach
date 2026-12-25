@@ -371,6 +371,21 @@ int schema_from_coldefs(table_schema_t *out, const gcol_def_t *defs, int ncols,
     return 0;
 }
 
+static int schema_name_eq_ignore_case(const char *a, const char *b)
+{
+    while (*a != '\0' && *b != '\0')
+    {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb) return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
 int schema_col_index(const table_schema_t *s, const char *name)
 {
     if (s == NULL || name == NULL)
@@ -379,7 +394,7 @@ int schema_col_index(const table_schema_t *s, const char *name)
     }
     for (int i = 0; i < (int)s->ncols; i++)
     {
-        if (strcmp(s->cols[i].name, name) == 0)
+        if (schema_name_eq_ignore_case(s->cols[i].name, name))
         {
             return i;
         }

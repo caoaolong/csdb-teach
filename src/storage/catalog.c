@@ -11,7 +11,27 @@
 
 static int name_eq(const char *a, const char *b)
 {
-    return strncmp(a, b, DB_TABLE_NAME_LEN) == 0;
+    if (a == NULL || b == NULL)
+    {
+        return 0;
+    }
+    /* MySQL 在 Windows 等默认部署中对表名大小写不敏感；目录槽为定长零填充。 */
+    for (size_t i = 0; i < DB_TABLE_NAME_LEN; i++)
+    {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb)
+        {
+            return 0;
+        }
+        if (ca == 0)
+        {
+            return 1;
+        }
+    }
+    return 1;
 }
 
 int db_table_name_ok(const char *name)

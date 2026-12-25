@@ -12,7 +12,8 @@
  * 打开表拿到 row_desc_t 之后由 stmt_resolve() 按目标表 schema 解析成下标。 */
 #define STMT_MAX_COLS GEN_MAX_COLS
 #define STMT_MAX_ORDER 8
-#define STMT_MAX_CONDS 8
+#define STMT_MAX_CONDS 16
+#define STMT_MAX_WEXPR 48
 #define STMT_MAX_UPD GEN_MAX_COLS
 #define STMT_MAX_INS_ROWS 16
 
@@ -63,6 +64,7 @@ typedef struct stmt_cond_s stmt_cond_t;
 typedef enum
 {
     FILT_EQ,
+    FILT_NE,
     FILT_GT,
     FILT_GE,
     FILT_LT,
@@ -79,6 +81,23 @@ struct stmt_cond_s
     int col; /* 执行期解析后的列下标 */
     int64_t ival;
 };
+
+/* WHERE 表达式树：支持 AND/OR/NOT 与括号；叶子通过 cond_index 引用扁平 conds。 */
+typedef enum
+{
+    WEX_LEAF,
+    WEX_AND,
+    WEX_OR,
+    WEX_NOT
+} wexpr_kind_t;
+
+typedef struct
+{
+    wexpr_kind_t kind;
+    int left;
+    int right;
+    int cond_index;
+} stmt_wexpr_t;
 
 /* 第二谓词（AND 复合条件用） */
 typedef struct
@@ -228,9 +247,12 @@ typedef struct
     char upd_rep_cols[STMT_MAX_UPD][GEN_NAME_LEN];
     char upd_rep_from[STMT_MAX_UPD][256];
     char upd_rep_to[STMT_MAX_UPD][256];
-    int nconds;                             /* WHERE 条件数；0=无条件 */
+    int nconds;                             /* WHERE 叶子条件数；0=无条件 */
     stmt_cond_t conds[STMT_MAX_CONDS];
-    unsigned char cond_or[STMT_MAX_CONDS];  /* 与上一个条件的连接：1=OR，0=AND */
+    unsigned char cond_or[STMT_MAX_CONDS];  /* 旧扁平条件连接：1=OR，0=AND */
+    int where_root;                         /* WHERE 表达式树根节点；-1=使用旧扁平结构 */
+    int nwexpr;
+    stmt_wexpr_t wexpr[STMT_MAX_WEXPR];
 
     /* ---- CREATE TABLE IF NOT EXISTS / ALTER TABLE / INDEX ---- */
     int if_not_exists;

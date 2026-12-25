@@ -12,6 +12,7 @@
 #endif
 
 #include "catalog.h"
+#include "devlog.h"
 #include "engine.h"
 #include "exec.h"
 #include "gate.h"
@@ -1212,6 +1213,7 @@ static const char *filter_op_sym(filter_op_t op)
     switch (op)
     {
     case FILT_EQ: return "=";
+    case FILT_NE: return "<>";
     case FILT_GT: return ">";
     case FILT_GE: return ">=";
     case FILT_LT: return "<";
@@ -1593,15 +1595,7 @@ static int prepare_schema_insert_row(pager_t *pg, const db_header_t *hdr,
         }
         for (int j = 0; j < st->nins_cols; j++)
         {
-            int col = -1;
-            for (int i = 0; i < (int)sch->ncols; i++)
-            {
-                if (strcmp(sch->cols[i].name, st->ins_col_names[j]) == 0)
-                {
-                    col = i;
-                    break;
-                }
-            }
+            int col = schema_col_index(sch, st->ins_col_names[j]);
             if (col < 0)
             {
                 snprintf(err, cap, "未知列: %s", st->ins_col_names[j]);
@@ -2345,8 +2339,8 @@ static int exec_alter_table(const char *db_path, const stmt_t *st,
     snprintf(msg, msgcap, "表 %s 已修改（%d 行，%u 列）", st->table, nrows, (unsigned)nnew);
     return 0;
 }
-static char *server_exec_sql_locked(server_t *server, const char *sql,
-                                    session_slot_t *sess)
+static char *server_exec_sql_parsed(server_t *server, const char *sql,
+                                    const stmt_t *in_st, session_slot_t *sess)
 {
     const char *db_path = NULL;
     char db_buf[1024];
@@ -2356,16 +2350,8 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
     /* 恢复只在进程启动（main）做一次；请求中重放会打断活动事务 */
 
     stmt_t st;
-    memset(&st, 0, sizeof(st));
-    if (sql_parse(sql, &st) != 0)
-    {
-        const char *pe = sql_last_error();
-        if (pe != NULL && pe[0] != '\0')
-        {
-            return json_err(pe);
-        }
-        return json_err("SQL 解析失败（支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/ALTER/USE/BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE/CHECKPOINT）");
-    }
+    memcpy(&st, in_st, sizeof(st));
+    (void)sql;
 
     /* CREATE / DROP DATABASE：目录模式下对应增删 <库名>.csdb 文件 */
     if (st.type == STMT_CREATE_DATABASE || st.type == STMT_DROP_DATABASE)
@@ -3633,6 +3619,210 @@ static char *server_exec_sql_locked(server_t *server, const char *sql,
     return json_err("未知语句类型");
 }
 
+static int devlog_resp_ok(const char *resp)
+{
+    return resp != NULL && strstr(resp, "\"ok\":1") != NULL;
+}
+
+static void devlog_resp_error(const char *resp, char *out, size_t cap)
+{
+    if (out == NULL || cap == 0)
+    {
+        return;
+    }
+    out[0] = '\0';
+    if (resp == NULL)
+    {
+        return;
+    }
+    const char *p = strstr(resp, "\"error\":\"");
+    if (p == NULL)
+    {
+        return;
+    }
+    p += 9;
+    size_t j = 0;
+    while (*p != '\0' && *p != '"' && j + 1 < cap)
+    {
+        if (*p == '\\' && p[1] != '\0')
+        {
+            p++;
+            char c = *p++;
+            if (c == 'n') c = '\n';
+            else if (c == 'r') c = '\r';
+            else if (c == 't') c = '\t';
+            out[j++] = c;
+        }
+        else
+        {
+            out[j++] = *p++;
+        }
+    }
+    out[j] = '\0';
+}
+
+static void devlog_build_hint(const stmt_t *st, const char *backup, char *out, size_t cap)
+{
+    if (out == NULL || cap == 0)
+    {
+        return;
+    }
+    out[0] = '\0';
+    if (backup != NULL && backup[0] != '\0')
+    {
+        if (st->type == STMT_DROP_DATABASE)
+        {
+            snprintf(out, cap, "停服后用备份文件替换原库文件即可回滚: %s", backup);
+        }
+        else
+        {
+            snprintf(out, cap, "在目标库执行备份 SQL 可恢复修改前快照: %s", backup);
+        }
+        return;
+    }
+    switch (st->type)
+    {
+    case STMT_CREATE_TABLE:
+        snprintf(out, cap, "DROP TABLE IF EXISTS `%s`", st->table);
+        break;
+    case STMT_CREATE_DATABASE:
+        snprintf(out, cap, "DROP DATABASE IF EXISTS `%s`", st->db_name);
+        break;
+    case STMT_INSERT:
+        snprintf(out, cap, "按基线快照整体恢复，或删除本次插入的行");
+        break;
+    case STMT_BEGIN:
+    case STMT_COMMIT:
+    case STMT_ROLLBACK:
+    case STMT_SAVEPOINT:
+    case STMT_ROLLBACK_TO:
+    case STMT_RELEASE_SAVEPOINT:
+    case STMT_CHECKPOINT:
+    case STMT_USE:
+        break;
+    default:
+        snprintf(out, cap, "可参考改动摘要或基线快照回滚");
+        break;
+    }
+}
+
+static char *server_exec_sql_locked(server_t *server, const char *sql,
+                                    session_slot_t *sess)
+{
+    stmt_t st;
+    memset(&st, 0, sizeof(st));
+    clock_t t0 = clock();
+    int is_dev = devlog_is_dev();
+
+    if (sql_parse(sql, &st) != 0)
+    {
+        const char *pe = sql_last_error();
+        char msg[512];
+        if (pe != NULL && pe[0] != '\0')
+        {
+            snprintf(msg, sizeof(msg), "%s", pe);
+        }
+        else
+        {
+            snprintf(msg, sizeof(msg),
+                     "SQL 解析失败（支持 SELECT/INSERT/UPDATE/DELETE/SHOW/CREATE/DROP/ALTER/USE/BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE/CHECKPOINT）");
+        }
+        if (is_dev)
+        {
+            char dbn[64];
+            dbn[0] = '\0';
+            if (sess != NULL && sess->db_name[0] != '\0')
+            {
+                snprintf(dbn, sizeof(dbn), "%s", sess->db_name);
+            }
+            double ms = (double)(clock() - t0) * 1000.0 / (double)CLOCKS_PER_SEC;
+            devlog_record(dbn, sql, "PARSE_ERROR", 0, msg, ms, "", "语句未执行");
+        }
+        return json_err(msg);
+    }
+
+    if (!is_dev || devlog_stmt_is_query((int)st.type))
+    {
+        return server_exec_sql_parsed(server, sql, &st, sess);
+    }
+
+    char db_path[1024];
+    char dbn[64];
+    char derr[256];
+    char backup[1200];
+    int have_path = 0;
+    db_path[0] = '\0';
+    dbn[0] = '\0';
+    derr[0] = '\0';
+    backup[0] = '\0';
+
+    if (st.type == STMT_CREATE_DATABASE || st.type == STMT_DROP_DATABASE)
+    {
+        snprintf(dbn, sizeof(dbn), "%s", st.db_name);
+        if (server->is_dir && db_name_ok(st.db_name) &&
+            dir_build_db_path(server->db_path, st.db_name, db_path, sizeof(db_path)) == 0)
+        {
+            have_path = 1;
+        }
+    }
+    else if (st.type == STMT_USE)
+    {
+        snprintf(dbn, sizeof(dbn), "%s", st.use_db);
+    }
+    else if (resolve_session_db(server, sess, db_path, sizeof(db_path), derr, sizeof(derr)) == 0)
+    {
+        have_path = 1;
+        if (server->is_dir)
+        {
+            if (sess != NULL)
+            {
+                snprintf(dbn, sizeof(dbn), "%s", sess->db_name);
+            }
+        }
+        else
+        {
+            db_name_from_path(db_path, dbn, sizeof(dbn));
+        }
+    }
+
+    /* 开发模式：在执行破坏性语句前保存可恢复快照 */
+    if (have_path && st.type == STMT_DROP_DATABASE)
+    {
+        (void)devlog_backup_database(db_path, dbn, "drop-database", backup, sizeof(backup));
+    }
+    else if (have_path && st.type == STMT_DELETE)
+    {
+        (void)devlog_backup_table(db_path, dbn, st.table, "delete", backup, sizeof(backup));
+    }
+    else if (have_path && st.type == STMT_UPDATE)
+    {
+        (void)devlog_backup_table(db_path, dbn, st.table, "update", backup, sizeof(backup));
+    }
+    else if (have_path && st.type == STMT_DROP_TABLE)
+    {
+        (void)devlog_backup_table(db_path, dbn, st.table, "drop-table", backup, sizeof(backup));
+    }
+    else if (have_path && st.type == STMT_ALTER_TABLE)
+    {
+        (void)devlog_backup_table(db_path, dbn, st.table, "alter-table", backup, sizeof(backup));
+    }
+
+    char *resp = server_exec_sql_parsed(server, sql, &st, sess);
+    double ms = (double)(clock() - t0) * 1000.0 / (double)CLOCKS_PER_SEC;
+    int ok = devlog_resp_ok(resp);
+    char errbuf[512];
+    errbuf[0] = '\0';
+    if (!ok)
+    {
+        devlog_resp_error(resp, errbuf, sizeof(errbuf));
+    }
+    char hint[1400];
+    devlog_build_hint(&st, backup, hint, sizeof(hint));
+    devlog_record(dbn, sql, devlog_stmt_name((int)st.type), ok, errbuf, ms,
+                  backup, hint);
+    return resp;
+}
+
 /* GraphQL 动态字符串缓冲 */
 typedef struct
 {
@@ -3653,6 +3843,12 @@ static char *server_exec_sql(server_t *server, const char *sql,
     engine_gate_enter();
     lock_mgr_clear_error();
     char *resp = server_exec_sql_locked(server, sql, sess);
+    if (getenv("CSDB_LOG_ERROR_SQL") != NULL && resp != NULL && strstr(resp, "\"ok\":0") != NULL)
+    {
+        fprintf(stderr, "[sql-error] %.6000s\n[sql-error-resp] %.1200s\n",
+                sql != NULL ? sql : "(null)", resp);
+        fflush(stderr);
+    }
     /* 死锁牺牲者：整个事务回滚（写语句错误分支已自行回滚时 txn 已置空） */
     if (resp != NULL && sess->txn != NULL && strstr(resp, "死锁") != NULL)
     {

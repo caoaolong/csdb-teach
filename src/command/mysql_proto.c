@@ -1389,7 +1389,7 @@ static const char *sysvar_value(const mconn_t *c, const char *expr)
     if (strcmp(key, "auto_increment_offset") == 0) return "1";
     if (strcmp(key, "transaction_isolation") == 0 || strcmp(key, "tx_isolation") == 0) return "READ-COMMITTED";
     if (strcmp(key, "transaction_read_only") == 0 || strcmp(key, "tx_read_only") == 0) return "0";
-    if (strcmp(key, "lower_case_table_names") == 0) return "0";
+    if (strcmp(key, "lower_case_table_names") == 0) return "1";
     if (strcmp(key, "sql_mode") == 0) return "";
     if (strcmp(key, "time_zone") == 0) return "SYSTEM";
     if (strcmp(key, "system_time_zone") == 0) return "CST";

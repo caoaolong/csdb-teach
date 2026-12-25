@@ -89,6 +89,7 @@ typedef enum
     T_NUM,
     T_STR,
     T_EQ,
+    T_NE,
     T_GE,
     T_GT,
     T_LE,
@@ -173,6 +174,12 @@ static void lex_next(lexer_t *lx)
     {
         lx->kind = T_EQ;
         lx->p++;
+        return;
+    }
+    if ((*p == '<' && p[1] == '>') || (*p == '!' && p[1] == '='))
+    {
+        lx->kind = T_NE;
+        lx->p += 2;
         return;
     }
     if (*p == '>' || *p == '<')
@@ -439,6 +446,56 @@ static int parse_limit_tail(lexer_t *lx, int *limit)
     return 0;
 }
 
+static int parse_wexpr_or(lexer_t *lx, stmt_t *out);
+
+/* MySQL 行锁尾缀：教学库当前接受语法但不额外实现行锁。
+ * Quartz JDBC JobStore 的加锁查询会生成 SELECT ... FOR UPDATE。 */
+static int parse_lock_clause_tail(lexer_t *lx)
+{
+    if (lx->kind != T_IDENT)
+    {
+        return 0;
+    }
+    if (kw_is(lx->text, "for"))
+    {
+        lex_next(lx);
+        if (lx->kind == T_IDENT && kw_is(lx->text, "update"))
+        {
+            lex_next(lx);
+            if (lx->kind == T_IDENT && kw_is(lx->text, "nowait"))
+            {
+                lex_next(lx);
+            }
+            else if (lx->kind == T_IDENT && kw_is(lx->text, "skip"))
+            {
+                lex_next(lx);
+                if (lx->kind == T_IDENT && kw_is(lx->text, "locked"))
+                {
+                    lex_next(lx);
+                }
+            }
+        }
+        return 0;
+    }
+    if (kw_is(lx->text, "lock"))
+    {
+        lex_next(lx);
+        if (lx->kind == T_IDENT && kw_is(lx->text, "in"))
+        {
+            lex_next(lx);
+            if (lx->kind == T_IDENT && kw_is(lx->text, "share"))
+            {
+                lex_next(lx);
+                if (lx->kind == T_IDENT && kw_is(lx->text, "mode"))
+                {
+                    lex_next(lx);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 /* AND/OR 第二谓词：v7.0 第3步起只存列名与原始值，列类型/下标由执行期 stmt_resolve 解析 */
 static int parse_pred2(lexer_t *lx, stmt_t *out)
 {
@@ -454,6 +511,8 @@ static int parse_pred2(lexer_t *lx, stmt_t *out)
     filter_op_t op;
     if (lx->kind == T_EQ)
         op = FILT_EQ;
+    else if (lx->kind == T_NE)
+        op = FILT_NE;
     else if (lx->kind == T_GE)
         op = FILT_GE;
     else if (lx->kind == T_GT)
@@ -644,6 +703,8 @@ static int parse_having(lexer_t *lx, stmt_t *out)
     filter_op_t op;
     if (lx->kind == T_EQ)
         op = FILT_EQ;
+    else if (lx->kind == T_NE)
+        op = FILT_NE;
     else if (lx->kind == T_GE)
         op = FILT_GE;
     else if (lx->kind == T_GT)
@@ -988,37 +1049,10 @@ static int parse_select(sql_parser_t *parser)
     lex_next(lx);
     if (lx->kind != T_IDENT || !kw_is(lx->text, "id"))
     {
-        /* 非 id 列：走扫描过滤（BETWEEN 不支持）；v7.0 第3步只记列名，执行期再解析 */
+        /* 非主键条件：统一解析为支持 AND/OR/NOT/括号的表达式树，执行期全表扫描。 */
         if (lx->kind != T_IDENT)
         {
             sql_errf("SQL 错误：WHERE 后需要列名\n");
-            return 1;
-        }
-        char fcolname[GEN_NAME_LEN];
-        snprintf(fcolname, sizeof(fcolname), "%.31s", lx->text);
-        lex_next(lx);
-        filter_op_t fop;
-        if (lx->kind == T_EQ)
-            fop = FILT_EQ;
-        else if (lx->kind == T_GE)
-            fop = FILT_GE;
-        else if (lx->kind == T_GT)
-            fop = FILT_GT;
-        else if (lx->kind == T_LE)
-            fop = FILT_LE;
-        else if (lx->kind == T_LT)
-            fop = FILT_LT;
-        else if (lx->kind == T_IDENT && kw_is(lx->text, "like"))
-            fop = FILT_LIKE;
-        else
-        {
-            sql_errf("SQL 错误：非 id 列只支持 = / >= / > / <= / < / LIKE\n");
-            return 1;
-        }
-        lex_next(lx);
-        if (lx->kind != T_NUM && lx->kind != T_STR && lx->kind != T_IDENT)
-        {
-            sql_errf("SQL 错误：WHERE 需要值\n");
             return 1;
         }
         rc = stmt_parse_query_all(out);
@@ -1028,14 +1062,14 @@ static int parse_select(sql_parser_t *parser)
         }
         out->has_where = 1;
         out->is_filter = 1;
-        out->filter_col = -1;
-        out->filter_col_name[0] = '\0';
-        snprintf(out->filter_col_name, sizeof(out->filter_col_name), "%s", fcolname);
-        out->filter_op = fop;
-        out->filter_val_num = (lx->kind == T_NUM) ? 1 : 0;
-        out->filter_int = 0;
-        snprintf(out->filter_str, sizeof(out->filter_str), "%.255s", lx->text);
-        lex_next(lx);
+        out->where_root = -1;
+        out->nwexpr = 0;
+        int where_root = parse_wexpr_or(lx, out);
+        if (where_root < 0)
+        {
+            return 1;
+        }
+        out->where_root = where_root;
         goto tail;
     }
     lex_next(lx);
@@ -1210,6 +1244,10 @@ tail:
     {
         return 1;
     }
+    if (parse_lock_clause_tail(lx) != 0)
+    {
+        return 1;
+    }
     out->limit = limit;
     out->distinct = distinct;
     if (nproj > 0)
@@ -1329,6 +1367,8 @@ static int parse_one_cond(lexer_t *lx, stmt_t *out, int conn_or, int *added)
     filter_op_t op;
     if (lx->kind == T_EQ)
         op = FILT_EQ;
+    else if (lx->kind == T_NE)
+        op = FILT_NE;
     else if (lx->kind == T_GE)
         op = FILT_GE;
     else if (lx->kind == T_GT)
@@ -1369,6 +1409,133 @@ static int parse_one_cond(lexer_t *lx, stmt_t *out, int conn_or, int *added)
     return 0;
 }
 
+static int wexpr_add_node(stmt_t *out, wexpr_kind_t kind, int left, int right, int cond)
+{
+    if (out->nwexpr >= STMT_MAX_WEXPR)
+    {
+        sql_errf("SQL 错误：WHERE 表达式节点过多（最多 %d）\n", STMT_MAX_WEXPR);
+        return -1;
+    }
+    int id = out->nwexpr++;
+    stmt_wexpr_t *n = &out->wexpr[id];
+    n->kind = kind;
+    n->left = left;
+    n->right = right;
+    n->cond_index = cond;
+    return id;
+}
+
+static int parse_wexpr_or(lexer_t *lx, stmt_t *out);
+static int parse_wexpr_and(lexer_t *lx, stmt_t *out);
+static int parse_wexpr_unary(lexer_t *lx, stmt_t *out);
+
+/* 一个基础谓词；BETWEEN 会展开成两个叶子，并用 AND 节点连接。 */
+static int parse_wexpr_primary(lexer_t *lx, stmt_t *out)
+{
+    if (lx->kind == T_LPAREN)
+    {
+        lex_next(lx);
+        int inner = parse_wexpr_or(lx, out);
+        if (inner < 0)
+        {
+            return -1;
+        }
+        if (lx->kind != T_RPAREN)
+        {
+            sql_errf("SQL 错误：WHERE 括号缺少 )\n");
+            return -1;
+        }
+        lex_next(lx);
+        return inner;
+    }
+    if (lx->kind == T_IDENT && kw_is(lx->text, "not"))
+    {
+        lex_next(lx);
+        int child = parse_wexpr_unary(lx, out);
+        if (child < 0)
+        {
+            return -1;
+        }
+        return wexpr_add_node(out, WEX_NOT, child, -1, -1);
+    }
+
+    int first = out->nconds;
+    int added = 0;
+    if (parse_one_cond(lx, out, 0, &added) != 0)
+    {
+        return -1;
+    }
+    if (added == 1)
+    {
+        return wexpr_add_node(out, WEX_LEAF, -1, -1, first);
+    }
+    if (added == 2)
+    {
+        int a = wexpr_add_node(out, WEX_LEAF, -1, -1, first);
+        int b = wexpr_add_node(out, WEX_LEAF, -1, -1, first + 1);
+        if (a < 0 || b < 0)
+        {
+            return -1;
+        }
+        return wexpr_add_node(out, WEX_AND, a, b, -1);
+    }
+    sql_errf("SQL 错误：WHERE 谓词解析失败\n");
+    return -1;
+}
+
+static int parse_wexpr_unary(lexer_t *lx, stmt_t *out)
+{
+    return parse_wexpr_primary(lx, out);
+}
+
+static int parse_wexpr_and(lexer_t *lx, stmt_t *out)
+{
+    int left = parse_wexpr_unary(lx, out);
+    if (left < 0)
+    {
+        return -1;
+    }
+    while (lx->kind == T_IDENT && kw_is(lx->text, "and"))
+    {
+        lex_next(lx);
+        int right = parse_wexpr_unary(lx, out);
+        if (right < 0)
+        {
+            return -1;
+        }
+        left = wexpr_add_node(out, WEX_AND, left, right, -1);
+        if (left < 0)
+        {
+            return -1;
+        }
+    }
+    return left;
+}
+
+static int parse_wexpr_or(lexer_t *lx, stmt_t *out)
+{
+    int left = parse_wexpr_and(lx, out);
+    if (left < 0)
+    {
+        return -1;
+    }
+    while (lx->kind == T_IDENT && kw_is(lx->text, "or"))
+    {
+        lex_next(lx);
+        int right = parse_wexpr_and(lx, out);
+        if (right < 0)
+        {
+            return -1;
+        }
+        left = wexpr_add_node(out, WEX_OR, left, right, -1);
+        if (left < 0)
+        {
+            return -1;
+        }
+    }
+    return left;
+}
+
 /* 可选 WHERE 条件列表；简单 WHERE id = N 且无 AND/OR 时置 simple=1 并清空 conds，
  * 保持旧式按主键点改/点删路径兼容。 */
 static int parse_where_list(lexer_t *lx, stmt_t *out, int *simple, int64_t *simple_id)
@@ -1379,21 +1546,15 @@ static int parse_where_list(lexer_t *lx, stmt_t *out, int *simple, int64_t *simp
         return 0;
     }
     out->has_where = 1;
+    out->where_root = -1;
+    out->nwexpr = 0;
     lex_next(lx);
-    int added = 0;
-    if (parse_one_cond(lx, out, 0, &added) != 0)
+    int root = parse_wexpr_or(lx, out);
+    if (root < 0)
     {
         return 1;
     }
-    while (lx->kind == T_IDENT && (kw_is(lx->text, "and") || kw_is(lx->text, "or")))
-    {
-        int is_or = kw_is(lx->text, "or") ? 1 : 0;
-        lex_next(lx);
-        if (parse_one_cond(lx, out, is_or, &added) != 0)
-        {
-            return 1;
-        }
-    }
+    out->where_root = root;
     if (out->nconds == 1 && out->conds[0].val_num &&
         strcmp(out->conds[0].col_name, "id") == 0 && out->conds[0].op == FILT_EQ)
     {
@@ -1452,6 +1613,7 @@ static int parse_delete(sql_parser_t *parser)
     {
         out->qid = simple_id;
         out->nconds = 0;
+        out->where_root = -1;
     }
     parse_nowait_tail(lx, out);
     return 0;
@@ -1606,6 +1768,7 @@ static int parse_update(sql_parser_t *parser)
     {
         out->qid = simple_id;
         out->nconds = 0;
+        out->where_root = -1;
     }
     parse_nowait_tail(lx, out);
     return 0;

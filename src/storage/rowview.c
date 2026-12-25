@@ -100,7 +100,22 @@ int row_desc_col_index(const row_desc_t *d, const char *name)
     }
     for (int i = 0; i < d->ncols; i++)
     {
-        if (strcmp(d->cols[i].name, name) == 0)
+        const char *a = d->cols[i].name;
+        const char *b = name;
+        while (*a != '\0' && *b != '\0')
+        {
+            unsigned char ca = (unsigned char)*a;
+            unsigned char cb = (unsigned char)*b;
+            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+            if (ca != cb)
+            {
+                break;
+            }
+            a++;
+            b++;
+        }
+        if (*a == '\0' && *b == '\0')
         {
             return i;
         }

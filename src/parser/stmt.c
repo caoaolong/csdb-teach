@@ -237,7 +237,7 @@ int stmt_resolve(stmt_t *st, const row_desc_t *d, char *err, size_t errcap)
         }
         st->group_col = c;
     }
-    if (st->is_filter)
+    if (st->is_filter && st->where_root < 0)
     {
         if (resolve_col(d, st->filter_col_name, "WHERE ", &c, err, errcap) != 0)
         {

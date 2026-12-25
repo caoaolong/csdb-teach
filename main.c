@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 
 #include "engine.h"
+#include "devlog.h"
 #include "import.h"
 #include "index.h"
 #include "migrate.h"
@@ -177,10 +178,11 @@ static void usage(const char *prog)
     fprintf(stderr, "迁移旧库:   %s <旧.csdb> migrate [新.csdb]（省略新文件则原位自动备份迁移）\n", prog);
     fprintf(stderr, "HTTP 服务:  %s <数据.csdb> --serve <端口>\n", prog);
     fprintf(stderr, "目录多库:   %s <数据目录> --serve <端口>（目录内每个 *.csdb 为一个库，需 USE <库名>）\n", prog);
-    fprintf(stderr, "MySQL 兼容: %s <数据.csdb|数据目录> --serve <HTTP端口> --mysql-port <MySQL端口>\n", prog);
+    fprintf(stderr, "MySQL 兼容: %s <数据.csdb|数据目录> --serve <HTTP端口> --mysql-port <MySQL端口> [--mode prod|dev]\n", prog);
+    fprintf(stderr, "运行模式:   --mode prod（默认，生产模式）/ --mode dev（开发模式：改动摘要 + 危险操作前备份）\n");
     fprintf(stderr, "示例:       %s students.csv import students.csdb\n", prog);
     fprintf(stderr, "            %s students.csdb --serve 8000\n", prog);
-    fprintf(stderr, "            %s data --serve 18270 --mysql-port 18271\n", prog);
+    fprintf(stderr, "            %s data --serve 18270 --mysql-port 18271 --mode dev\n", prog);
 }
 
 static int parse_port_arg(const char *s, int *out)
@@ -203,14 +205,24 @@ int main(int argc, char *argv[])
         return 2;
     }
 
-    /* 服务模式：csdbm <数据.csdb|数据目录> --serve <port> [--mysql-port <port>] */
-    if (strcmp(argv[2], "--serve") == 0 || strcmp(argv[2], "--mysql-port") == 0 ||
-        strcmp(argv[2], "--mysql") == 0)
+    /* 服务模式：csdbm <数据.csdb|数据目录> --serve <port> [--mysql-port <port>] [--mode prod|dev] */
+    int is_service_cmd = 0;
+    for (int i = 2; i < argc; i++)
+    {
+        if (strcmp(argv[i], "--serve") == 0 || strcmp(argv[i], "--mysql-port") == 0 ||
+            strcmp(argv[i], "--mysql") == 0)
+        {
+            is_service_cmd = 1;
+            break;
+        }
+    }
+    if (is_service_cmd)
     {
         int http_port = 0;
         int mysql_port = 0;
         int has_http = 0;
         int has_mysql = 0;
+        int mode = DEVLOG_MODE_PROD;
         for (int i = 2; i < argc; i++)
         {
             if (strcmp(argv[i], "--serve") == 0)
@@ -232,6 +244,32 @@ int main(int argc, char *argv[])
                 }
                 has_mysql = 1;
                 i++;
+            }
+            else if (strcmp(argv[i], "--mode") == 0)
+            {
+                if (i + 1 >= argc)
+                {
+                    fprintf(stderr, "--mode 需要参数: prod 或 dev\n");
+                    return 2;
+                }
+                int m = devlog_mode_from_string(argv[i + 1]);
+                if (m < 0)
+                {
+                    fprintf(stderr, "运行模式非法: %s（仅支持 prod / dev）\n", argv[i + 1]);
+                    return 2;
+                }
+                mode = m;
+                i++;
+            }
+            else if (strncmp(argv[i], "--mode=", 7) == 0)
+            {
+                int m = devlog_mode_from_string(argv[i] + 7);
+                if (m < 0)
+                {
+                    fprintf(stderr, "运行模式非法: %s（仅支持 prod / dev）\n", argv[i] + 7);
+                    return 2;
+                }
+                mode = m;
             }
             else
             {
@@ -271,14 +309,26 @@ int main(int argc, char *argv[])
                 return 1;
             }
         }
+        devlog_set_mode(mode);
+        if (mode == DEVLOG_MODE_DEV)
+        {
+            if (devlog_init(argv[1], is_dir) != 0)
+            {
+                fprintf(stderr, "初始化开发模式失败\n");
+                return 1;
+            }
+        }
         if (has_mysql)
         {
             if (serve_mysql_start(argv[1], mysql_port, is_dir) != 0)
             {
+                devlog_close();
                 return 1;
             }
         }
-        return serve_http(argv[1], http_port);
+        int rc = serve_http(argv[1], http_port);
+        devlog_close();
+        return rc;
     }
 
     if (strcmp(argv[2], "import") == 0)
