@@ -835,6 +835,8 @@ static int parse_select(sql_parser_t *parser)
     int item_agg[STMT_MAX_COLS];
     int item_ref[STMT_MAX_COLS];
     int item_is_const[STMT_MAX_COLS];
+    int item_const_null[STMT_MAX_COLS];
+    memset(item_const_null, 0, sizeof(item_const_null));
     char item_const_val[STMT_MAX_COLS][256];
     char item_const_name[STMT_MAX_COLS][64];
     char item_alias[STMT_MAX_COLS][GEN_NAME_LEN];
@@ -877,6 +879,7 @@ static int parse_select(sql_parser_t *parser)
                 {
                     snprintf(raw, sizeof(raw), "NULL");
                     item_const_val[nsel][0] = '\0';
+                    item_const_null[nsel] = 1;
                 }
                 else
                 {
@@ -999,10 +1002,15 @@ static int parse_select(sql_parser_t *parser)
             out->type = STMT_QUERY;
             out->is_const_select = 1;
             out->nconst = nconst;
+            out->const_nulls = 0;
             for (int i = 0; i < nconst && i < STMT_MAX_COLS; i++)
             {
                 snprintf(out->const_vals[i], sizeof(out->const_vals[i]), "%s",
                          item_const_val[i]);
+                if (item_const_null[i])
+                {
+                    out->const_nulls |= (1u << i);
+                }
                 if (item_alias[i][0] != '\0')
                 {
                     snprintf(out->const_names[i], sizeof(out->const_names[i]), "%s",

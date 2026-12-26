@@ -1032,9 +1032,27 @@ typedef struct
     size_t len;
     size_t cap;
     int count;
+    uint64_t *nulls;   /* 每行 NULL 位图（bit i = 第 i 列为 NULL） */
+    int null_cap;
 } rows_t;
 
-static int rows_push(rows_t *r, const char *csv)
+static void rows_free(rows_t *r)
+{
+    if (r == NULL)
+    {
+        return;
+    }
+    free(r->buf);
+    free(r->nulls);
+    r->buf = NULL;
+    r->nulls = NULL;
+    r->len = 0;
+    r->cap = 0;
+    r->count = 0;
+    r->null_cap = 0;
+}
+
+static int rows_push_mask(rows_t *r, const char *csv, uint64_t nullmask)
 {
     size_t need = strlen(csv);
     /* JSON 转义最坏 x6 + 引号逗号 */
@@ -1053,6 +1071,17 @@ static int rows_push(rows_t *r, const char *csv)
         }
         r->buf = g;
         r->cap = ncap;
+    }
+    if (r->count >= r->null_cap)
+    {
+        int ncap = r->null_cap == 0 ? 16 : r->null_cap * 2;
+        uint64_t *g = (uint64_t *)realloc(r->nulls, (size_t)ncap * sizeof(uint64_t));
+        if (g == NULL)
+        {
+            return -1;
+        }
+        r->nulls = g;
+        r->null_cap = ncap;
     }
     if (r->count > 0)
     {
@@ -1087,8 +1116,14 @@ static int rows_push(rows_t *r, const char *csv)
     }
     r->buf[r->len++] = '"';
     r->buf[r->len] = '\0';
+    r->nulls[r->count] = nullmask;
     r->count++;
     return 0;
+}
+
+static int rows_push(rows_t *r, const char *csv)
+{
+    return rows_push_mask(r, csv, 0);
 }
 
 /* SQL 投影收集：nproj=0 整行，否则只拼所选列；DISTINCT 按最终投影 CSV 去重 */
@@ -1140,8 +1175,16 @@ static int sql_collect_row(const row_view_t *rv, void *ctx)
     sql_collect_t *c = (sql_collect_t *)ctx;
     const row_desc_t *d = rv->desc;
     char csv[16384];
+    uint64_t nullmask = 0;
     if (c->st == NULL || c->st->nproj == 0)
     {
+        for (int i = 0; i < d->ncols; i++)
+        {
+            if (row_view_is_null(d, rv->row, i))
+            {
+                nullmask |= (uint64_t)1u << i;
+            }
+        }
         if (row_view_to_csv(d, rv->row, csv, sizeof(csv)) != 0)
         {
             return -1;
@@ -1158,6 +1201,10 @@ static int sql_collect_row(const row_view_t *rv, void *ctx)
             if (col < 0 || row_view_cell_csv(d, rv->row, col, cell, sizeof(cell)) != 0)
             {
                 return -1;
+            }
+            if (row_view_is_null(d, rv->row, col))
+            {
+                nullmask |= (uint64_t)1u << i;
             }
             int n = snprintf(csv + pos, sizeof(csv) - pos, "%s%s", i > 0 ? "," : "", cell);
             if (n < 0 || (size_t)n >= sizeof(csv) - pos)
@@ -1184,7 +1231,7 @@ static int sql_collect_row(const row_view_t *rv, void *ctx)
     {
         return 0;
     }
-    return rows_push(&c->rows, csv);
+    return rows_push_mask(&c->rows, csv, nullmask);
 }
 
 static void sql_collect_free(sql_collect_t *c)
@@ -1197,13 +1244,19 @@ static void sql_collect_free(sql_collect_t *c)
         }
         free(c->seen);
     }
-    free(c->rows.buf);
+    rows_free(&c->rows);
 }
 
 /* 聚合/分组多行结果适配到 rows_t */
-static int agg_csv_push(const char *csv, void *ctx)
+typedef struct
 {
-    return rows_push((rows_t *)ctx, csv);
+    rows_t *rows;
+} agg_rows_ctx_t;
+
+static int agg_csv_mask_push(const char *csv, uint64_t nullmask, void *ctx)
+{
+    agg_rows_ctx_t *ac = (agg_rows_ctx_t *)ctx;
+    return rows_push_mask(ac->rows, csv, nullmask);
 }
 
 /* ---- EXPLAIN 计划文本与聚合列名 ---- */
@@ -1290,11 +1343,35 @@ static int explain_build(const stmt_t *st, const row_desc_t *d, rows_t *r)
     }
     else if (st->is_filter)
     {
-        pred_value_text(val, sizeof(val), d, st->filter_col, st->filter_val_num,
-                        st->filter_int, st->filter_str);
-        snprintf(line, sizeof(line), "SCAN filter on %s %s %s",
-                 st->filter_col_name, filter_op_sym(st->filter_op), val);
-        if (rows_push(r, line) != 0) return -1;
+        int rendered = 0;
+        if (st->where_root >= 0 && st->where_root < st->nwexpr)
+        {
+            const stmt_wexpr_t *root = &st->wexpr[st->where_root];
+            if (root->kind == WEX_LEAF && root->cond_index >= 0 &&
+                root->cond_index < st->nconds)
+            {
+                const stmt_cond_t *c = &st->conds[root->cond_index];
+                int ci = (d != NULL) ? row_desc_col_index(d, c->col_name) : -1;
+                int64_t iv = 0;
+                if (c->val_num && c->sval[0] != '\0')
+                {
+                    iv = strtoll(c->sval, NULL, 10);
+                }
+                pred_value_text(val, sizeof(val), d, ci, c->val_num, iv, c->sval);
+                snprintf(line, sizeof(line), "SCAN filter on %s %s %s",
+                         c->col_name, filter_op_sym(c->op), val);
+                if (rows_push(r, line) != 0) return -1;
+                rendered = 1;
+            }
+        }
+        if (!rendered)
+        {
+            pred_value_text(val, sizeof(val), d, st->filter_col, st->filter_val_num,
+                            st->filter_int, st->filter_str);
+            snprintf(line, sizeof(line), "SCAN filter on %s %s %s",
+                     st->filter_col_name, filter_op_sym(st->filter_op), val);
+            if (rows_push(r, line) != 0) return -1;
+        }
     }
     else if (st->is_range)
     {
@@ -1481,45 +1558,359 @@ static int agg_columns_json(const stmt_t *st, char *out, size_t cap)
     return 0;
 }
 
-/* columns_json 形如 ["Database"]；为 NULL 时不输出 columns 字段 */
-static char *json_ok_cols(rows_t *r, const char *extra, const char *columns_json)
+/* columns_json 形如 ["Database"]；为 NULL 时不输出 columns 字段。
+ * meta_json 为列元数据数组；nulls 从 rows_t.nulls 输出每行 16 位十六进制 NULL 位图。 */
+static char *json_ok_cols_full(rows_t *r, const char *extra, const char *columns_json,
+                               const char *meta_json, int has_affected, int affected,
+                               int has_insert_id, long long insert_id)
 {
-    /* {"ok":1,"columns":[...],"rows":[...],"count":N,"extra":"..."} */
     size_t xlen = (extra != NULL) ? strlen(extra) * 2 + 16 : 0;
-    size_t clen = (columns_json != NULL) ? strlen(columns_json) + 16 : 0;
-    size_t cap = 64 + r->len + xlen + clen;
+    size_t clen = (columns_json != NULL) ? strlen(columns_json) + 32 : 0;
+    size_t mlen = (meta_json != NULL) ? strlen(meta_json) + 32 : 0;
+    size_t nlen = (size_t)(r->count > 0 ? r->count : 1) * 22 + 32;
+    size_t cap = 160 + r->len + xlen + clen + mlen + nlen;
     char *out = (char *)malloc(cap);
     if (out == NULL)
     {
         return NULL;
     }
-    if (columns_json != NULL && extra != NULL)
+    size_t pos = 0;
+    int n = snprintf(out + pos, cap - pos, "{\"ok\":1");
+    if (n < 0 || (size_t)n >= cap - pos) { free(out); return NULL; }
+    pos += (size_t)n;
+    if (columns_json != NULL)
     {
-        snprintf(out, cap,
-                 "{\"ok\":1,\"columns\":%s,\"rows\":[%s],\"count\":%d,\"extra\":\"%s\"}",
-                 columns_json, (r->buf != NULL) ? r->buf : "", r->count, extra);
+        n = snprintf(out + pos, cap - pos, ",\"columns\":%s", columns_json);
+        if (n < 0 || (size_t)n >= cap - pos) { free(out); return NULL; }
+        pos += (size_t)n;
     }
-    else if (columns_json != NULL)
-    {
-        snprintf(out, cap, "{\"ok\":1,\"columns\":%s,\"rows\":[%s],\"count\":%d}",
-                 columns_json, (r->buf != NULL) ? r->buf : "", r->count);
-    }
-    else if (extra != NULL)
-    {
-        snprintf(out, cap, "{\"ok\":1,\"rows\":[%s],\"count\":%d,\"extra\":\"%s\"}",
-                 (r->buf != NULL) ? r->buf : "", r->count, extra);
-    }
-    else
-    {
-        snprintf(out, cap, "{\"ok\":1,\"rows\":[%s],\"count\":%d}",
+    n = snprintf(out + pos, cap - pos, ",\"rows\":[%s],\"count\":%d",
                  (r->buf != NULL) ? r->buf : "", r->count);
+    if (n < 0 || (size_t)n >= cap - pos) { free(out); return NULL; }
+    pos += (size_t)n;
+    if (meta_json != NULL)
+    {
+        n = snprintf(out + pos, cap - pos, ",\"meta\":%s", meta_json);
+        if (n < 0 || (size_t)n >= cap - pos) { free(out); return NULL; }
+        pos += (size_t)n;
     }
+    n = snprintf(out + pos, cap - pos, ",\"nulls\":[");
+    if (n < 0 || (size_t)n >= cap - pos) { free(out); return NULL; }
+    pos += (size_t)n;
+    for (int i = 0; i < r->count; i++)
+    {
+        uint64_t mask = (r->nulls != NULL) ? r->nulls[i] : 0;
+        n = snprintf(out + pos, cap - pos, "%s\"%016llx\"", i > 0 ? "," : "",
+                     (unsigned long long)mask);
+        if (n < 0 || (size_t)n >= cap - pos) { free(out); return NULL; }
+        pos += (size_t)n;
+    }
+    n = snprintf(out + pos, cap - pos, "]");
+    if (n < 0 || (size_t)n >= cap - pos) { free(out); return NULL; }
+    pos += (size_t)n;
+    if (extra != NULL)
+    {
+        n = snprintf(out + pos, cap - pos, ",\"extra\":\"%s\"", extra);
+        if (n < 0 || (size_t)n >= cap - pos) { free(out); return NULL; }
+        pos += (size_t)n;
+    }
+    if (has_affected)
+    {
+        n = snprintf(out + pos, cap - pos, ",\"affected\":%d", affected);
+        if (n < 0 || (size_t)n >= cap - pos) { free(out); return NULL; }
+        pos += (size_t)n;
+    }
+    if (has_insert_id)
+    {
+        n = snprintf(out + pos, cap - pos, ",\"insert_id\":%lld", insert_id);
+        if (n < 0 || (size_t)n >= cap - pos) { free(out); return NULL; }
+        pos += (size_t)n;
+    }
+    snprintf(out + pos, cap - pos, "}");
     return out;
+}
+
+static char *json_ok_cols_meta(rows_t *r, const char *extra, const char *columns_json,
+                               const char *meta_json)
+{
+    return json_ok_cols_full(r, extra, columns_json, meta_json, 0, 0, 0, 0);
+}
+
+static char *json_ok_cols(rows_t *r, const char *extra, const char *columns_json)
+{
+    return json_ok_cols_full(r, extra, columns_json, NULL, 0, 0, 0, 0);
+}
+
+static char *json_ok_dml(rows_t *r, const char *extra, int affected, int has_insert_id,
+                         long long insert_id)
+{
+    return json_ok_cols_full(r, extra, NULL, NULL, 1, affected, has_insert_id, insert_id);
 }
 
 static char *json_ok(rows_t *r, const char *extra)
 {
     return json_ok_cols(r, extra, NULL);
+}
+
+/* ---- 结果列元数据（供 MySQL 协议前端构造 ColumnDefinition41） ---- */
+typedef struct
+{
+    char name[96];
+    char org_name[96];
+    char table[64];
+    char type[16];
+    int nullable;
+    int length;
+    int decimals;
+    int pk;
+    int autoinc;
+} sql_col_meta_t;
+
+static void col_meta_from_student(sql_col_meta_t *m, int ci)
+{
+    static const char *const names[11] = {
+        "id", "student_no", "name", "gender", "age", "major",
+        "grade", "course", "score", "email", "phone"};
+    static const char *const types[11] = {
+        "int", "varchar", "varchar", "char", "int", "varchar",
+        "char", "varchar", "int", "varchar", "varchar"};
+    static const int lens[11] = {11, 16, 64, 8, 11, 32, 16, 32, 11, 64, 32};
+    if (ci >= 0 && ci < 11)
+    {
+        snprintf(m->type, sizeof(m->type), "%s", types[ci]);
+        m->length = lens[ci];
+    }
+    else
+    {
+        snprintf(m->type, sizeof(m->type), "varchar");
+        m->length = 255;
+    }
+    m->decimals = 0;
+    m->nullable = 0;
+    m->pk = (ci == 0) ? 1 : 0;
+    m->autoinc = 0;
+    (void)names;
+}
+
+static void col_meta_from_desc(sql_col_meta_t *m, const char *label, const char *org,
+                               const char *table, const row_desc_t *d, int ci,
+                               const table_schema_t *sch, int pk_col)
+{
+    memset(m, 0, sizeof(*m));
+    snprintf(m->name, sizeof(m->name), "%s", label != NULL ? label : "");
+    snprintf(m->org_name, sizeof(m->org_name), "%s", org != NULL ? org : m->name);
+    snprintf(m->table, sizeof(m->table), "%s", table != NULL ? table : "");
+    m->nullable = 1;
+    m->length = 255;
+    snprintf(m->type, sizeof(m->type), "varchar");
+    if (sch != NULL && d != NULL && d->is_schema && ci >= 0 && ci < (int)sch->ncols)
+    {
+        const gcol_def_t *c = &sch->cols[ci];
+        m->nullable = c->not_null ? 0 : 1;
+        m->pk = (ci == pk_col) ? 1 : 0;
+        m->autoinc = (c->flags & GCOL_FLAG_AUTO_INC) ? 1 : 0;
+        switch (c->type)
+        {
+        case GCOL_INT:
+            snprintf(m->type, sizeof(m->type), "int");
+            m->length = 11;
+            break;
+        case GCOL_DECIMAL:
+            snprintf(m->type, sizeof(m->type), "decimal");
+            m->length = c->arg1 > 0 ? c->arg1 : 10;
+            m->decimals = c->arg2;
+            break;
+        case GCOL_VARCHAR:
+            snprintf(m->type, sizeof(m->type), "varchar");
+            m->length = c->arg1 > 0 ? c->arg1 : 255;
+            break;
+        case GCOL_CHAR:
+            snprintf(m->type, sizeof(m->type), "char");
+            m->length = c->arg1 > 0 ? c->arg1 : 1;
+            break;
+        case GCOL_DATE:
+            snprintf(m->type, sizeof(m->type), "date");
+            m->length = 10;
+            break;
+        default:
+            break;
+        }
+        return;
+    }
+    if (d != NULL && ci >= 0 && ci < d->ncols)
+    {
+        if (d->is_schema)
+        {
+            if (d->cols[ci].kind == ROW_COL_INT)
+            {
+                snprintf(m->type, sizeof(m->type), "int");
+                m->length = 11;
+                m->nullable = d->cols[ci].nullable ? 1 : 0;
+            }
+            else if (d->cols[ci].kind == ROW_COL_DECIMAL)
+            {
+                snprintf(m->type, sizeof(m->type), "decimal");
+                m->length = 10;
+                m->decimals = 2;
+                m->nullable = d->cols[ci].nullable ? 1 : 0;
+            }
+            else
+            {
+                snprintf(m->type, sizeof(m->type), "varchar");
+                m->length = d->cols[ci].width > 0 ? d->cols[ci].width : 255;
+                m->nullable = d->cols[ci].nullable ? 1 : 0;
+            }
+            m->pk = (ci == pk_col) ? 1 : 0;
+        }
+        else
+        {
+            col_meta_from_student(m, ci);
+        }
+    }
+}
+
+static int col_meta_to_json(const sql_col_meta_t *cols, int n, char *out, size_t cap)
+{
+    size_t pos = 0;
+    int w = snprintf(out, cap, "[");
+    if (w < 0 || (size_t)w >= cap) return -1;
+    pos += (size_t)w;
+    for (int i = 0; i < n; i++)
+    {
+        const sql_col_meta_t *m = &cols[i];
+        w = snprintf(out + pos, cap - pos,
+                     "%s{\"n\":\"%s\",\"o\":\"%s\",\"t\":\"%s\",\"ty\":\"%s\","
+                     "\"nl\":%d,\"len\":%d,\"dec\":%d,\"pk\":%d,\"ai\":%d}",
+                     i > 0 ? "," : "", m->name, m->org_name, m->table, m->type,
+                     m->nullable, m->length, m->decimals, m->pk, m->autoinc);
+        if (w < 0 || (size_t)w >= cap - pos) return -1;
+        pos += (size_t)w;
+    }
+    w = snprintf(out + pos, cap - pos, "]");
+    if (w < 0 || (size_t)w >= cap) return -1;
+    return 0;
+}
+
+static void agg_meta_label(const stmt_t *st, int i, char *lab, size_t cap)
+{
+    int n = st->nsel > 0 ? st->nsel : st->nagg;
+    (void)n;
+    if (st->nsel > 0 && st->sel_is_agg[i])
+    {
+        int ai = st->sel_ref[i];
+        if (ai >= 0 && ai < st->nagg && st->agg_alias[ai][0] != '\0')
+        {
+            snprintf(lab, cap, "%s", st->agg_alias[ai]);
+            return;
+        }
+        if (ai >= 0 && ai < st->nagg)
+        {
+            agg_label(st, ai, lab, cap);
+            return;
+        }
+    }
+    if (st->nsel > 0 && st->sel_alias[i][0] != '\0')
+    {
+        snprintf(lab, cap, "%s", st->sel_alias[i]);
+    }
+    else if (st->nsel > 0)
+    {
+        snprintf(lab, cap, "%s", st->sel_col_name[i]);
+    }
+    else if (st->nagg > i)
+    {
+        agg_label(st, i, lab, cap);
+    }
+    else
+    {
+        snprintf(lab, cap, "?");
+    }
+}
+
+static int build_query_meta_json(const stmt_t *qst, const row_desc_t *d,
+                                 const table_schema_t *sch, int pk_col, const char *table,
+                                 char *out, size_t cap)
+{
+    sql_col_meta_t metas[STMT_MAX_COLS];
+    int n = 0;
+    if (qst->nproj > 0)
+    {
+        for (int i = 0; i < qst->nproj && i < STMT_MAX_COLS; i++)
+        {
+            int ci = (d != NULL) ? row_desc_col_index(d, qst->proj_name[i]) : -1;
+            const char *label = (qst->proj_alias[i][0] != '\0') ? qst->proj_alias[i]
+                                                                : qst->proj_name[i];
+            col_meta_from_desc(&metas[n], label, qst->proj_name[i], table, d, ci, sch, pk_col);
+            metas[n].pk = (ci >= 0 && pk_col >= 0 && ci == pk_col) ? 1 : 0;
+            n++;
+        }
+    }
+    else if (d != NULL)
+    {
+        for (int i = 0; i < d->ncols && i < STMT_MAX_COLS; i++)
+        {
+            col_meta_from_desc(&metas[n], d->cols[i].name, d->cols[i].name, table, d, i,
+                               sch, pk_col);
+            n++;
+        }
+    }
+    return col_meta_to_json(metas, n, out, cap);
+}
+
+static int build_agg_meta_json(const stmt_t *st, const row_desc_t *d,
+                               const table_schema_t *sch, int pk_col, const char *table,
+                               char *out, size_t cap)
+{
+    sql_col_meta_t metas[STMT_MAX_COLS];
+    int n = st->nsel > 0 ? st->nsel : st->nagg;
+    if (n > STMT_MAX_COLS) n = STMT_MAX_COLS;
+    for (int i = 0; i < n; i++)
+    {
+        char lab[96];
+        agg_meta_label(st, i, lab, sizeof(lab));
+        int is_agg = (st->nsel > 0) ? st->sel_is_agg[i] : 1;
+        if (!is_agg)
+        {
+            int ci = (d != NULL) ? st->sel_ref[i] : -1;
+            const char *org = (st->nsel > 0 && st->sel_col_name[i][0] != '\0')
+                                  ? st->sel_col_name[i] : lab;
+            col_meta_from_desc(&metas[i], lab, org, table, d, ci, sch, pk_col);
+        }
+        else
+        {
+            int ai = (st->nsel > 0) ? st->sel_ref[i] : i;
+            if (ai < 0 || ai >= st->nagg)
+            {
+                col_meta_from_desc(&metas[i], lab, lab, table, d, -1, sch, pk_col);
+                continue;
+            }
+            int af = st->agg_func[ai];
+            const char *arg = st->agg_col_name[ai];
+            int ci = (d != NULL && arg[0] != '\0') ? row_desc_col_index(d, arg) : -1;
+            col_meta_from_desc(&metas[i], lab, lab, table, d, ci, sch, pk_col);
+            metas[i].pk = 0;
+            metas[i].autoinc = 0;
+            if (af == AGG_COUNT)
+            {
+                snprintf(metas[i].type, sizeof(metas[i].type), "int");
+                metas[i].length = 20;
+                metas[i].decimals = 0;
+                metas[i].nullable = 0;
+            }
+            else if (af == AGG_SUM || af == AGG_AVG)
+            {
+                snprintf(metas[i].type, sizeof(metas[i].type), "decimal");
+                metas[i].length = 20;
+                metas[i].decimals = 2;
+                metas[i].nullable = 1;
+            }
+            else
+            {
+                metas[i].nullable = 1;
+            }
+        }
+    }
+    return col_meta_to_json(metas, n, out, cap);
 }
 
 static char *json_err(const char *msg)
@@ -2489,14 +2880,14 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
             int n = dir_list_dbs(server->db_path, names, 128);
             if (n < 0)
             {
-                free(r.buf);
+                rows_free(&r);
                 return json_err("数据目录不可读，请检查启动路径");
             }
             for (int i = 0; i < n; i++)
             {
                 if (rows_push(&r, names[i]) != 0)
                 {
-                    free(r.buf);
+                    rows_free(&r);
                     return json_err("内存不足");
                 }
             }
@@ -2511,12 +2902,12 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
             }
             if (rows_push(&r, dbname) != 0)
             {
-                free(r.buf);
+                rows_free(&r);
                 return json_err("内存不足");
             }
         }
         char *out = json_ok_cols(&r, NULL, "[\"Database\"]");
-        free(r.buf);
+        rows_free(&r);
         return (out != NULL) ? out : json_err("内存不足");
     }
 
@@ -2531,19 +2922,26 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
         for (int i = 0; i < st.nconst; i++)
         {
             char cell[768];
-            csv_escape(st.const_vals[i], cell, sizeof(cell));
+            if (st.const_nulls & (1u << i))
+            {
+                cell[0] = '\0';
+            }
+            else
+            {
+                csv_escape(st.const_vals[i], cell, sizeof(cell));
+            }
             int w = snprintf(line + pos, sizeof(line) - pos, "%s%s",
                              i > 0 ? "," : "", cell);
             if (w < 0 || (size_t)w >= sizeof(line) - pos)
             {
-                free(r.buf);
+                rows_free(&r);
                 return json_err("内存不足");
             }
             pos += (size_t)w;
         }
-        if (rows_push(&r, line) != 0)
+        if (rows_push_mask(&r, line, (uint64_t)st.const_nulls) != 0)
         {
-            free(r.buf);
+            rows_free(&r);
             return json_err("内存不足");
         }
         char cols[1024];
@@ -2557,14 +2955,46 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
                              i > 0 ? "," : "", st.const_names[i]);
             if (w < 0 || (size_t)w >= sizeof(cols) - cpos)
             {
-                free(r.buf);
+                rows_free(&r);
                 return json_err("内存不足");
             }
             cpos += (size_t)w;
         }
         snprintf(cols + cpos, sizeof(cols) - cpos, "]");
-        char *out = json_ok_cols(&r, NULL, cols);
-        free(r.buf);
+        sql_col_meta_t cmeta[STMT_MAX_COLS];
+        memset(cmeta, 0, sizeof(cmeta));
+        int cn = st.nconst < STMT_MAX_COLS ? st.nconst : STMT_MAX_COLS;
+        for (int i = 0; i < cn; i++)
+        {
+            snprintf(cmeta[i].name, sizeof(cmeta[i].name), "%s", st.const_names[i]);
+            snprintf(cmeta[i].org_name, sizeof(cmeta[i].org_name), "%s", st.const_names[i]);
+            snprintf(cmeta[i].type, sizeof(cmeta[i].type), "varchar");
+            cmeta[i].nullable = (st.const_nulls & (1u << i)) ? 1 : 0;
+            cmeta[i].length = 255;
+            const char *v = st.const_vals[i];
+            int isint = (*v != '\0');
+            for (const char *q = v; *q != '\0'; q++)
+            {
+                if (!((*q >= '0' && *q <= '9') || *q == '-' || *q == '+'))
+                {
+                    isint = 0;
+                    break;
+                }
+            }
+            if (isint && v[0] != '\0')
+            {
+                snprintf(cmeta[i].type, sizeof(cmeta[i].type), "int");
+                cmeta[i].length = 20;
+            }
+        }
+        char meta[4096];
+        if (col_meta_to_json(cmeta, cn, meta, sizeof(meta)) != 0)
+        {
+            rows_free(&r);
+            return json_err("内存不足");
+        }
+        char *out = json_ok_cols_meta(&r, NULL, cols, meta);
+        rows_free(&r);
         return (out != NULL) ? out : json_err("内存不足");
     }
 
@@ -2711,8 +3141,12 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
         pager_t *gpg = pager_open_txn(db_path, 0, txn);
         int gen_table = 0;
         int have_desc = 0;
+        int have_sch = 0;
+        int pk_col = -1;
         row_desc_t q_desc;
         memset(&q_desc, 0, sizeof(q_desc));
+        table_schema_t gsch;
+        memset(&gsch, 0, sizeof(gsch));
         char gen_cols[768];
         gen_cols[0] = '\0';
         if (gpg != NULL)
@@ -2727,6 +3161,11 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
                 if (gtbl.hdr.version == DB_TABLE_VERSION_SCHEMA)
                 {
                     gen_table = 1;
+                    if (schema_load(gpg, gtbl.hdr.meta_page, &gsch) == 0)
+                    {
+                        have_sch = 1;
+                        pk_col = schema_pk_col(&gsch);
+                    }
                     size_t gpos = 0;
                     int gn = snprintf(gen_cols, sizeof(gen_cols), "[");
                     gpos += (size_t)gn;
@@ -2749,6 +3188,10 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
             }
             gpg->close(gpg);
         }
+        if (!have_sch && have_desc && !q_desc.is_schema)
+        {
+            pk_col = row_desc_pk_col(&q_desc);
+        }
         stmt_t qst = st;
         if (have_desc)
         {
@@ -2766,11 +3209,11 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
             memset(&pr, 0, sizeof(pr));
             if (explain_build(&qst, have_desc ? &q_desc : NULL, &pr) != 0)
             {
-                free(pr.buf);
+                rows_free(&pr);
                 return json_err("内存不足");
             }
             char *out = json_ok_cols(&pr, NULL, "[\"QUERY PLAN\"]");
-            free(pr.buf);
+            rows_free(&pr);
             return (out != NULL) ? out : json_err("内存不足");
         }
 
@@ -2779,26 +3222,36 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
         {
             rows_t ar;
             memset(&ar, 0, sizeof(ar));
-            int arc = exec_aggregate_cb(db_path, txn, &qst, t0, agg_csv_push, &ar);
+            agg_rows_ctx_t actx;
+            actx.rows = &ar;
+            int arc = exec_aggregate_cb_mask(db_path, txn, &qst, t0, agg_csv_mask_push, &actx);
             clock_gettime(CLOCK_MONOTONIC, &t1);
             ms = (t1.tv_sec - t0.tv_sec) * 1000.0 +
                  (t1.tv_nsec - t0.tv_nsec) / 1e6;
             if (arc != 0)
             {
-                free(ar.buf);
+                rows_free(&ar);
                 return json_db_err("聚合查询失败（表不存在 / 索引损坏 / IO 错误）");
             }
             char cols[1024];
             if (agg_columns_json(&qst, cols, sizeof(cols)) != 0)
             {
-                free(ar.buf);
+                rows_free(&ar);
+                return json_err("内存不足");
+            }
+            char meta[8192];
+            if (build_agg_meta_json(&qst, have_desc ? &q_desc : NULL,
+                                    have_sch ? &gsch : NULL, pk_col, gname,
+                                    meta, sizeof(meta)) != 0)
+            {
+                rows_free(&ar);
                 return json_err("内存不足");
             }
             char extra[80];
             snprintf(extra, sizeof(extra), "%s查询用时 %.3f ms",
                      qst.has_group ? "分组聚合" : "聚合", ms);
-            char *out = json_ok_cols(&ar, extra, cols);
-            free(ar.buf);
+            char *out = json_ok_cols_meta(&ar, extra, cols, meta);
+            rows_free(&ar);
             return (out != NULL) ? out : json_err("内存不足");
         }
 
@@ -2827,16 +3280,27 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
         char extra[64];
         snprintf(extra, sizeof(extra), "查询用时 %.3f ms", ms);
         char cols[768];
+        char meta[8192];
         const char *cols_json = NULL;
-        if (qst.nproj > 0)
+        const char *meta_json = NULL;
+        if (have_desc)
         {
             size_t pos = 0;
+            int nout = qst.nproj > 0 ? qst.nproj : q_desc.ncols;
             int n = snprintf(cols, sizeof(cols), "[");
             pos += (size_t)n;
-            for (int i = 0; i < qst.nproj; i++)
+            for (int i = 0; i < nout; i++)
             {
-                const char *col_label = (qst.proj_alias[i][0] != '\0') ? qst.proj_alias[i]
-                                                                    : qst.proj_name[i];
+                const char *col_label;
+                if (qst.nproj > 0)
+                {
+                    col_label = (qst.proj_alias[i][0] != '\0') ? qst.proj_alias[i]
+                                                               : qst.proj_name[i];
+                }
+                else
+                {
+                    col_label = q_desc.cols[i].name;
+                }
                 n = snprintf(cols + pos, sizeof(cols) - pos, "%s\"%s\"",
                              i > 0 ? "," : "", col_label);
                 if (n < 0 || (size_t)n >= sizeof(cols) - pos)
@@ -2848,12 +3312,17 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
             }
             snprintf(cols + pos, sizeof(cols) - pos, "]");
             cols_json = cols;
+            if (build_query_meta_json(&qst, &q_desc, have_sch ? &gsch : NULL, pk_col,
+                                      gname, meta, sizeof(meta)) == 0)
+            {
+                meta_json = meta;
+            }
         }
         else if (gen_table && gen_cols[0] == '[')
         {
             cols_json = gen_cols;
         }
-        char *out = json_ok_cols(&sc.rows, extra, cols_json);
+        char *out = json_ok_cols_meta(&sc.rows, extra, cols_json, meta_json);
         sql_collect_free(&sc);
         return (out != NULL) ? out : json_err("内存不足");
     }
@@ -2892,7 +3361,7 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
             memset(&r, 0, sizeof(r));
             char extra[96];
             snprintf(extra, sizeof(extra), "已更新 %d 行", wo.affected);
-            return json_ok(&r, extra);
+            return json_ok_dml(&r, extra, wo.affected, 0, 0);
         }
         int rc = exec_update(db_path, txn, &st);
         if (rc == 1)
@@ -2913,7 +3382,7 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
         }
         rows_t r;
         memset(&r, 0, sizeof(r));
-        return json_ok(&r, "已更新 1 行");
+        return json_ok_dml(&r, "已更新 1 行", 1, 0, 0);
     }
     if (st.type == STMT_DELETE)
     {
@@ -2949,7 +3418,7 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
             memset(&r, 0, sizeof(r));
             char extra[96];
             snprintf(extra, sizeof(extra), "已删除 %d 行", wo.affected);
-            return json_ok(&r, extra);
+            return json_ok_dml(&r, extra, wo.affected, 0, 0);
         }
         int rc = exec_delete(db_path, txn, &st);
         if (rc == 1)
@@ -2970,7 +3439,7 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
         }
         rows_t r;
         memset(&r, 0, sizeof(r));
-        return json_ok(&r, "已删除 1 行");
+        return json_ok_dml(&r, "已删除 1 行", 1, 0, 0);
     }
     if (st.type == STMT_INSERT)
     {
@@ -3035,6 +3504,8 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
                 }
                 int total = 0;
                 int last_reused = 0;
+                int ins_pk = schema_pk_col(&isch);
+                long long first_id = 0;
                 char errmsg[256];
                 errmsg[0] = '\0';
                 for (int r = 0; r < nrows; r++)
@@ -3108,6 +3579,14 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
                         return json_db_err("插入失败");
                     }
                     last_reused = go.reused;
+                    if (ins_pk >= 0 && ins_pk < GEN_MAX_COLS && vals[ins_pk] != NULL)
+                    {
+                        long long idv = strtoll(vals[ins_pk], NULL, 10);
+                        if (first_id == 0)
+                        {
+                            first_id = idv;
+                        }
+                    }
                     total++;
                 }
                 ipg->close(ipg);
@@ -3127,7 +3606,7 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
                 {
                     snprintf(extra, sizeof(extra), "已插入 %d 行", total);
                 }
-                return json_ok(&r, extra);
+                return json_ok_dml(&r, extra, total, ins_pk >= 0, first_id);
             }
             ipg->close(ipg);
             /* 旧式学生表：还原成 11 列 CSV 走原有固定布局校验与索引插入 */
@@ -3240,7 +3719,7 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
             {
                 snprintf(extra, sizeof(extra), "已插入 %d 行", total);
             }
-            return json_ok(&r, extra);
+            return json_ok_dml(&r, extra, total, 1, (long long)last_id);
         }
         exec_insert_out_t o;
         memset(&o, 0, sizeof(o));
@@ -3272,7 +3751,7 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
         {
             snprintf(extra, sizeof(extra), "已插入 ID=%lld（追加）", (long long)use->qid);
         }
-        return json_ok(&r, extra);
+        return json_ok_dml(&r, extra, 1, 1, (long long)use->qid);
     }    if (st.type == STMT_SHOW_DATABASES || st.type == STMT_SHOW_TABLES)
     {
         char dbname[256];
@@ -3297,7 +3776,7 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
         {
             if (rows_push(&r, dbname) != 0)
             {
-                free(r.buf);
+                rows_free(&r);
                 return json_err("内存不足");
             }
             snprintf(cols, sizeof(cols), "[\"Database\"]");
@@ -3308,7 +3787,7 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
             pager_t *pg = pager_open(db_path, 0);
             if (pg == NULL)
             {
-                free(r.buf);
+                rows_free(&r);
                 return json_err("打开数据文件失败");
             }
             db_lib_t lib;
@@ -3322,26 +3801,26 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
             pg->close(pg);
             if (lrc != 0)
             {
-                free(r.buf);
+                rows_free(&r);
                 return json_err("库头损坏或不是 v4 数据文件（v3 旧库请重新 import）");
             }
             if (n < 0)
             {
-                free(r.buf);
+                rows_free(&r);
                 return json_err("表目录损坏");
             }
             for (int i = 0; i < n; i++)
             {
                 if (rows_push(&r, names[i]) != 0)
                 {
-                    free(r.buf);
+                    rows_free(&r);
                     return json_err("内存不足");
                 }
             }
             snprintf(cols, sizeof(cols), "[\"Tables_in_%s\"]", dbname);
         }
         char *out = json_ok_cols(&r, NULL, cols);
-        free(r.buf);
+        rows_free(&r);
         return (out != NULL) ? out : json_err("内存不足");
     }
     if (st.type == STMT_SHOW_LOCKS)
@@ -3360,13 +3839,13 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
         memset(&r, 0, sizeof(r));
         if (rows_push(&r, rowbuf) != 0)
         {
-            free(r.buf);
+            rows_free(&r);
             return json_err("内存不足");
         }
         char *out = json_ok_cols(&r, NULL,
                                  "[\"held\",\"waiting\",\"waits\",\"timeouts\",\"deadlocks\","
                                  "\"victim_aborts\",\"nowait_denied\",\"wait_ms\"]");
-        free(r.buf);
+        rows_free(&r);
         return (out != NULL) ? out : json_err("内存不足");
     }
     if (st.type == STMT_CREATE_TABLE)
@@ -3580,7 +4059,7 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
                 }
                 if (rows_push(&r, line) != 0)
                 {
-                    free(r.buf);
+                    rows_free(&r);
                     return json_err("内存不足");
                 }
             }
@@ -3588,7 +4067,7 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
             snprintf(extra, sizeof(extra), "表 %s：%llu 行（含墓碑）", st.table,
                      (unsigned long long)tbl.hdr.row_count);
             char *out = json_ok_cols(&r, extra, "[\"Column\",\"Type\",\"Null\"]");
-            free(r.buf);
+            rows_free(&r);
             return (out != NULL) ? out : json_err("内存不足");
         }
         static const char *const COLS_DDL[11] = {
@@ -3605,7 +4084,7 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
             snprintf(line, sizeof(line), "%s,%s", COLS_DDL[i], TYPES_DDL[i]);
             if (rows_push(&r, line) != 0)
             {
-                free(r.buf);
+                rows_free(&r);
                 return json_err("内存不足");
             }
         }
@@ -3613,7 +4092,7 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
         snprintf(extra, sizeof(extra), "表 %s：%llu 行（含墓碑）", st.table,
                  (unsigned long long)tbl.hdr.row_count);
         char *out = json_ok_cols(&r, extra, "[\"Column\",\"Type\"]");
-        free(r.buf);
+        rows_free(&r);
         return (out != NULL) ? out : json_err("内存不足");
     }
     return json_err("未知语句类型");
@@ -4841,6 +5320,252 @@ static char *server_exec_graphql(server_t *server, const char *query,
         (void)sess->txn->rollback(sess->txn);
         sess->txn = NULL;
     }
+    engine_gate_leave();
+    pthread_mutex_unlock(&sess->mu);
+    return resp;
+}
+
+static char *describe_resp(const char *cols_json, const char *meta_json)
+{
+    rows_t r;
+    memset(&r, 0, sizeof(r));
+    char *out = json_ok_cols_meta(&r, NULL, cols_json, meta_json);
+    return (out != NULL) ? out : json_err("内存不足");
+}
+
+static char *simple_cols_meta(int n, const char *const *names, const char *type,
+                              char *cols, size_t colcap, char *meta, size_t metacap)
+{
+    sql_col_meta_t metas[STMT_MAX_COLS];
+    memset(metas, 0, sizeof(metas));
+    if (n > STMT_MAX_COLS) n = STMT_MAX_COLS;
+    size_t pos = 0;
+    int w = snprintf(cols, colcap, "[");
+    if (w < 0 || (size_t)w >= colcap) return NULL;
+    pos += (size_t)w;
+    for (int i = 0; i < n; i++)
+    {
+        w = snprintf(cols + pos, colcap - pos, "%s\"%s\"", i > 0 ? "," : "", names[i]);
+        if (w < 0 || (size_t)w >= colcap - pos) return NULL;
+        pos += (size_t)w;
+        snprintf(metas[i].name, sizeof(metas[i].name), "%s", names[i]);
+        snprintf(metas[i].org_name, sizeof(metas[i].org_name), "%s", names[i]);
+        snprintf(metas[i].type, sizeof(metas[i].type), "%s", type != NULL ? type : "varchar");
+        metas[i].nullable = 1;
+        metas[i].length = 255;
+    }
+    w = snprintf(cols + pos, colcap - pos, "]");
+    if (w < 0 || (size_t)w >= colcap) return NULL;
+    if (col_meta_to_json(metas, n, meta, metacap) != 0) return NULL;
+    return "ok";
+}
+
+static char *server_describe_locked(server_t *server, const char *sql, session_slot_t *sess)
+{
+    stmt_t st;
+    memset(&st, 0, sizeof(st));
+    if (sql_parse(sql, &st) != 0)
+    {
+        const char *pe = sql_last_error();
+        return json_err((pe != NULL && pe[0] != '\0') ? pe : "SQL 解析失败");
+    }
+    if (st.type == STMT_QUERY)
+    {
+        if (st.is_const_select)
+        {
+            const char *names[STMT_MAX_COLS];
+            for (int i = 0; i < st.nconst; i++) names[i] = st.const_names[i];
+            char cols[1024], meta[4096];
+            if (simple_cols_meta(st.nconst, names, "varchar", cols, sizeof(cols),
+                                 meta, sizeof(meta)) == NULL)
+            {
+                return json_err("内存不足");
+            }
+            return describe_resp(cols, meta);
+        }
+        char db_path[1024];
+        char derr[256];
+        if (resolve_session_db(server, sess, db_path, sizeof(db_path), derr, sizeof(derr)) != 0)
+        {
+            return json_err(derr);
+        }
+        const char *gname = (st.table[0] != '\0') ? st.table : "students";
+        pager_t *gpg = pager_open(db_path, 0);
+        if (gpg == NULL) return json_err("打开数据文件失败");
+        int have_desc = 0;
+        int have_sch = 0;
+        int pk_col = -1;
+        row_desc_t q_desc;
+        table_schema_t gsch;
+        memset(&q_desc, 0, sizeof(q_desc));
+        memset(&gsch, 0, sizeof(gsch));
+        db_lib_t glib;
+        db_table_t gtbl;
+        if (db_lib_load(gpg, &glib) == 0 &&
+            db_table_lookup(gpg, &glib, gname, &gtbl) == 0 &&
+            row_desc_load(gpg, &gtbl.hdr, &q_desc) == 0)
+        {
+            have_desc = 1;
+            if (gtbl.hdr.version == DB_TABLE_VERSION_SCHEMA &&
+                schema_load(gpg, gtbl.hdr.meta_page, &gsch) == 0)
+            {
+                have_sch = 1;
+                pk_col = schema_pk_col(&gsch);
+            }
+        }
+        gpg->close(gpg);
+        if (!have_desc)
+        {
+            return json_err("表不存在");
+        }
+        stmt_t qst = st;
+        char rerr[256];
+        if (stmt_resolve(&qst, &q_desc, rerr, sizeof(rerr)) != 0)
+        {
+            return json_err(rerr);
+        }
+        char cols[1024], meta[8192];
+        if (qst.explain)
+        {
+            const char *names[1] = {"QUERY PLAN"};
+            if (simple_cols_meta(1, names, "varchar", cols, sizeof(cols),
+                                 meta, sizeof(meta)) == NULL)
+            {
+                return json_err("内存不足");
+            }
+            return describe_resp(cols, meta);
+        }
+        if (qst.is_aggregate)
+        {
+            if (agg_columns_json(&qst, cols, sizeof(cols)) != 0 ||
+                build_agg_meta_json(&qst, &q_desc, have_sch ? &gsch : NULL, pk_col, gname,
+                                    meta, sizeof(meta)) != 0)
+            {
+                return json_err("内存不足");
+            }
+            return describe_resp(cols, meta);
+        }
+        size_t pos = 0;
+        int nout = qst.nproj > 0 ? qst.nproj : q_desc.ncols;
+        int w = snprintf(cols, sizeof(cols), "[");
+        if (w < 0 || (size_t)w >= sizeof(cols)) return json_err("内存不足");
+        pos += (size_t)w;
+        for (int i = 0; i < nout; i++)
+        {
+            const char *lab;
+            if (qst.nproj > 0)
+            {
+                lab = (qst.proj_alias[i][0] != '\0') ? qst.proj_alias[i] : qst.proj_name[i];
+            }
+            else
+            {
+                lab = q_desc.cols[i].name;
+            }
+            w = snprintf(cols + pos, sizeof(cols) - pos, "%s\"%s\"", i > 0 ? "," : "", lab);
+            if (w < 0 || (size_t)w >= sizeof(cols) - pos) return json_err("内存不足");
+            pos += (size_t)w;
+        }
+        w = snprintf(cols + pos, sizeof(cols) - pos, "]");
+        if (w < 0 || (size_t)w >= sizeof(cols)) return json_err("内存不足");
+        if (build_query_meta_json(&qst, &q_desc, have_sch ? &gsch : NULL, pk_col, gname,
+                                  meta, sizeof(meta)) != 0)
+        {
+            return json_err("内存不足");
+        }
+        return describe_resp(cols, meta);
+    }
+    if (st.type == STMT_SHOW_DATABASES)
+    {
+        const char *names[1] = {"Database"};
+        char cols[128], meta[512];
+        if (simple_cols_meta(1, names, "varchar", cols, sizeof(cols), meta, sizeof(meta)) == NULL)
+            return json_err("内存不足");
+        return describe_resp(cols, meta);
+    }
+    if (st.type == STMT_SHOW_TABLES)
+    {
+        char dbname[256];
+        if (server->is_dir)
+        {
+            snprintf(dbname, sizeof(dbname), "%s",
+                     (sess != NULL && sess->db_name[0] != '\0') ? sess->db_name : "csdb");
+        }
+        else
+        {
+            db_name_from_path(server->db_path, dbname, sizeof(dbname));
+        }
+        if (dbname[0] == '\0') snprintf(dbname, sizeof(dbname), "csdb");
+        char cname[320];
+        snprintf(cname, sizeof(cname), "Tables_in_%s", dbname);
+        const char *names[1] = {cname};
+        char cols[512], meta[512];
+        if (simple_cols_meta(1, names, "varchar", cols, sizeof(cols), meta, sizeof(meta)) == NULL)
+            return json_err("内存不足");
+        return describe_resp(cols, meta);
+    }
+    if (st.type == STMT_SHOW_LOCKS)
+    {
+        static const char *names[8] = {
+            "held", "waiting", "waits", "timeouts", "deadlocks",
+            "victim_aborts", "nowait_denied", "wait_ms"};
+        char cols[512], meta[2048];
+        if (simple_cols_meta(8, names, "int", cols, sizeof(cols), meta, sizeof(meta)) == NULL)
+            return json_err("内存不足");
+        return describe_resp(cols, meta);
+    }
+    if (st.type == STMT_DESCRIBE)
+    {
+        int schema_tbl = 0;
+        char db_path[1024];
+        char derr[256];
+        if (resolve_session_db(server, sess, db_path, sizeof(db_path), derr, sizeof(derr)) == 0)
+        {
+            pager_t *pg = pager_open(db_path, 0);
+            if (pg != NULL)
+            {
+                db_lib_t lib;
+                db_table_t tbl;
+                if (db_lib_load(pg, &lib) == 0 &&
+                    db_table_lookup(pg, &lib, st.table, &tbl) == 0 &&
+                    tbl.hdr.version == DB_TABLE_VERSION_SCHEMA)
+                {
+                    schema_tbl = 1;
+                }
+                pg->close(pg);
+            }
+        }
+        if (schema_tbl)
+        {
+            static const char *names[3] = {"Column", "Type", "Null"};
+            char cols[512], meta[1024];
+            if (simple_cols_meta(3, names, "varchar", cols, sizeof(cols), meta, sizeof(meta)) == NULL)
+                return json_err("内存不足");
+            return describe_resp(cols, meta);
+        }
+        static const char *names[2] = {"Column", "Type"};
+        char cols[512], meta[1024];
+        if (simple_cols_meta(2, names, "varchar", cols, sizeof(cols), meta, sizeof(meta)) == NULL)
+            return json_err("内存不足");
+        return describe_resp(cols, meta);
+    }
+    /* 其他语句（DML/DDL/事务控制）：预处理时无结果列 */
+    return describe_resp("[]", "[]");
+}
+
+char *sql_describe_ex(const char *db_path, int is_dir, const char *sql, const char *session_id)
+{
+    server_t server;
+    memset(&server, 0, sizeof(server));
+    server.db_path = db_path;
+    server.is_dir = is_dir;
+    session_slot_t *sess = session_get(session_id);
+    if (sess == NULL)
+    {
+        return json_err("会话数已达上限，请复用已有会话或重启服务");
+    }
+    pthread_mutex_lock(&sess->mu);
+    engine_gate_enter();
+    char *resp = server_describe_locked(&server, sql, sess);
     engine_gate_leave();
     pthread_mutex_unlock(&sess->mu);
     return resp;

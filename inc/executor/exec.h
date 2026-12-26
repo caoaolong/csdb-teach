@@ -57,12 +57,16 @@ typedef struct
 
 int exec_insert(const char *db_path, txn_t *txn, const stmt_t *st, exec_insert_out_t *out);
 
-/* 聚合结果行回调：csv 为一行已格式化的 CSV（分组列 + 聚合列） */
+/* 聚合结果行回调：csv 为一行已格式化的 CSV（分组列 + 聚合列），
+ * nullmask 的 bit i 表示第 i 个输出列为 NULL */
 typedef int (*exec_csv_row_cb)(const char *csv, void *ctx);
+typedef int (*exec_csv_row_mask_cb)(const char *csv, uint64_t nullmask, void *ctx);
 
 /* 聚合 / GROUP BY：无分组时输出单行（HAVING 不满足则 0 行），
  * 有 GROUP BY 时每组一行；空集 COUNT=0、其余为空字段。 */
 int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0,
                       exec_csv_row_cb cb, void *ctx);
+int exec_aggregate_cb_mask(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0,
+                           exec_csv_row_mask_cb cb, void *ctx);
 
 #endif

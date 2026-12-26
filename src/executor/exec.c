@@ -1121,19 +1121,34 @@ static void group_key_cell(const row_desc_t *d, const unsigned char *r, int col,
 
 /* 按 SELECT 项顺序拼一行：分组列取键值，其余取聚合结果 */
 static int agg_format_row(const stmt_t *st, const agg_ctx_t *c, const row_desc_t *d,
-                          const unsigned char *key_row, char *out, size_t cap)
+                          const unsigned char *key_row, char *out, size_t cap,
+                          uint64_t *nullmask_out)
 {
     size_t pos = 0;
+    uint64_t nullmask = 0;
     int nitems = st->nsel > 0 ? st->nsel : st->nagg;
     for (int i = 0; i < nitems; i++)
     {
         char cell[2200];
         cell[0] = '\0';
+        int isnull = 0;
         if (st->nsel > 0 && !st->sel_is_agg[i])
         {
-            if (key_row != NULL && d != NULL)
+            int col = st->sel_ref[i];
+            if (key_row != NULL && d != NULL && col >= 0 && col < d->ncols)
             {
-                group_key_cell(d, key_row, st->sel_ref[i], cell, sizeof(cell));
+                if (row_view_is_null(d, key_row, col))
+                {
+                    isnull = 1;
+                }
+                else
+                {
+                    group_key_cell(d, key_row, col, cell, sizeof(cell));
+                }
+            }
+            else
+            {
+                isnull = 1;
             }
         }
         else
@@ -1141,8 +1156,21 @@ static int agg_format_row(const stmt_t *st, const agg_ctx_t *c, const row_desc_t
             int mi = (st->nsel > 0) ? st->sel_ref[i] : i;
             if (mi >= 0 && mi < c->n)
             {
-                agg_finalize_cell(&c->a[mi], cell, sizeof(cell));
+                const agg_acc_t *a = &c->a[mi];
+                agg_finalize_cell(a, cell, sizeof(cell));
+                if (a->func != AGG_COUNT && a->n == 0)
+                {
+                    isnull = 1;
+                }
             }
+            else
+            {
+                isnull = 1;
+            }
+        }
+        if (isnull)
+        {
+            nullmask |= (uint64_t)1u << i;
         }
         int n = snprintf(out + pos, cap - pos, "%s%s", i > 0 ? "," : "", cell);
         if (n < 0 || (size_t)n >= cap - pos)
@@ -1150,6 +1178,10 @@ static int agg_format_row(const stmt_t *st, const agg_ctx_t *c, const row_desc_t
             return -2;
         }
         pos += (size_t)n;
+    }
+    if (nullmask_out != NULL)
+    {
+        *nullmask_out = nullmask;
     }
     return 0;
 }
@@ -1221,6 +1253,7 @@ typedef struct
 typedef struct
 {
     char csv[4096];
+    uint64_t nullmask;
     group_sort_key_t keys[STMT_MAX_ORDER];
 } group_rec_t;
 
@@ -1250,8 +1283,8 @@ static int cmp_group_rec(const void *pa, const void *pb)
     return 0;
 }
 
-int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0,
-                      exec_csv_row_cb cb, void *ctx)
+int exec_aggregate_cb_mask(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0,
+                           exec_csv_row_mask_cb cb, void *ctx)
 {
     if (st == NULL || (!st->is_aggregate && !st->has_group))
     {
@@ -1346,7 +1379,8 @@ int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct 
             {
                 group_rec_t *r = &groups[ngroups];
                 memset(r, 0, sizeof(*r));
-                if (agg_format_row(sst, &c, &desc, VEC_ROW(vec, i), r->csv, sizeof(r->csv)) != 0)
+                if (agg_format_row(sst, &c, &desc, VEC_ROW(vec, i), r->csv, sizeof(r->csv),
+                                   &r->nullmask) != 0)
                 {
                     free(groups);
                     free(vec.v);
@@ -1415,7 +1449,7 @@ int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct 
             {
                 break;
             }
-            if (cb != NULL && cb(groups[i].csv, ctx) != 0)
+            if (cb != NULL && cb(groups[i].csv, groups[i].nullmask, ctx) != 0)
             {
                 free(groups);
                 free(vec.v);
@@ -1437,11 +1471,12 @@ int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct 
             rv.row = VEC_ROW(vec, i);
             agg_accum_row(&rv, &c);
         }
+        uint64_t nullmask = 0;
         if (agg_having_ok(&c, sst) &&
             agg_format_row(sst, &c, &desc, vec.n > 0 ? VEC_ROW(vec, 0) : NULL,
-                           line, sizeof(line)) == 0)
+                           line, sizeof(line), &nullmask) == 0)
         {
-            if (cb != NULL && cb(line, ctx) != 0)
+            if (cb != NULL && cb(line, nullmask, ctx) != 0)
             {
                 free(vec.v);
                 return -2;
@@ -1452,6 +1487,28 @@ int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct 
 
     free(vec.v);
     return 0;
+}
+
+typedef struct
+{
+    exec_csv_row_cb cb;
+    void *ctx;
+} agg_legacy_ctx_t;
+
+static int agg_legacy_cb(const char *csv, uint64_t nullmask, void *ctx)
+{
+    (void)nullmask;
+    agg_legacy_ctx_t *l = (agg_legacy_ctx_t *)ctx;
+    return (l->cb != NULL) ? l->cb(csv, l->ctx) : 0;
+}
+
+int exec_aggregate_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0,
+                      exec_csv_row_cb cb, void *ctx)
+{
+    agg_legacy_ctx_t l;
+    l.cb = cb;
+    l.ctx = ctx;
+    return exec_aggregate_cb_mask(db_path, txn, st, t0, agg_legacy_cb, &l);
 }
 
 int exec_update(const char *db_path, txn_t *txn, const stmt_t *st)

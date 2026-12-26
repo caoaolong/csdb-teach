@@ -12,6 +12,9 @@ char *sql_exec_json(const char *db_path, const char *sql, const char *session_id
 /* 同 sql_exec_json，但显式指定 db_path 是否为目录多库模式（MySQL 协议前端使用）。 */
 char *sql_exec_json_ex(const char *db_path, int is_dir, const char *sql, const char *session_id);
 
+/* 仅解析/解析列元数据，不执行语句（MySQL 预处理协议 COM_STMT_PREPARE 使用）。 */
+char *sql_describe_ex(const char *db_path, int is_dir, const char *sql, const char *session_id);
+
 /* 释放 MySQL 等短连接创建的会话槽位（需先结束该会话事务）。 */
 void sql_session_release(const char *session_id);
 

@@ -170,7 +170,7 @@ curl -s -X POST http://127.0.0.1:18080/sql -H "Content-Type: application/json" -
 jdbc:mysql://127.0.0.1:18081/students?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&characterEncoding=utf8
 ```
 
-支持 `USE`、`SHOW`、DDL/DML、事务、PreparedStatement（文本协议）与常见 `DatabaseMetaData.getTables()` 探测；也支持目录多库模式。当前实现 `mysql_native_password`（不校验用户名/密码），未实现 SSL 与二进制预处理协议。
+支持 `USE`、`SHOW`、DDL/DML、事务、文本协议与二进制协议 PreparedStatement（`COM_STMT_PREPARE/EXECUTE/FETCH/CLOSE/RESET/SEND_LONG_DATA`，含服务端游标与 `useCursorFetch`）、多语句/多结果集（`allowMultiQueries`/`rewriteBatchedStatements`）、按表 schema 输出列类型/可空/主键/自增/长度/小数位与 NULL 标记、按错误类别映射 MySQL 错误码与 SQLSTATE、`insert_id`/`LAST_INSERT_ID()` 与常见 `DatabaseMetaData.getTables()` 探测；也支持目录多库模式。当前实现 `mysql_native_password`（不校验用户名/密码），未实现 SSL/TLS、压缩、`LOCAL INFILE` 与完整权限体系。
 
 ## 文件格式（v5）
 

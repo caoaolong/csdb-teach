@@ -236,6 +236,7 @@ typedef struct
     int nconst;
     char const_vals[STMT_MAX_COLS][256];
     char const_names[STMT_MAX_COLS][64];
+    uint32_t const_nulls;                  /* bit i=1 表示第 i 个常量 SELECT 项为 NULL */
 
     /* ---- 扩展 UPDATE/DELETE ---- */
     int nupd;                               /* SET 赋值项数（0=兼容旧单列路径） */
