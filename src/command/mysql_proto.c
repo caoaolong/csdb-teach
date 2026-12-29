@@ -2043,7 +2043,16 @@ static int eval_select_expr(const mconn_t *c, const char *expr, char *out, size_
     }
     if (strstr(e, "now()") != NULL || strstr(e, "current_timestamp") != NULL)
     {
-        snprintf(out, cap, "2026-12-24 00:00:00");
+        time_t t = time(NULL);
+        struct tm *tmv = localtime(&t);
+        if (tmv != NULL)
+        {
+            strftime(out, cap, "%Y-%m-%d %H:%M:%S", tmv);
+        }
+        else
+        {
+            snprintf(out, cap, "1970-01-01 00:00:00");
+        }
         return 0;
     }
     if (e[0] == '\'' && n >= 2 && e[n - 1] == '\'')
@@ -2070,7 +2079,8 @@ static int handle_select_shim(mconn_t *c, const char *sql, mres_t *res)
     }
     int has_sys = (strstr(p, "@@") != NULL) || ci_contains(p, "database()") ||
                   ci_contains(p, "version()") || ci_contains(p, "connection_id()") ||
-                  ci_contains(p, "last_insert_id()");
+                  ci_contains(p, "last_insert_id()") || ci_contains(p, "now()") ||
+                  ci_contains(p, "current_timestamp");
     if (!has_sys)
     {
         return 0;
@@ -4070,7 +4080,12 @@ static void *mysql_accept_thread(void *arg)
         pthread_mutex_unlock(&g_conn_mu);
         snprintf(c->session_id, sizeof(c->session_id), "mysql-%u", c->conn_id);
         pthread_t th;
-        if (pthread_create(&th, NULL, mysql_conn_thread, c) != 0)
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 16u * 1024u * 1024u);
+        int crc = pthread_create(&th, &attr, mysql_conn_thread, c);
+        pthread_attr_destroy(&attr);
+        if (crc != 0)
         {
             msock_close(fd);
             free(c);
@@ -4125,7 +4140,12 @@ int serve_mysql_start(const char *db_path, int port, int is_dir)
     g_msrv.port = port;
     g_msrv.listen_fd = fd;
     pthread_t th;
-    if (pthread_create(&th, NULL, mysql_accept_thread, NULL) != 0)
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 16u * 1024u * 1024u);
+    int crc = pthread_create(&th, &attr, mysql_accept_thread, NULL);
+    pthread_attr_destroy(&attr);
+    if (crc != 0)
     {
         fprintf(stderr, "MySQL 协议启动线程失败\n");
         msock_close(fd);

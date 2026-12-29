@@ -283,7 +283,7 @@ static void write_column_ddl(FILE *fp, const gcol_def_t *c)
     if (c->has_default)
     {
         fputs(" DEFAULT ", fp);
-        if ((c->type == GCOL_INT || c->type == GCOL_DECIMAL) && looks_numeric(c->dflt))
+        if ((GCOL_IS_INT(c->type) || c->type == GCOL_DECIMAL) && looks_numeric(c->dflt))
         {
             fputs(c->dflt, fp);
         }

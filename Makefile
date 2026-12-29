@@ -1,5 +1,5 @@
 CC = gcc
-CFLAGS = -g -Wall -Wextra -std=c11 -Iinc -Iinc/parser -Iinc/executor -Iinc/storage -Iinc/command -Ithird_party/mongoose
+CFLAGS = -g -Wall -Wextra -std=c11 -Iinc -Iinc/cache -Iinc/parser -Iinc/executor -Iinc/storage -Iinc/command -Ithird_party/mongoose
 BUILD_DIR = build
 TARGET = $(BUILD_DIR)/csdbm
 SRC = main.c $(wildcard src/*/*.c)
@@ -21,6 +21,8 @@ endif
 # compat 提供 MinGW 缺的 alloca.h
 CFLAGS += -pthread
 LDFLAGS += -pthread
+# stmt_t 含 JOIN/IN 后体积增大，加大主线程栈，避免解析/执行时溢出
+LDFLAGS += -Wl,--stack,16777216
 MGFLAGS = -std=gnu11 -DMG_ENABLE_POLL=0 -Ithird_party/compat
 
 all: $(TARGET)

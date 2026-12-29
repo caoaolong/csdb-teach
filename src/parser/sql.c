@@ -248,6 +248,42 @@ static void lex_next(lexer_t *lx)
         lx->text[n] = '\0';
         lx->p = p;
         lx->kind = T_IDENT;
+        while (*lx->p == '.' &&
+               (isalpha((unsigned char)lx->p[1]) || lx->p[1] == '_' ||
+                ((unsigned char)lx->p[1] >= 0x80) || lx->p[1] == '`'))
+        {
+            if (n + 1 < sizeof(lx->text))
+            {
+                lx->text[n++] = '.';
+            }
+            lx->p++;
+            if (*lx->p == '`')
+            {
+                lx->p++;
+                while (*lx->p != '\0' && *lx->p != '`')
+                {
+                    if (n + 1 < sizeof(lx->text))
+                    {
+                        lx->text[n++] = *lx->p;
+                    }
+                    lx->p++;
+                }
+                if (*lx->p == '`')
+                {
+                    lx->p++;
+                }
+            }
+            else
+            {
+                while ((isalnum((unsigned char)*lx->p) || *lx->p == '_' ||
+                        ((unsigned char)*lx->p >= 0x80)) &&
+                       n + 1 < sizeof(lx->text))
+                {
+                    lx->text[n++] = *lx->p++;
+                }
+            }
+            lx->text[n] = '\0';
+        }
         return;
     }
     if (*p == '\'' || *p == '"')
@@ -337,6 +373,24 @@ static void lex_next(lexer_t *lx)
         lx->text[n] = '\0';
         lx->p = p;
         lx->kind = T_IDENT;
+        /* alias.col / table.col：点号后仍是标识符时收成一个列引用 */
+        while (*lx->p == '.' &&
+               (isalpha((unsigned char)lx->p[1]) || lx->p[1] == '_' ||
+                ((unsigned char)lx->p[1] >= 0x80)))
+        {
+            if (n + 1 < sizeof(lx->text))
+            {
+                lx->text[n++] = *lx->p;
+            }
+            lx->p++;
+            while ((isalnum((unsigned char)*lx->p) || *lx->p == '_' ||
+                    ((unsigned char)*lx->p >= 0x80)) &&
+                   n + 1 < sizeof(lx->text))
+            {
+                lx->text[n++] = *lx->p++;
+            }
+            lx->text[n] = '\0';
+        }
         return;
     }
     /* 中文逗号/括号等：跳过 */
@@ -428,8 +482,8 @@ static int parse_num_val(lexer_t *lx, int64_t *out)
     return 0;
 }
 
-/* 可选 LIMIT 尾（无则 limit 不变） */
-static int parse_limit_tail(lexer_t *lx, int *limit)
+/* 可选 LIMIT 尾：LIMIT n / LIMIT offset,count / LIMIT n OFFSET m */
+static int parse_limit_tail(lexer_t *lx, int *limit, int *offset)
 {
     if (lx->kind != T_IDENT || !kw_is(lx->text, "limit"))
     {
@@ -442,11 +496,45 @@ static int parse_limit_tail(lexer_t *lx, int *limit)
         sql_errf("SQL 错误：LIMIT 须为非负整数\n");
         return 1;
     }
+    if (lx->kind == T_COMMA)
+    {
+        lex_next(lx);
+        int64_t cnt = 0;
+        if (parse_num_val(lx, &cnt) != 0 || cnt < 0 || cnt > INT32_MAX)
+        {
+            sql_errf("SQL 错误：LIMIT offset,count 须为非负整数\n");
+            return 1;
+        }
+        if (offset != NULL)
+        {
+            *offset = (int)v;
+        }
+        *limit = (int)cnt;
+        return 0;
+    }
     *limit = (int)v;
+    if (lx->kind == T_IDENT && kw_is(lx->text, "offset"))
+    {
+        lex_next(lx);
+        int64_t off = 0;
+        if (parse_num_val(lx, &off) != 0 || off < 0 || off > INT32_MAX)
+        {
+            sql_errf("SQL 错误：OFFSET 须为非负整数\n");
+            return 1;
+        }
+        if (offset != NULL)
+        {
+            *offset = (int)off;
+        }
+    }
     return 0;
 }
 
+static int is_now_func(const char *s);
+
 static int parse_wexpr_or(lexer_t *lx, stmt_t *out);
+
+static int parse_join_clauses(lexer_t *lx, stmt_t *out);
 
 /* MySQL 行锁尾缀：教学库当前接受语法但不额外实现行锁。
  * Quartz JDBC JobStore 的加锁查询会生成 SELECT ... FOR UPDATE。 */
@@ -573,7 +661,7 @@ static int parse_order_item(lexer_t *lx, stmt_order_t *o)
                 sql_errf("SQL 错误：ORDER BY 聚合需要列参数\n");
                 return 1;
             }
-            snprintf(o->agg_col_name, sizeof(o->agg_col_name), "%.31s", lx->text);
+            snprintf(o->agg_col_name, sizeof(o->agg_col_name), "%.63s", lx->text);
             lex_next(lx);
         }
         if (lx->kind != T_RPAREN)
@@ -592,7 +680,7 @@ static int parse_order_item(lexer_t *lx, stmt_order_t *o)
             sql_errf("SQL 错误：ORDER BY 后需要列名或聚合函数\n");
             return 1;
         }
-        snprintf(o->col_name, sizeof(o->col_name), "%.31s", lx->text);
+        snprintf(o->col_name, sizeof(o->col_name), "%.63s", lx->text);
         lex_next(lx);
     }
     o->desc = 0;
@@ -677,7 +765,7 @@ static int parse_having(lexer_t *lx, stmt_t *out)
         return 1;
     }
     lex_next(lx);
-    char colname[GEN_NAME_LEN];
+    char colname[STMT_COLREF_LEN];
     colname[0] = '\0';
     if (af == AGG_COUNT && lx->kind == T_STAR)
     {
@@ -690,7 +778,7 @@ static int parse_having(lexer_t *lx, stmt_t *out)
             sql_errf("SQL 错误：HAVING 聚合需要列参数（COUNT 可用 *）\n");
             return 1;
         }
-        snprintf(colname, sizeof(colname), "%.31s", lx->text);
+        snprintf(colname, sizeof(colname), "%.63s", lx->text);
         lex_next(lx);
     }
     if (lx->kind != T_RPAREN)
@@ -755,7 +843,7 @@ static int parse_group_having_tail(lexer_t *lx, stmt_t *out)
             sql_errf("SQL 错误：GROUP BY 后需要列名\n");
             return 1;
         }
-        snprintf(out->group_col_name, sizeof(out->group_col_name), "%.31s", lx->text);
+        snprintf(out->group_col_name, sizeof(out->group_col_name), "%.63s", lx->text);
         lex_next(lx);
         if (lx->kind == T_COMMA)
         {
@@ -777,7 +865,95 @@ static int is_select_tail_kw(const char *s)
     return kw_is(s, "from") || kw_is(s, "where") || kw_is(s, "group") ||
            kw_is(s, "order") || kw_is(s, "limit") || kw_is(s, "having") ||
            kw_is(s, "union") || kw_is(s, "for") || kw_is(s, "lock") ||
-           kw_is(s, "nowait");
+           kw_is(s, "nowait") || kw_is(s, "join") || kw_is(s, "inner") ||
+           kw_is(s, "left") || kw_is(s, "right") || kw_is(s, "cross") ||
+           kw_is(s, "outer") || kw_is(s, "on");
+}
+
+static int is_from_tail_kw(const char *s)
+{
+    return kw_is(s, "where") || kw_is(s, "group") || kw_is(s, "order") ||
+           kw_is(s, "limit") || kw_is(s, "having") || kw_is(s, "union") ||
+           kw_is(s, "for") || kw_is(s, "lock") || kw_is(s, "join") ||
+           kw_is(s, "inner") || kw_is(s, "left") || kw_is(s, "right") ||
+           kw_is(s, "cross") || kw_is(s, "outer") || kw_is(s, "on");
+}
+
+static int name_eq_ci(const char *a, const char *b)
+{
+    if (a == NULL || b == NULL)
+    {
+        return 0;
+    }
+    while (*a != '\0' && *b != '\0')
+    {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
+        {
+            return 0;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+/* 单表查询把 table.col / alias.col 收成裸列名，后续按单表 schema 解析。 */
+static void strip_one_qual(char *name, const char *table, const char *alias)
+{
+    if (name == NULL || name[0] == '\0')
+    {
+        return;
+    }
+    char *dot = strchr(name, '.');
+    if (dot == NULL || dot == name || dot[1] == '\0')
+    {
+        return;
+    }
+    *dot = '\0';
+    if (name_eq_ci(name, table) || (alias != NULL && alias[0] != '\0' && name_eq_ci(name, alias)))
+    {
+        memmove(name, dot + 1, strlen(dot + 1) + 1);
+    }
+    else
+    {
+        *dot = '.';
+    }
+}
+
+static void stmt_strip_quals(stmt_t *st)
+{
+    if (st == NULL || st->njoins > 0)
+    {
+        return;
+    }
+    const char *table = st->table;
+    const char *alias = st->table_alias;
+    for (int i = 0; i < st->nproj; i++)
+    {
+        strip_one_qual(st->proj_name[i], table, alias);
+    }
+    for (int i = 0; i < st->nsel; i++)
+    {
+        strip_one_qual(st->sel_col_name[i], table, alias);
+    }
+    for (int i = 0; i < st->nagg; i++)
+    {
+        strip_one_qual(st->agg_col_name[i], table, alias);
+    }
+    strip_one_qual(st->group_col_name, table, alias);
+    strip_one_qual(st->having.col_name, table, alias);
+    strip_one_qual(st->filter_col_name, table, alias);
+    strip_one_qual(st->pred2.col_name, table, alias);
+    for (int i = 0; i < st->norder; i++)
+    {
+        strip_one_qual(st->order[i].col_name, table, alias);
+        strip_one_qual(st->order[i].agg_col_name, table, alias);
+    }
+    for (int i = 0; i < st->nconds; i++)
+    {
+        strip_one_qual(st->conds[i].col_name, table, alias);
+        strip_one_qual(st->conds[i].rhs_name, table, alias);
+    }
 }
 
 /* 可选列别名：AS alias 或裸 alias（不吞掉 FROM/WHERE 等尾巴关键字） */
@@ -823,12 +999,12 @@ static int parse_select(sql_parser_t *parser)
         distinct = 1;
         lex_next(lx);
     }
-    char projname[STMT_MAX_COLS][GEN_NAME_LEN];
+    char projname[STMT_MAX_COLS][STMT_COLREF_LEN];
     char proj_alias[STMT_MAX_COLS][GEN_NAME_LEN];
     memset(proj_alias, 0, sizeof(proj_alias));
     int nproj = 0;
     int agg_fn[STMT_MAX_COLS];
-    char agg_argname[STMT_MAX_COLS][GEN_NAME_LEN];
+    char agg_argname[STMT_MAX_COLS][STMT_COLREF_LEN];
     char agg_alias[STMT_MAX_COLS][GEN_NAME_LEN];
     memset(agg_alias, 0, sizeof(agg_alias));
     int nagg = 0;
@@ -841,7 +1017,7 @@ static int parse_select(sql_parser_t *parser)
     char item_const_name[STMT_MAX_COLS][64];
     char item_alias[STMT_MAX_COLS][GEN_NAME_LEN];
     memset(item_alias, 0, sizeof(item_alias));
-    char item_col[STMT_MAX_COLS][GEN_NAME_LEN];
+    char item_col[STMT_MAX_COLS][STMT_COLREF_LEN];
     int nsel = 0;
     int nconst = 0;
     int list_has_agg = 0;
@@ -911,7 +1087,7 @@ static int parse_select(sql_parser_t *parser)
                         return 1;
                     }
                     lex_next(lx); /* ( */
-                    char argname[GEN_NAME_LEN];
+                    char argname[STMT_COLREF_LEN];
                     argname[0] = '\0';
                     if (af == AGG_COUNT && lx->kind == T_STAR)
                     {
@@ -925,7 +1101,7 @@ static int parse_select(sql_parser_t *parser)
                                     af == AGG_COUNT ? "COUNT" : "该聚合函数");
                             return 1;
                         }
-                        snprintf(argname, sizeof(argname), "%.31s", lx->text);
+                        snprintf(argname, sizeof(argname), "%.63s", lx->text);
                         lex_next(lx);
                     }
                     if (lx->kind != T_RPAREN)
@@ -951,10 +1127,37 @@ static int parse_select(sql_parser_t *parser)
                     }
                     list_has_agg = 1;
                 }
+                else if (is_now_func(lx->text))
+                {
+                    /* SELECT NOW() / CURRENT_TIMESTAMP：无 FROM 时作为常量项，执行时再取当前时间 */
+                    char fname[32];
+                    snprintf(fname, sizeof(fname), "%.31s", lx->text);
+                    lex_next(lx);
+                    if (lx->kind == T_LPAREN)
+                    {
+                        lex_next(lx);
+                        if (lx->kind != T_RPAREN)
+                        {
+                            sql_errf("SQL 错误：%s 的括号不完整\n", fname);
+                            return 1;
+                        }
+                        lex_next(lx);
+                    }
+                    item_agg[nsel] = 0;
+                    item_is_const[nsel] = 1;
+                    item_ref[nsel] = -1;
+                    item_col[nsel][0] = '\0';
+                    item_const_val[nsel][0] = '\0';
+                    snprintf(item_const_name[nsel], sizeof(item_const_name[nsel]), "%s", fname);
+                    parse_alias_opt(lx, item_alias[nsel], sizeof(item_alias[nsel]));
+                    nsel++;
+                    nconst++;
+                    out->const_nows |= (1u << (nconst - 1));
+                }
                 else
                 {
-                    char cname[GEN_NAME_LEN];
-                    snprintf(cname, sizeof(cname), "%.31s", lx->text);
+                    char cname[STMT_COLREF_LEN];
+                    snprintf(cname, sizeof(cname), "%.63s", lx->text);
                     int dup = 0;
                     for (int i = 0; i < nproj; i++)
                     {
@@ -1003,6 +1206,7 @@ static int parse_select(sql_parser_t *parser)
             out->is_const_select = 1;
             out->nconst = nconst;
             out->const_nulls = 0;
+            out->is_const_select = 1;
             for (int i = 0; i < nconst && i < STMT_MAX_COLS; i++)
             {
                 snprintf(out->const_vals[i], sizeof(out->const_vals[i]), "%s",
@@ -1036,7 +1240,53 @@ static int parse_select(sql_parser_t *parser)
     char tbl_name[32];
     snprintf(tbl_name, sizeof(tbl_name), "%.31s", lx->text);
     lex_next(lx);
+    char tbl_alias[32];
+    tbl_alias[0] = '\0';
+    if (lx->kind == T_IDENT && kw_is(lx->text, "as"))
+    {
+        lex_next(lx);
+        if (lx->kind != T_IDENT)
+        {
+            sql_errf("SQL 错误：AS 后需要表别名\n");
+            return 1;
+        }
+        snprintf(tbl_alias, sizeof(tbl_alias), "%.31s", lx->text);
+        lex_next(lx);
+    }
+    else if (lx->kind == T_IDENT && !is_from_tail_kw(lx->text))
+    {
+        snprintf(tbl_alias, sizeof(tbl_alias), "%.31s", lx->text);
+        lex_next(lx);
+    }
+    if (parse_join_clauses(lx, out) != 0)
+    {
+        return 1;
+    }
+    int njoins = out->njoins;
+    int join_left[STMT_MAX_JOINS];
+    char join_table[STMT_MAX_JOINS][32];
+    char join_alias[STMT_MAX_JOINS][32];
+    int join_on_root[STMT_MAX_JOINS];
+    int on_nconds = out->on_nconds;
+    int on_root = out->on_root;
+    int on_nwexpr = out->on_nwexpr;
+    stmt_cond_t *on_conds = (stmt_cond_t *)calloc(STMT_MAX_CONDS, sizeof(stmt_cond_t));
+    stmt_wexpr_t *on_wexpr = (stmt_wexpr_t *)calloc(STMT_MAX_WEXPR, sizeof(stmt_wexpr_t));
+    if (on_conds == NULL || on_wexpr == NULL)
+    {
+        free(on_conds);
+        free(on_wexpr);
+        sql_errf("SQL 错误：内存不足\n");
+        return 1;
+    }
+    memcpy(join_left, out->join_left, sizeof(join_left));
+    memcpy(join_table, out->join_table, sizeof(join_table));
+    memcpy(join_alias, out->join_alias, sizeof(join_alias));
+    memcpy(join_on_root, out->join_on_root, sizeof(join_on_root));
+    memcpy(on_conds, out->on_conds, sizeof(stmt_cond_t) * STMT_MAX_CONDS);
+    memcpy(on_wexpr, out->on_wexpr, sizeof(stmt_wexpr_t) * STMT_MAX_WEXPR);
     int limit = 0;
+    int offset = 0;
     int rc = 0;
     if (lx->kind == T_EOF || lx->kind == T_SEMI)
     {
@@ -1044,14 +1294,17 @@ static int parse_select(sql_parser_t *parser)
         goto tail;
     }
     if (lx->kind == T_IDENT && (kw_is(lx->text, "limit") || kw_is(lx->text, "order") ||
-                                kw_is(lx->text, "group") || kw_is(lx->text, "having")))
+                                kw_is(lx->text, "group") || kw_is(lx->text, "having") ||
+                                kw_is(lx->text, "for")))
     {
         rc = stmt_parse_query_all(out);
         goto tail;
     }
     if (lx->kind != T_IDENT || !kw_is(lx->text, "where"))
     {
-        sql_errf("SQL 错误：需要 WHERE id ... [LIMIT n]\n");
+        sql_errf("SQL 错误：FROM 后需要 WHERE / JOIN / ORDER BY / LIMIT\n");
+        free(on_conds);
+        free(on_wexpr);
         return 1;
     }
     lex_next(lx);
@@ -1061,11 +1314,15 @@ static int parse_select(sql_parser_t *parser)
         if (lx->kind != T_IDENT)
         {
             sql_errf("SQL 错误：WHERE 后需要列名\n");
+            free(on_conds);
+            free(on_wexpr);
             return 1;
         }
         rc = stmt_parse_query_all(out);
         if (rc != 0)
         {
+            free(on_conds);
+            free(on_wexpr);
             return rc;
         }
         out->has_where = 1;
@@ -1075,6 +1332,8 @@ static int parse_select(sql_parser_t *parser)
         int where_root = parse_wexpr_or(lx, out);
         if (where_root < 0)
         {
+            free(on_conds);
+            free(on_wexpr);
             return 1;
         }
         out->where_root = where_root;
@@ -1087,6 +1346,8 @@ static int parse_select(sql_parser_t *parser)
         int64_t v = 0;
         if (parse_num_val(lx, &v) != 0)
         {
+            free(on_conds);
+            free(on_wexpr);
             return 1;
         }
         char idbuf[32];
@@ -1100,16 +1361,22 @@ static int parse_select(sql_parser_t *parser)
         int64_t lo = 0, hi = 0;
         if (parse_num_val(lx, &lo) != 0)
         {
+            free(on_conds);
+            free(on_wexpr);
             return 1;
         }
         if (lx->kind != T_IDENT || !kw_is(lx->text, "and"))
         {
             sql_errf("SQL 错误：BETWEEN 需要 AND\n");
+            free(on_conds);
+            free(on_wexpr);
             return 1;
         }
         lex_next(lx);
         if (parse_num_val(lx, &hi) != 0)
         {
+            free(on_conds);
+            free(on_wexpr);
             return 1;
         }
         rc = stmt_parse_range(lo, 1, hi, 0, out);
@@ -1122,6 +1389,8 @@ static int parse_select(sql_parser_t *parser)
         int64_t v = 0;
         if (parse_num_val(lx, &v) != 0)
         {
+            free(on_conds);
+            free(on_wexpr);
             return 1;
         }
         int64_t lo = 0, hi = 0;
@@ -1159,14 +1428,33 @@ static int parse_select(sql_parser_t *parser)
         goto tail;
     }
     sql_errf("SQL 错误：WHERE 只支持 id = N / BETWEEN / >= / > / <= / <\n");
+    free(on_conds);
+    free(on_wexpr);
     return 1;
 
 tail:
     if (rc != 0)
     {
+        free(on_conds);
+        free(on_wexpr);
         return rc;
     }
     snprintf(out->table, sizeof(out->table), "%s", tbl_name);
+    snprintf(out->table_alias, sizeof(out->table_alias), "%s", tbl_alias);
+    out->njoins = njoins;
+    memcpy(out->join_left, join_left, sizeof(join_left));
+    memcpy(out->join_table, join_table, sizeof(join_table));
+    memcpy(out->join_alias, join_alias, sizeof(join_alias));
+    memcpy(out->join_on_root, join_on_root, sizeof(join_on_root));
+    out->on_nconds = on_nconds;
+    out->on_root = on_root;
+    out->on_nwexpr = on_nwexpr;
+    memcpy(out->on_conds, on_conds, sizeof(stmt_cond_t) * STMT_MAX_CONDS);
+    memcpy(out->on_wexpr, on_wexpr, sizeof(stmt_wexpr_t) * STMT_MAX_WEXPR);
+    free(on_conds);
+    free(on_wexpr);
+    on_conds = NULL;
+    on_wexpr = NULL;
     if (lx->kind == T_IDENT && (kw_is(lx->text, "and") || kw_is(lx->text, "or")) &&
         parse_pred2(lx, out) != 0)
     {
@@ -1248,7 +1536,7 @@ tail:
         sql_errf("SQL 错误：DISTINCT 不能与聚合/GROUP BY 一起使用（分组本身已去重）\n");
         return 1;
     }
-    if (parse_limit_tail(lx, &limit) != 0)
+    if (parse_limit_tail(lx, &limit, &offset) != 0)
     {
         return 1;
     }
@@ -1257,6 +1545,7 @@ tail:
         return 1;
     }
     out->limit = limit;
+    out->offset = offset;
     out->distinct = distinct;
     if (nproj > 0)
     {
@@ -1295,6 +1584,7 @@ tail:
             }
         }
     }
+    stmt_strip_quals(out);
     return 0;
 }
 
@@ -1308,6 +1598,8 @@ static void parse_nowait_tail(lexer_t *lx, stmt_t *out)
     }
 }
 
+static _Thread_local int g_on_parse;
+
 /* 解析一个谓词：col op value（或 col BETWEEN a AND b 展开成两个条件）
  * lx 指向列名；conn_or 是它与前一个条件的连接词。返回 0/1，新增条件数写入 *added。 */
 static int parse_one_cond(lexer_t *lx, stmt_t *out, int conn_or, int *added)
@@ -1318,9 +1610,93 @@ static int parse_one_cond(lexer_t *lx, stmt_t *out, int conn_or, int *added)
         sql_errf("SQL 错误：WHERE 后需要列名\n");
         return 1;
     }
-    char col[GEN_NAME_LEN];
-    snprintf(col, sizeof(col), "%.31s", lx->text);
+    char col[STMT_COLREF_LEN];
+    snprintf(col, sizeof(col), "%.63s", lx->text);
     lex_next(lx);
+    if (lx->kind == T_IDENT && kw_is(lx->text, "is"))
+    {
+        int not_null = 0;
+        lex_next(lx);
+        if (lx->kind == T_IDENT && kw_is(lx->text, "not"))
+        {
+            not_null = 1;
+            lex_next(lx);
+        }
+        if (lx->kind != T_IDENT || !kw_is(lx->text, "null"))
+        {
+            sql_errf("SQL 错误：IS 后需要 NULL 或 NOT NULL\n");
+            return 1;
+        }
+        lex_next(lx);
+        if (out->nconds >= STMT_MAX_CONDS)
+        {
+            sql_errf("SQL 错误：WHERE 条件过多（最多 %d 个）\n", STMT_MAX_CONDS);
+            return 1;
+        }
+        stmt_cond_t *ic = &out->conds[out->nconds];
+        memset(ic, 0, sizeof(*ic));
+        snprintf(ic->col_name, sizeof(ic->col_name), "%s", col);
+        ic->op = not_null ? FILT_IS_NOT_NULL : FILT_IS_NULL;
+        ic->col = -1;
+        ic->rhs_col = -1;
+        out->cond_or[out->nconds] = (unsigned char)(conn_or ? 1 : 0);
+        out->nconds++;
+        *added = 1;
+        return 0;
+    }
+    if (lx->kind == T_IDENT && kw_is(lx->text, "in"))
+    {
+        lex_next(lx);
+        if (lx->kind != T_LPAREN)
+        {
+            sql_errf("SQL 错误：IN 后需要 (\n");
+            return 1;
+        }
+        lex_next(lx);
+        if (out->nconds >= STMT_MAX_CONDS)
+        {
+            sql_errf("SQL 错误：WHERE 条件过多（最多 %d 个）\n", STMT_MAX_CONDS);
+            return 1;
+        }
+        stmt_cond_t *c = &out->conds[out->nconds];
+        memset(c, 0, sizeof(*c));
+        snprintf(c->col_name, sizeof(c->col_name), "%s", col);
+        c->op = FILT_IN;
+        c->col = -1;
+        c->rhs_col = -1;
+        while (lx->kind == T_NUM || lx->kind == T_STR || lx->kind == T_IDENT)
+        {
+            if (c->in_n >= STMT_MAX_IN)
+            {
+                sql_errf("SQL 错误：IN 列表最多 %d 项\n", STMT_MAX_IN);
+                return 1;
+            }
+            if (c->in_n == 0)
+            {
+                c->val_num = (lx->kind == T_NUM) ? 1 : 0;
+                snprintf(c->sval, sizeof(c->sval), "%.255s", lx->text);
+            }
+            snprintf(c->in_vals[c->in_n], sizeof(c->in_vals[c->in_n]), "%.127s", lx->text);
+            c->in_n++;
+            lex_next(lx);
+            if (lx->kind == T_COMMA)
+            {
+                lex_next(lx);
+                continue;
+            }
+            break;
+        }
+        if (c->in_n == 0 || lx->kind != T_RPAREN)
+        {
+            sql_errf("SQL 错误：IN 列表需要至少一个值并以 ) 结束\n");
+            return 1;
+        }
+        lex_next(lx);
+        out->cond_or[out->nconds] = (unsigned char)(conn_or ? 1 : 0);
+        out->nconds++;
+        *added = 1;
+        return 0;
+    }
     if (lx->kind == T_IDENT && kw_is(lx->text, "between"))
     {
         lex_next(lx);
@@ -1358,6 +1734,7 @@ static int parse_one_cond(lexer_t *lx, stmt_t *out, int conn_or, int *added)
         c->val_num = 1;
         snprintf(c->sval, sizeof(c->sval), "%s", lo);
         c->col = -1;
+        c->rhs_col = -1;
         out->cond_or[out->nconds] = (unsigned char)(conn_or ? 1 : 0);
         out->nconds++;
         c = &out->conds[out->nconds];
@@ -1367,6 +1744,7 @@ static int parse_one_cond(lexer_t *lx, stmt_t *out, int conn_or, int *added)
         c->val_num = 1;
         snprintf(c->sval, sizeof(c->sval), "%s", hi);
         c->col = -1;
+        c->rhs_col = -1;
         out->cond_or[out->nconds] = 0;
         out->nconds++;
         *added = 2;
@@ -1389,7 +1767,7 @@ static int parse_one_cond(lexer_t *lx, stmt_t *out, int conn_or, int *added)
         op = FILT_LIKE;
     else
     {
-        sql_errf("SQL 错误：WHERE 条件只支持 = / >= / > / <= / < / LIKE / BETWEEN\n");
+        sql_errf("SQL 错误：WHERE 条件只支持 = / >= / > / <= / < / LIKE / BETWEEN / IN / IS NULL\n");
         return 1;
     }
     lex_next(lx);
@@ -1407,9 +1785,19 @@ static int parse_one_cond(lexer_t *lx, stmt_t *out, int conn_or, int *added)
     memset(c, 0, sizeof(*c));
     snprintf(c->col_name, sizeof(c->col_name), "%s", col);
     c->op = op;
-    c->val_num = (lx->kind == T_NUM) ? 1 : 0;
-    snprintf(c->sval, sizeof(c->sval), "%.255s", lx->text);
     c->col = -1;
+    c->rhs_col = -1;
+    if (lx->kind == T_IDENT && (g_on_parse || strchr(lx->text, '.') != NULL) &&
+        !kw_is(lx->text, "null"))
+    {
+        c->rhs_is_col = 1;
+        snprintf(c->rhs_name, sizeof(c->rhs_name), "%.63s", lx->text);
+    }
+    else
+    {
+        c->val_num = (lx->kind == T_NUM) ? 1 : 0;
+        snprintf(c->sval, sizeof(c->sval), "%.255s", lx->text);
+    }
     out->cond_or[out->nconds] = (unsigned char)(conn_or ? 1 : 0);
     out->nconds++;
     lex_next(lx);
@@ -1544,6 +1932,150 @@ static int parse_wexpr_or(lexer_t *lx, stmt_t *out)
     return left;
 }
 
+/* FROM 后的 INNER/LEFT JOIN ... ON ...；ON 条件暂存在 out->on_*，WHERE 仍用 conds。 */
+static int parse_join_clauses(lexer_t *lx, stmt_t *out)
+{
+    out->njoins = 0;
+    out->on_nconds = 0;
+    out->on_nwexpr = 0;
+    out->on_root = -1;
+    for (int i = 0; i < STMT_MAX_JOINS; i++)
+    {
+        out->join_on_root[i] = -1;
+    }
+    while (lx->kind == T_COMMA ||
+           (lx->kind == T_IDENT &&
+            (kw_is(lx->text, "join") || kw_is(lx->text, "inner") ||
+             kw_is(lx->text, "left") || kw_is(lx->text, "right") ||
+             kw_is(lx->text, "cross"))))
+    {
+        if (out->njoins >= STMT_MAX_JOINS)
+        {
+            sql_errf("SQL 错误：JOIN 最多 %d 个\n", STMT_MAX_JOINS);
+            return 1;
+        }
+        int is_comma = (lx->kind == T_COMMA);
+        int is_left = 0;
+        if (is_comma)
+        {
+            /* 逗号连接：FROM a, b WHERE ... 等价于无 ON 的 INNER JOIN，过滤条件留在 WHERE。 */
+            lex_next(lx);
+        }
+        else
+        {
+            if (kw_is(lx->text, "right") || kw_is(lx->text, "cross"))
+            {
+                sql_errf("SQL 错误：暂支持 INNER JOIN / LEFT JOIN\n");
+                return 1;
+            }
+            if (kw_is(lx->text, "inner"))
+            {
+                lex_next(lx);
+            }
+            else if (kw_is(lx->text, "left"))
+            {
+                is_left = 1;
+                lex_next(lx);
+                if (lx->kind == T_IDENT && kw_is(lx->text, "outer"))
+                {
+                    lex_next(lx);
+                }
+            }
+            if (lx->kind != T_IDENT || !kw_is(lx->text, "join"))
+            {
+                sql_errf("SQL 错误：JOIN 语法需要 JOIN 关键字\n");
+                return 1;
+            }
+            lex_next(lx);
+        }
+        if (lx->kind != T_IDENT)
+        {
+            sql_errf("SQL 错误：JOIN 后需要表名\n");
+            return 1;
+        }
+        int ji = out->njoins;
+        snprintf(out->join_table[ji], sizeof(out->join_table[ji]), "%.31s", lx->text);
+        out->join_alias[ji][0] = '\0';
+        out->join_left[ji] = is_left;
+        lex_next(lx);
+        if (lx->kind == T_IDENT && kw_is(lx->text, "as"))
+        {
+            lex_next(lx);
+            if (lx->kind != T_IDENT)
+            {
+                sql_errf("SQL 错误：AS 后需要表别名\n");
+                return 1;
+            }
+            snprintf(out->join_alias[ji], sizeof(out->join_alias[ji]), "%.31s", lx->text);
+            lex_next(lx);
+        }
+        else if (lx->kind == T_IDENT && !kw_is(lx->text, "on") && !is_from_tail_kw(lx->text))
+        {
+            snprintf(out->join_alias[ji], sizeof(out->join_alias[ji]), "%.31s", lx->text);
+            lex_next(lx);
+        }
+        if (is_comma)
+        {
+            out->join_on_root[ji] = -1;
+            out->njoins++;
+            continue;
+        }
+        if (lx->kind != T_IDENT || !kw_is(lx->text, "on"))
+        {
+            sql_errf("SQL 错误：JOIN 后需要 ON\n");
+            return 1;
+        }
+        lex_next(lx);
+        out->nconds = 0;
+        out->nwexpr = 0;
+        out->where_root = -1;
+        g_on_parse = 1;
+        int root = parse_wexpr_or(lx, out);
+        g_on_parse = 0;
+        if (root < 0)
+        {
+            return 1;
+        }
+        int base_c = out->on_nconds;
+        int base_w = out->on_nwexpr;
+        if (base_c + out->nconds > STMT_MAX_CONDS || base_w + out->nwexpr > STMT_MAX_WEXPR)
+        {
+            sql_errf("SQL 错误：JOIN ON 条件过多\n");
+            return 1;
+        }
+        for (int i = 0; i < out->nconds; i++)
+        {
+            out->on_conds[base_c + i] = out->conds[i];
+        }
+        for (int i = 0; i < out->nwexpr; i++)
+        {
+            stmt_wexpr_t n = out->wexpr[i];
+            if (n.left >= 0)
+            {
+                n.left += base_w;
+            }
+            if (n.right >= 0)
+            {
+                n.right += base_w;
+            }
+            if (n.cond_index >= 0)
+            {
+                n.cond_index += base_c;
+            }
+            out->on_wexpr[base_w + i] = n;
+        }
+        out->join_on_root[ji] = root + base_w;
+        out->on_nconds = base_c + out->nconds;
+        out->on_nwexpr = base_w + out->nwexpr;
+        out->on_root = out->join_on_root[0];
+        out->nconds = 0;
+        out->nwexpr = 0;
+        out->where_root = -1;
+        out->njoins++;
+    }
+    return 0;
+}
+
 /* 可选 WHERE 条件列表；简单 WHERE id = N 且无 AND/OR 时置 simple=1 并清空 conds，
  * 保持旧式按主键点改/点删路径兼容。 */
 static int parse_where_list(lexer_t *lx, stmt_t *out, int *simple, int64_t *simple_id)
@@ -1612,11 +2144,13 @@ static int parse_delete(sql_parser_t *parser)
         return 1;
     }
     int limit = 0;
-    if (parse_limit_tail(lx, &limit) != 0)
+    int offset = 0;
+    if (parse_limit_tail(lx, &limit, &offset) != 0)
     {
         return 1;
     }
     out->limit = limit;
+    out->offset = offset;
     if (simple && !out->has_order && limit == 0)
     {
         out->qid = simple_id;
@@ -1766,11 +2300,13 @@ static int parse_update(sql_parser_t *parser)
         return 1;
     }
     int limit = 0;
-    if (parse_limit_tail(lx, &limit) != 0)
+    int offset = 0;
+    if (parse_limit_tail(lx, &limit, &offset) != 0)
     {
         return 1;
     }
     out->limit = limit;
+    out->offset = offset;
     if (simple && out->nupd == 1 && !out->has_order && limit == 0 &&
         out->upd_defaults[0] == 0 && out->upd_replace[0] == 0)
     {
@@ -2053,8 +2589,13 @@ static int parse_col_type(lexer_t *lx, gcol_def_t *c)
     {
         c->type = GCOL_DECIMAL;
     }
+    else if (kw_is(lx->text, "bigint"))
+    {
+        c->type = GCOL_BIGINT;
+        ignore_len_param = 1;
+    }
     else if (kw_is(lx->text, "int") || kw_is(lx->text, "integer") ||
-             kw_is(lx->text, "bigint") || kw_is(lx->text, "smallint") ||
+             kw_is(lx->text, "smallint") ||
              kw_is(lx->text, "tinyint") || kw_is(lx->text, "mediumint") ||
              kw_is(lx->text, "boolean") || kw_is(lx->text, "bool"))
     {

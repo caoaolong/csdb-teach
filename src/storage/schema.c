@@ -1,4 +1,6 @@
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -141,6 +143,9 @@ void schema_type_name(const gcol_def_t *c, char *out, size_t cap)
     case GCOL_INT:
         snprintf(out, cap, "int");
         break;
+    case GCOL_BIGINT:
+        snprintf(out, cap, "bigint");
+        break;
     case GCOL_VARCHAR:
         snprintf(out, cap, "varchar(%u)", (unsigned)c->arg1);
         break;
@@ -204,14 +209,14 @@ int schema_from_coldefs(table_schema_t *out, const gcol_def_t *defs, int ncols,
                 return -1;
             }
         }
-        /* v7.0 主键约定：名为 id 的列必须是 int，并被视为主键（强制 NOT NULL） */
+        /* v7.0 主键约定：名为 id 的列必须是 int/bigint，并被视为主键（强制 NOT NULL） */
         if (strcmp(c.name, "id") == 0)
         {
-            if (c.type != GCOL_INT)
+            if (!GCOL_IS_INT(c.type))
             {
                 if (err != NULL && errcap > 0)
                 {
-                    snprintf(err, errcap, "主键列 id 必须是 int 类型（列 id 的类型为 %s）",
+                    snprintf(err, errcap, "主键列 id 必须是 int 或 bigint 类型（列 id 的类型为 %s）",
                              c.type == GCOL_DECIMAL ? "decimal"
                              : c.type == GCOL_VARCHAR ? "varchar"
                              : c.type == GCOL_CHAR ? "char"
@@ -224,11 +229,11 @@ int schema_from_coldefs(table_schema_t *out, const gcol_def_t *defs, int ncols,
         }
         if (c.flags & GCOL_FLAG_AUTO_INC)
         {
-            if (c.type != GCOL_INT)
+            if (!GCOL_IS_INT(c.type))
             {
                 if (err != NULL && errcap > 0)
                 {
-                    snprintf(err, errcap, "AUTO_INCREMENT 列 %s 必须是 int 类型", c.name);
+                    snprintf(err, errcap, "AUTO_INCREMENT 列 %s 必须是 int 或 bigint 类型", c.name);
                 }
                 return -1;
             }
@@ -253,6 +258,11 @@ int schema_from_coldefs(table_schema_t *out, const gcol_def_t *defs, int ncols,
             c.arg1 = 0;
             c.arg2 = 0;
             w = 11; /* INT32_MIN 到 INT32_MAX 最长 11 字符（含负号） */
+            break;
+        case GCOL_BIGINT:
+            c.arg1 = 0;
+            c.arg2 = 0;
+            w = 20; /* INT64_MIN 到 INT64_MAX 最长 20 字符（含负号） */
             break;
         case GCOL_VARCHAR:
         case GCOL_CHAR:
@@ -405,7 +415,7 @@ int schema_col_index(const table_schema_t *s, const char *name)
 int schema_pk_col(const table_schema_t *s)
 {
     int col = schema_col_index(s, "id");
-    if (col < 0 || s->cols[col].type != GCOL_INT)
+    if (col < 0 || !GCOL_IS_INT(s->cols[col].type))
     {
         return -1;
     }
@@ -612,10 +622,14 @@ int schema_encode_cell(const table_schema_t *s, int col, const char *val, int is
         }
         break;
     case GCOL_INT:
+    case GCOL_BIGINT:
     {
         char *end = NULL;
+        errno = 0;
         long long x = strtoll(val, &end, 10);
-        if (end == val || *end != '\0' || x > INT32_MAX || x < INT32_MIN)
+        int wide = (c->type == GCOL_BIGINT);
+        if (end == val || *end != '\0' || errno == ERANGE ||
+            (!wide && (x > INT32_MAX || x < INT32_MIN)))
         {
             if (err != NULL && errcap > 0)
             {
@@ -629,6 +643,18 @@ int schema_encode_cell(const table_schema_t *s, int col, const char *val, int is
     case GCOL_VARCHAR:
     case GCOL_CHAR:
         src = val;
+        if (row_datetime_norm(val, tmp, sizeof(tmp)) == 0)
+        {
+            /* 只把 ISO 的 T 换成空格，不把纯日期扩成完整时间，避免短 varchar 被撑破 */
+            size_t n = 0;
+            while (val[n] != '\0' && n + 1 < sizeof(tmp))
+            {
+                tmp[n] = (val[n] == 'T') ? ' ' : val[n];
+                n++;
+            }
+            tmp[n] = '\0';
+            src = tmp;
+        }
         break;
     case GCOL_DATE:
         if (valid_date(val, tmp, sizeof(tmp)) != 0)
@@ -737,10 +763,14 @@ int schema_encode_row(const table_schema_t *s, const char *const *vals,
             }
             break;
         case GCOL_INT:
+        case GCOL_BIGINT:
         {
             char *end = NULL;
+            errno = 0;
             long long x = strtoll(v, &end, 10);
-            if (end == v || *end != '\0' || x > INT32_MAX || x < INT32_MIN)
+            int wide = (c->type == GCOL_BIGINT);
+            if (end == v || *end != '\0' || errno == ERANGE ||
+                (!wide && (x > INT32_MAX || x < INT32_MIN)))
             {
                 if (err != NULL && errcap > 0)
                 {
@@ -754,6 +784,17 @@ int schema_encode_row(const table_schema_t *s, const char *const *vals,
         case GCOL_VARCHAR:
         case GCOL_CHAR:
             src = v;
+            if (row_datetime_norm(v, tmp, sizeof(tmp)) == 0)
+            {
+                size_t n = 0;
+                while (v[n] != '\0' && n + 1 < sizeof(tmp))
+                {
+                    tmp[n] = (v[n] == 'T') ? ' ' : v[n];
+                    n++;
+                }
+                tmp[n] = '\0';
+                src = tmp;
+            }
             break;
         case GCOL_DATE:
             if (valid_date(v, tmp, sizeof(tmp)) != 0)

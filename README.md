@@ -12,8 +12,10 @@ inc/                    头文件
   parser/               SQL 词法与语法、GraphQL 解析、语句结构
   executor/             执行器（点查、范围、扫描、更新、删除、插入）
   storage/              page / pager / record / btree / catalog / redo / undo / engine / index
-  command/              HTTP 服务、CSV 导入
+  command/              HTTP 服务、CSV 导入、MySQL 兼容前端
+  cache/                Redis 兼容缓存服务（sds/dict/obj/db/resp/server/cmd/persist/script）
 src/                    对应实现
+  cache/                缓存服务实现（不依赖 Redis 源码）
 scripts/
   regress.ps1           全链路回归（构建 → 导入 → serve → SQL/GraphQL → fm）
   import.sql            SQLite 风格的表结构参考（教学对照用）
@@ -171,6 +173,37 @@ jdbc:mysql://127.0.0.1:18081/students?useSSL=false&allowPublicKeyRetrieval=true&
 ```
 
 支持 `USE`、`SHOW`、DDL/DML、事务、文本协议与二进制协议 PreparedStatement（`COM_STMT_PREPARE/EXECUTE/FETCH/CLOSE/RESET/SEND_LONG_DATA`，含服务端游标与 `useCursorFetch`）、多语句/多结果集（`allowMultiQueries`/`rewriteBatchedStatements`）、按表 schema 输出列类型/可空/主键/自增/长度/小数位与 NULL 标记、按错误类别映射 MySQL 错误码与 SQLSTATE、`insert_id`/`LAST_INSERT_ID()` 与常见 `DatabaseMetaData.getTables()` 探测；也支持目录多库模式。当前实现 `mysql_native_password`（不校验用户名/密码），未实现 SSL/TLS、压缩、`LOCAL INFILE` 与完整权限体系。
+
+## 内置 Redis 兼容缓存服务
+
+参考 Redis 源码（sds / dict / adlist / zskiplist / resp / rdb / aof / scripting 等模块的职责划分）在项目内自行实现的缓存服务，不引入 Redis 源码，可作为 pig 等 Spring Boot 应用（Lettuce / Spring Data Redis）的 Redis 平替：
+
+```powershell
+# 单独启动缓存服务（默认监听 127.0.0.1:6379；数据目录默认 <目标>.redis）
+./build/csdbm.exe build/students.csdb --redis-port 6379 --redis-dir build/students.csdb.redis
+
+# 与 HTTP / MySQL 兼容端口同进程启动
+./build/csdbm.exe data --serve 18080 --mysql-port 18081 --redis-port 6379
+```
+
+缓存模块位于 `inc/cache`、`src/cache`（`cache_sds`、`cache_util`、`cache_dict`、`cache_obj`、`cache_db`、`cache_resp`、`cache_server`、`cache_cmd*`、`cache_persist`、`cache_script`），各对象把方法函数指针直接放在结构体里，与项目其余模块风格一致。
+
+- **协议**：RESP2 / RESP3（`HELLO 2|3` 切换，RESP3 下 `HELLO` 返回 map、`HGETALL` 返回 map、`ZRANGE ... WITHSCORES` 返回嵌套二元数组、发布订阅使用 push）；支持流水线与内联命令。
+- **命令**：key 通用命令（`DEL/UNLINK/EXISTS/TYPE/KEYS/SCAN/RENAME/COPY/MOVE/EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT/TTL/PTTL/PERSIST/TOUCH/OBJECT` 等）；string（`SET` 含 `EX/PX/EXAT/PXAT/NX/XX/GET`、`GET/SETEX/PSETEX/GETSET/GETDEL/GETEX/MGET/MSET/MSETNX/APPEND/STRLEN/INCR/DECR/INCRBY/DECRBY/INCRBYFLOAT/SETRANGE/GETRANGE/GETBIT/SETBIT`）；list（`LPUSH/RPUSH/LPOP/RPOP/LRANGE/LINDEX/LSET/LREM/LTRIM/LINSERT/LMOVE/RPOPLPUSH/BLPOP/BRPOP` 等）；hash（`HSET/HMSET/HSETNX/HGET/HMGET/HGETALL/HDEL/HEXISTS/HLEN/HKEYS/HVALS/HINCRBY/HINCRBYFLOAT/HSTRLEN/HSCAN`）；set（`SADD/SREM/SMEMBERS/SISMEMBER/SMISMEMBER/SCARD/SPOP/SRANDMEMBER/SMOVE/SINTER/SUNION/SDIFF/SINTERSTORE/SUNIONSTORE/SDIFFSTORE/SSCAN`）；zset（`ZADD` 含 `NX/XX/GT/LT/CH/INCR`、`ZSCORE/ZMSCORE/ZINCRBY/ZCARD/ZCOUNT/ZRANGE/ZREVRANGE/ZRANGEBYSCORE/ZREVRANGEBYSCORE/ZRANGEBYLEX/ZREVRANGEBYLEX/ZRANK/ZREVRANK/ZREM/ZREMRANGEBYRANK/ZREMRANGEBYSCORE/ZREMRANGEBYLEX/ZLEXCOUNT/ZPOPMIN/ZPOPMAX/ZSCAN`）；连接/管理（`PING/ECHO/QUIT/SELECT/AUTH/HELLO/CLIENT/CONFIG/COMMAND/INFO/DBSIZE/FLUSHDB/FLUSHALL/SAVE/BGSAVE/LASTSAVE/BGREWRITEAOF/TIME/ROLE/READONLY/READWRITE/WAIT/MEMORY/RESET/LOLWUT/PUBSUB`）；事务（`MULTI/EXEC/DISCARD/WATCH/UNWATCH`）；发布订阅（`SUBSCRIBE/PSUBSCRIBE/UNSUBSCRIBE/PUNSUBSCRIBE/PUBLISH/PUBSUB`）；脚本（`EVAL/EVALSHA/SCRIPT LOAD|EXISTS|FLUSH|KILL|DEBUG|HELP`）。
+- **Lua 脚本**：内置最小 Lua 子集解释器（词法/递归下降 AST/闭包块作用域/表/函数/常用内置函数），实现 `redis.call/pcall`、`KEYS/ARGV`、`tonumber/tostring/type/error/assert/pcall`、`string.*`、`table.*`、`math.*`、`cjson.encode`（简化），支持 pig `RedisUtils` 的分布式锁释放脚本（`if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end`）。
+- **逻辑库**：默认 16 个（db 0..15），`SELECT` 切换；pig 配置 `spring.data.redis.database: 5` 对应 db 5。默认监听 `127.0.0.1:6379`（由 `--redis-port` 决定）。
+- **过期与淘汰**：惰性删除 + cron 线程每 100ms 主动抽样（每库最多 16 轮、每次 20 样本、过期比例 ≤25% 提前停止）；支持 `SET ... EX/PX/EXAT/PXAT` 与 `EXPIRE` 族。
+- **持久化**：缓存目录默认 `<目标路径>.redis`，内含 `cache.rdb`（`CSDBRDB1` 魔数 + 版本 + `SELECTDB/EXPIRE_MS/TYPE/KEY/EOF` + CRC64，先写临时文件再原子替换）与 `cache.aof`（RESP 命令流）。启动时优先加载非空 AOF，否则加载 RDB，随后以追加模式打开 AOF。默认 `appendonly yes`、`appendfsync everysec`（与 Redis 默认配置不同；可用 `CONFIG SET appendfsync always|everysec|no` 调整）；`SAVE` 同步快照，`BGSAVE` 后台线程落盘，`BGREWRITEAOF` 按当前数据集重写等价命令并替换 AOF。
+- **AOF 传播**：写命令执行后自动追加；特殊命令改写为确定性形式（`EXPIRE` → `PEXPIREAT`、`SET` → `SET ... PXAT`、`SPOP` → `SREM`、`BLPOP` → `LPOP` 等）；脚本内 `redis.call` 写命令由内层分发单独记录。
+- **并发模型**：accept 线程为每个连接创建工作线程（客户端线程内解析 RESP 并分发命令），全局命令锁 `s->lock` 串行执行命令，客户端输出缓冲各自带互斥量以支持发布订阅推送。
+
+测试脚本：
+
+```powershell
+python tests/test_redis_cache.py 16379
+```
+
+脚本覆盖 RESP3 握手/连接命令、string/list/hash/set/zset、事务、Lua 脚本（含分布式锁）、管理命令、发布订阅、RESP2，以及 `SAVE/BGREWRITEAOF` 持久化触发；额外可用 pig-boot 依赖中的 Lettuce 7.8 客户端验证 `SELECT 5 + HELLO 3` 握手与常用命令（已验证通过）。
 
 ## 文件格式（v5）
 

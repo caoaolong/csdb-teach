@@ -12,6 +12,7 @@
 #include "mysql_proto.h"
 #include "serve.h"
 #include "redo.h"
+#include "cache_server.h"
 
 static int path_is_dir(const char *path)
 {
@@ -179,10 +180,13 @@ static void usage(const char *prog)
     fprintf(stderr, "HTTP 服务:  %s <数据.csdb> --serve <端口>\n", prog);
     fprintf(stderr, "目录多库:   %s <数据目录> --serve <端口>（目录内每个 *.csdb 为一个库，需 USE <库名>）\n", prog);
     fprintf(stderr, "MySQL 兼容: %s <数据.csdb|数据目录> --serve <HTTP端口> --mysql-port <MySQL端口> [--mode prod|dev]\n", prog);
+    fprintf(stderr, "缓存服务:   %s <数据.csdb|数据目录> --redis-port <Redis兼容端口> [--redis-dir <缓存目录>]\n", prog);
+    fprintf(stderr, "            （可单独启动，也可与 --serve / --mysql-port 同进程启动；RESP2/RESP3，默认 16 库）\n");
     fprintf(stderr, "运行模式:   --mode prod（默认，生产模式）/ --mode dev（开发模式：改动摘要 + 危险操作前备份）\n");
     fprintf(stderr, "示例:       %s students.csv import students.csdb\n", prog);
     fprintf(stderr, "            %s students.csdb --serve 8000\n", prog);
     fprintf(stderr, "            %s data --serve 18270 --mysql-port 18271 --mode dev\n", prog);
+    fprintf(stderr, "            %s data --redis-port 6379 --redis-dir data.redis\n", prog);
 }
 
 static int parse_port_arg(const char *s, int *out)
@@ -210,7 +214,8 @@ int main(int argc, char *argv[])
     for (int i = 2; i < argc; i++)
     {
         if (strcmp(argv[i], "--serve") == 0 || strcmp(argv[i], "--mysql-port") == 0 ||
-            strcmp(argv[i], "--mysql") == 0)
+            strcmp(argv[i], "--mysql") == 0 ||
+            strcmp(argv[i], "--redis-port") == 0 || strcmp(argv[i], "--redis-dir") == 0)
         {
             is_service_cmd = 1;
             break;
@@ -220,8 +225,11 @@ int main(int argc, char *argv[])
     {
         int http_port = 0;
         int mysql_port = 0;
+        int redis_port = 0;
+        const char *redis_dir = NULL;
         int has_http = 0;
         int has_mysql = 0;
+        int has_redis = 0;
         int mode = DEVLOG_MODE_PROD;
         for (int i = 2; i < argc; i++)
         {
@@ -244,6 +252,39 @@ int main(int argc, char *argv[])
                 }
                 has_mysql = 1;
                 i++;
+            }
+            else if (strcmp(argv[i], "--redis-port") == 0)
+            {
+                if (i + 1 >= argc || parse_port_arg(argv[i + 1], &redis_port) != 0)
+                {
+                    fprintf(stderr, "缓存服务端口非法: %s\n", i + 1 < argc ? argv[i + 1] : "");
+                    return 2;
+                }
+                has_redis = 1;
+                i++;
+            }
+            else if (strncmp(argv[i], "--redis-port=", 13) == 0)
+            {
+                if (parse_port_arg(argv[i] + 13, &redis_port) != 0)
+                {
+                    fprintf(stderr, "缓存服务端口非法: %s\n", argv[i] + 13);
+                    return 2;
+                }
+                has_redis = 1;
+            }
+            else if (strcmp(argv[i], "--redis-dir") == 0)
+            {
+                if (i + 1 >= argc)
+                {
+                    fprintf(stderr, "--redis-dir 需要目录参数\n");
+                    return 2;
+                }
+                redis_dir = argv[i + 1];
+                i++;
+            }
+            else if (strncmp(argv[i], "--redis-dir=", 12) == 0)
+            {
+                redis_dir = argv[i] + 12;
             }
             else if (strcmp(argv[i], "--mode") == 0)
             {
@@ -278,14 +319,24 @@ int main(int argc, char *argv[])
                 return 2;
             }
         }
-        if (!has_http)
+        if (!has_http && !has_mysql && !has_redis)
         {
             usage(argv[0]);
             return 2;
         }
-        if (has_mysql && mysql_port == http_port)
+        if (has_mysql && mysql_port == http_port && has_http)
         {
             fprintf(stderr, "HTTP 端口与 MySQL 端口不能相同: %d\n", http_port);
+            return 2;
+        }
+        if (has_redis && has_http && redis_port == http_port)
+        {
+            fprintf(stderr, "HTTP 端口与缓存服务端口不能相同: %d\n", http_port);
+            return 2;
+        }
+        if (has_redis && has_mysql && redis_port == mysql_port)
+        {
+            fprintf(stderr, "MySQL 端口与缓存服务端口不能相同: %d\n", mysql_port);
             return 2;
         }
         int is_dir = path_is_dir(argv[1]);
@@ -318,15 +369,34 @@ int main(int argc, char *argv[])
                 return 1;
             }
         }
-        if (has_mysql)
+        if (has_redis)
         {
-            if (serve_mysql_start(argv[1], mysql_port, is_dir) != 0)
+            if (cache_server_start(argv[1], redis_dir, redis_port) != 0)
             {
+                fprintf(stderr, "缓存服务启动失败（端口 %d）\n", redis_port);
                 devlog_close();
                 return 1;
             }
         }
+        if (has_mysql)
+        {
+            if (serve_mysql_start(argv[1], mysql_port, is_dir) != 0)
+            {
+                cache_server_stop();
+                devlog_close();
+                return 1;
+            }
+        }
+        if (!has_http)
+        {
+            /* 仅 MySQL / 缓存服务：阻塞等待进程被终止 */
+            cache_server_wait();
+            cache_server_stop();
+            devlog_close();
+            return 0;
+        }
         int rc = serve_http(argv[1], http_port);
+        cache_server_stop();
         devlog_close();
         return rc;
     }

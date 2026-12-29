@@ -52,7 +52,7 @@ int row_desc_schema(row_desc_t *d, const table_schema_t *s)
     {
         const gcol_def_t *c = &s->cols[i];
         uint8_t kind = ROW_COL_TEXT;
-        if (c->type == GCOL_INT)
+        if (GCOL_IS_INT(c->type))
         {
             kind = ROW_COL_INT;
         }
@@ -92,6 +92,40 @@ int row_desc_load(pager_t *pg, const db_header_t *hdr, row_desc_t *d)
     return 0;
 }
 
+static int name_eq_ci(const char *a, const char *b)
+{
+    if (a == NULL || b == NULL)
+    {
+        return 0;
+    }
+    while (*a != '\0' && *b != '\0')
+    {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z')
+        {
+            ca = (unsigned char)(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z')
+        {
+            cb = (unsigned char)(cb - 'A' + 'a');
+        }
+        if (ca != cb)
+        {
+            return 0;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static const char *bare_col_name(const char *name)
+{
+    const char *dot = (name != NULL) ? strrchr(name, '.') : NULL;
+    return (dot != NULL) ? dot + 1 : name;
+}
+
 int row_desc_col_index(const row_desc_t *d, const char *name)
 {
     if (d == NULL || name == NULL)
@@ -100,27 +134,148 @@ int row_desc_col_index(const row_desc_t *d, const char *name)
     }
     for (int i = 0; i < d->ncols; i++)
     {
-        const char *a = d->cols[i].name;
-        const char *b = name;
-        while (*a != '\0' && *b != '\0')
-        {
-            unsigned char ca = (unsigned char)*a;
-            unsigned char cb = (unsigned char)*b;
-            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
-            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
-            if (ca != cb)
-            {
-                break;
-            }
-            a++;
-            b++;
-        }
-        if (*a == '\0' && *b == '\0')
+        if (name_eq_ci(d->cols[i].name, name))
         {
             return i;
         }
     }
-    return -1;
+    if (strchr(name, '.') != NULL)
+    {
+        return -1;
+    }
+    int hit = -1;
+    for (int i = 0; i < d->ncols; i++)
+    {
+        if (name_eq_ci(bare_col_name(d->cols[i].name), name))
+        {
+            if (hit >= 0)
+            {
+                return -1;
+            }
+            hit = i;
+        }
+    }
+    return hit;
+}
+
+static void join_set_null(unsigned char *row, int col, int is_null)
+{
+    uint64_t mask = 0;
+    memcpy(&mask, row + 1, 8);
+    if (is_null)
+    {
+        mask |= (1ull << col);
+    }
+    else
+    {
+        mask &= ~(1ull << col);
+    }
+    memcpy(row + 1, &mask, 8);
+}
+
+static int join_append_cols(row_desc_t *out, const row_desc_t *src, const char *qual)
+{
+    if (out == NULL || src == NULL)
+    {
+        return -1;
+    }
+    uint32_t off = out->row_size;
+    if (out->ncols == 0)
+    {
+        off = ROW_JOIN_HDR;
+    }
+    for (int i = 0; i < src->ncols; i++)
+    {
+        if (out->ncols >= ROWVIEW_MAX_COLS)
+        {
+            return -1;
+        }
+        row_col_t *c = &out->cols[out->ncols];
+        memset(c, 0, sizeof(*c));
+        if (qual != NULL && qual[0] != '\0')
+        {
+            snprintf(c->name, sizeof(c->name), "%s.%s", qual, bare_col_name(src->cols[i].name));
+        }
+        else
+        {
+            snprintf(c->name, sizeof(c->name), "%s", src->cols[i].name);
+        }
+        c->kind = src->cols[i].kind;
+        c->nullable = 1;
+        c->width = src->cols[i].width;
+        c->off = (uint16_t)off;
+        off += c->width;
+        out->ncols++;
+    }
+    out->row_size = off;
+    return 0;
+}
+
+int row_desc_join_begin(row_desc_t *out, const row_desc_t *src, const char *qual)
+{
+    if (out == NULL || src == NULL)
+    {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    out->is_schema = 1;
+    out->null_wide = 1;
+    out->row_size = ROW_JOIN_HDR;
+    return join_append_cols(out, src, qual);
+}
+
+int row_desc_join_add(row_desc_t *out, const row_desc_t *src, const char *qual)
+{
+    return join_append_cols(out, src, qual);
+}
+
+int row_join_put(const row_desc_t *jd, unsigned char *jrow, int col0,
+                 const row_desc_t *sd, const unsigned char *srow, int as_null)
+{
+    if (jd == NULL || jrow == NULL || sd == NULL || col0 < 0)
+    {
+        return -1;
+    }
+    jrow[0] = 1;
+    for (int i = 0; i < sd->ncols; i++)
+    {
+        int dc = col0 + i;
+        if (dc < 0 || dc >= jd->ncols)
+        {
+            return -1;
+        }
+        const row_col_t *dst = &jd->cols[dc];
+        memset(jrow + dst->off, 0, dst->width);
+        int is_null = as_null || srow == NULL || row_view_is_null(sd, srow, i);
+        join_set_null(jrow, dc, is_null);
+        if (!is_null)
+        {
+            if (sd->is_schema)
+            {
+                size_t n = sd->cols[i].width;
+                if (n > dst->width)
+                {
+                    n = dst->width;
+                }
+                memcpy(jrow + dst->off, srow + sd->cols[i].off, n);
+            }
+            else
+            {
+                char txt[1100];
+                if (row_view_get_text(sd, srow, i, txt, sizeof(txt)) != 0)
+                {
+                    return -1;
+                }
+                size_t n = strlen(txt);
+                if (n > dst->width)
+                {
+                    n = dst->width;
+                }
+                memcpy(jrow + dst->off, txt, n);
+            }
+        }
+    }
+    return 0;
 }
 
 int row_desc_pk_col(const row_desc_t *d)
@@ -165,6 +320,12 @@ int row_view_is_null(const row_desc_t *d, const unsigned char *row, int col)
     if (!d->is_schema)
     {
         return 0;
+    }
+    if (d->null_wide)
+    {
+        uint64_t mask = 0;
+        memcpy(&mask, row + 1, 8);
+        return (mask & (1ull << col)) ? 1 : 0;
     }
     unsigned int mask = (unsigned int)row[1] | ((unsigned int)row[2] << 8) |
                         ((unsigned int)row[3] << 16) | ((unsigned int)row[4] << 24);
@@ -371,6 +532,104 @@ static int text_cmp_width(const unsigned char *a, size_t wa, const unsigned char
     return 0;
 }
 
+static int dt_digits(const char *s, int n)
+{
+    for (int i = 0; i < n; i++)
+    {
+        if (!isdigit((unsigned char)s[i]))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* 把日期/时间收成可按字节比较的形式：YYYY-MM-DD HH:MM:SS，小数秒补到 9 位。
+ * 只有日期时补 00:00:00。 */
+int row_datetime_norm(const char *in, char *out, size_t cap)
+{
+    if (in == NULL || out == NULL || cap < 20)
+    {
+        return -1;
+    }
+    const char *s = in;
+    while (*s == ' ' || *s == '\t')
+    {
+        s++;
+    }
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t'))
+    {
+        n--;
+    }
+    if (n < 10 || s[4] != '-' || s[7] != '-' || !dt_digits(s, 4) ||
+        !dt_digits(s + 5, 2) || !dt_digits(s + 8, 2))
+    {
+        return -1;
+    }
+    char frac[10];
+    memset(frac, '0', 9);
+    frac[9] = '\0';
+    int hh = 0, mm = 0, ss = 0;
+    if (n == 10)
+    {
+        /* 纯日期 */
+    }
+    else
+    {
+        if (n < 19 || (s[10] != ' ' && s[10] != 'T') || s[13] != ':' || s[16] != ':' ||
+            !dt_digits(s + 11, 2) || !dt_digits(s + 14, 2) || !dt_digits(s + 17, 2))
+        {
+            return -1;
+        }
+        hh = (s[11] - '0') * 10 + (s[12] - '0');
+        mm = (s[14] - '0') * 10 + (s[15] - '0');
+        ss = (s[17] - '0') * 10 + (s[18] - '0');
+        if (hh > 23 || mm > 59 || ss > 59)
+        {
+            return -1;
+        }
+        if (n > 19)
+        {
+            if (s[19] != '.' || n == 20)
+            {
+                return -1;
+            }
+            int fi = 0;
+            for (size_t i = 20; i < n; i++)
+            {
+                if (!isdigit((unsigned char)s[i]) || fi >= 9)
+                {
+                    return -1;
+                }
+                frac[fi++] = s[i];
+            }
+        }
+    }
+    int mon = (s[5] - '0') * 10 + (s[6] - '0');
+    int day = (s[8] - '0') * 10 + (s[9] - '0');
+    if (mon < 1 || mon > 12 || day < 1 || day > 31)
+    {
+        return -1;
+    }
+    snprintf(out, cap, "%.4s-%.2s-%.2s %02d:%02d:%02d.%s",
+             s, s + 5, s + 8, hh, mm, ss, frac);
+    return 0;
+}
+
+int row_text_cmp(const char *a, const char *b)
+{
+    char na[40], nb[40];
+    if (a == NULL) a = "";
+    if (b == NULL) b = "";
+    if (row_datetime_norm(a, na, sizeof(na)) == 0 &&
+        row_datetime_norm(b, nb, sizeof(nb)) == 0)
+    {
+        return strcmp(na, nb);
+    }
+    return strcmp(a, b);
+}
+
 int row_view_cmp(const row_desc_t *d, const unsigned char *ra, const unsigned char *rb, int col)
 {
     if (d == NULL || ra == NULL || rb == NULL || col < 0 || col >= d->ncols)
@@ -403,7 +662,15 @@ int row_view_cmp(const row_desc_t *d, const unsigned char *ra, const unsigned ch
         }
         return text_cmp_width(ra + c->off, c->width, rb + c->off, c->width);
     }
-    return text_cmp_width(ra + c->off, c->width, rb + c->off, c->width);
+    {
+        char ta[1100], tb[1100];
+        if (row_view_get_text(d, ra, col, ta, sizeof(ta)) == 0 &&
+            row_view_get_text(d, rb, col, tb, sizeof(tb)) == 0)
+        {
+            return row_text_cmp(ta, tb);
+        }
+        return text_cmp_width(ra + c->off, c->width, rb + c->off, c->width);
+    }
 }
 
 int row_view_cell_csv(const row_desc_t *d, const unsigned char *row, int col, char *out, size_t cap)

@@ -87,6 +87,9 @@ static int resolve_where_conds(const row_desc_t *d, const stmt_t *st, stmt_cond_
                                char *err, size_t cap);
 static int where_stmt_match(const stmt_t *st, const row_desc_t *d,
                             const unsigned char *row, const stmt_cond_t *resolved);
+static int where_wexpr_match(const row_desc_t *d, const unsigned char *row,
+                             const stmt_wexpr_t *nodes, int root,
+                             const stmt_cond_t *conds);
 
 static pager_t *open_db(const char *db_path, txn_t *txn, const stmt_t *st,
                         int writable, db_header_t *hdr, row_desc_t *desc)
@@ -257,6 +260,9 @@ static int apply_filter_op(int cmp, filter_op_t op)
     case FILT_LT: return cmp < 0;
     case FILT_LE: return cmp <= 0;
     case FILT_LIKE: return 0; /* LIKE 在 pred_match_value 中单独处理 */
+    case FILT_IN: return 0;   /* IN 在 pred_match_cond 中单独处理 */
+    case FILT_IS_NULL: return 0;     /* IS NULL 在 pred_match_cond 中单独处理 */
+    case FILT_IS_NOT_NULL: return 0; /* IS NOT NULL 在 pred_match_cond 中单独处理 */
     }
     return 0;
 }
@@ -308,8 +314,73 @@ static int pred_match_value(const row_desc_t *d, const unsigned char *row, int i
     {
         return 0;
     }
-    int cmp = strcmp(buf, sval);
+    int cmp = row_text_cmp(buf, sval);
     return apply_filter_op(cmp, op);
+}
+
+static int pred_match_cond(const row_desc_t *d, const unsigned char *row, const stmt_cond_t *c)
+{
+    if (c == NULL)
+    {
+        return 0;
+    }
+    if (c->rhs_is_col)
+    {
+        if (c->col < 0 || c->rhs_col < 0 ||
+            row_view_is_null(d, row, c->col) || row_view_is_null(d, row, c->rhs_col))
+        {
+            return 0;
+        }
+        if (d->cols[c->col].kind == ROW_COL_INT && d->cols[c->rhs_col].kind == ROW_COL_INT)
+        {
+            int64_t a = 0, b = 0;
+            if (row_view_get_int(d, row, c->col, &a) != 0 ||
+                row_view_get_int(d, row, c->rhs_col, &b) != 0)
+            {
+                return 0;
+            }
+            int cmp = (a > b) - (a < b);
+            return apply_filter_op(cmp, c->op);
+        }
+        char a[1100], b[1100];
+        if (row_view_get_text(d, row, c->col, a, sizeof(a)) != 0 ||
+            row_view_get_text(d, row, c->rhs_col, b, sizeof(b)) != 0)
+        {
+            return 0;
+        }
+        return apply_filter_op(row_text_cmp(a, b), c->op);
+    }
+    if (c->op == FILT_IS_NULL)
+    {
+        return c->col >= 0 && row_view_is_null(d, row, c->col);
+    }
+    if (c->op == FILT_IS_NOT_NULL)
+    {
+        return c->col >= 0 && !row_view_is_null(d, row, c->col);
+    }
+    if (c->op == FILT_IN)
+    {
+        if (c->col < 0 || row_view_is_null(d, row, c->col))
+        {
+            return 0;
+        }
+        for (int i = 0; i < c->in_n; i++)
+        {
+            if (d->cols[c->col].kind == ROW_COL_INT)
+            {
+                if (pred_match_value(d, row, c->col, FILT_EQ, c->in_num[i], c->in_vals[i]))
+                {
+                    return 1;
+                }
+            }
+            else if (pred_match_value(d, row, c->col, FILT_EQ, 0, c->in_vals[i]))
+            {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    return pred_match_value(d, row, c->col, c->op, c->ival, c->sval);
 }
 
 static int filter_match(const row_desc_t *d, const unsigned char *row, const stmt_t *st)
@@ -393,6 +464,335 @@ int exec_scan(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec
     return exec_scan_cb(db_path, txn, st, t0, NULL, NULL);
 }
 
+static const char *join_qual_name(const stmt_t *st, int idx)
+{
+    if (idx <= 0)
+    {
+        return (st->table_alias[0] != '\0') ? st->table_alias : st->table;
+    }
+    int j = idx - 1;
+    return (st->join_alias[j][0] != '\0') ? st->join_alias[j] : st->join_table[j];
+}
+
+typedef struct
+{
+    const char *db_path;
+    txn_t *txn;
+    const stmt_t *st;
+    stmt_t rs;
+    stmt_cond_t wconds[STMT_MAX_CONDS];
+    pager_t *pg[STMT_MAX_JOINS + 1];
+    db_header_t hdr[STMT_MAX_JOINS + 1];
+    row_desc_t tdesc[STMT_MAX_JOINS + 1];
+    row_desc_t jdesc;
+    int col0[STMT_MAX_JOINS + 1];
+    unsigned char *jrow;
+    exec_row_cb cb;
+    void *ctx;
+    uint64_t matched;
+    uint64_t emitted;
+    int rc;
+} join_ctx_t;
+
+static int join_where_ok(join_ctx_t *jc, const unsigned char *row)
+{
+    const stmt_t *st = &jc->rs;
+    if (st->where_root >= 0)
+    {
+        return where_stmt_match(st, &jc->jdesc, row, jc->wconds);
+    }
+    if (st->is_filter)
+    {
+        return filter_match(&jc->jdesc, row, st);
+    }
+    if (st->has_where)
+    {
+        int pk = row_desc_col_index(&jc->jdesc, "id");
+        int64_t id = 0;
+        if (pk < 0 || row_view_get_int(&jc->jdesc, row, pk, &id) != 0)
+        {
+            return 0;
+        }
+        if (st->is_range)
+        {
+            if (id < st->qid)
+            {
+                return 0;
+            }
+            if (st->has_hi && id > st->qid_hi)
+            {
+                return 0;
+            }
+            return 1;
+        }
+        return id == st->qid;
+    }
+    return 1;
+}
+
+static int join_emit_if_ok(join_ctx_t *jc)
+{
+    if (!join_where_ok(jc, jc->jrow))
+    {
+        return 0;
+    }
+    jc->matched++;
+    if (jc->st->offset > 0 && jc->matched <= (uint64_t)jc->st->offset)
+    {
+        return 0;
+    }
+    if (jc->st->limit > 0 && jc->emitted >= (uint64_t)jc->st->limit)
+    {
+        return 1;
+    }
+    if (emit_row(&jc->jdesc, jc->jrow, jc->cb, jc->ctx) != 0)
+    {
+        jc->rc = -2;
+        return -1;
+    }
+    jc->emitted++;
+    if (jc->st->limit > 0 && jc->emitted >= (uint64_t)jc->st->limit)
+    {
+        return 1;
+    }
+    return 0;
+}
+
+static int join_on_match(join_ctx_t *jc, int join_i, int prefix_cols)
+{
+    row_desc_t part = jc->jdesc;
+    part.ncols = prefix_cols;
+    stmt_cond_t resolved[STMT_MAX_CONDS];
+    memset(resolved, 0, sizeof(resolved));
+    stmt_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.nconds = jc->st->on_nconds;
+    memcpy(tmp.conds, jc->st->on_conds, sizeof(tmp.conds));
+    char err[192];
+    if (resolve_where_conds(&part, &tmp, resolved, err, sizeof(err)) != 0)
+    {
+        fprintf(stderr, "%s\n", err);
+        jc->rc = -1;
+        return -1;
+    }
+    int root = jc->st->join_on_root[join_i];
+    if (root < 0)
+    {
+        return 1;
+    }
+    return where_wexpr_match(&jc->jdesc, jc->jrow, jc->st->on_wexpr, root, resolved);
+}
+
+static int join_walk(join_ctx_t *jc, int join_i);
+
+static int join_scan_right(join_ctx_t *jc, int join_i)
+{
+    int ti = join_i + 1;
+    pager_t *pg = jc->pg[ti];
+    db_header_t *hdr = &jc->hdr[ti];
+    uint32_t page = hdr->data_first;
+    int matched = 0;
+    while (page != 0)
+    {
+        unsigned char *p = NULL;
+        if (pg->get(pg, page, &p) != 0)
+        {
+            jc->rc = -2;
+            return -1;
+        }
+        page_hdr_t *h = page_hdr(p);
+        uint32_t next = h->next_page;
+        for (uint32_t s = 0; s < h->n_slots; s++)
+        {
+            const unsigned char *row = p + page_slot_off(s, hdr->row_size);
+            if (!row_view_alive(&jc->tdesc[ti], row))
+            {
+                continue;
+            }
+            if (pg->lock_row(pg, page, (uint16_t)s, LOCK_SHARED) != 0)
+            {
+                jc->rc = -1;
+                return -1;
+            }
+            if (row_join_put(&jc->jdesc, jc->jrow, jc->col0[ti], &jc->tdesc[ti], row, 0) != 0)
+            {
+                jc->rc = -2;
+                return -1;
+            }
+            int prefix = jc->col0[ti] + jc->tdesc[ti].ncols;
+            int on = join_on_match(jc, join_i, prefix);
+            if (on < 0)
+            {
+                return -1;
+            }
+            if (!on)
+            {
+                continue;
+            }
+            matched = 1;
+            int wr = join_walk(jc, join_i + 1);
+            if (wr != 0)
+            {
+                return wr;
+            }
+        }
+        page = next;
+    }
+    if (!matched && jc->st->join_left[join_i])
+    {
+        if (row_join_put(&jc->jdesc, jc->jrow, jc->col0[ti], &jc->tdesc[ti], NULL, 1) != 0)
+        {
+            jc->rc = -2;
+            return -1;
+        }
+        return join_walk(jc, join_i + 1);
+    }
+    return 0;
+}
+
+static int join_walk(join_ctx_t *jc, int join_i)
+{
+    if (join_i >= jc->st->njoins)
+    {
+        return join_emit_if_ok(jc);
+    }
+    return join_scan_right(jc, join_i);
+}
+
+static int exec_join_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0,
+                        exec_row_cb cb, void *ctx)
+{
+    join_ctx_t jc;
+    memset(&jc, 0, sizeof(jc));
+    jc.db_path = db_path;
+    jc.txn = txn;
+    jc.st = st;
+    jc.cb = cb;
+    jc.ctx = ctx;
+    jc.rs = *st;
+
+    const char *tname = (st->table[0] != '\0') ? st->table : DEFAULT_TABLE;
+    jc.pg[0] = open_table(db_path, txn, tname, 0, &jc.hdr[0], &jc.tdesc[0]);
+    if (jc.pg[0] == NULL)
+    {
+        return -2;
+    }
+    if (row_desc_join_begin(&jc.jdesc, &jc.tdesc[0], join_qual_name(st, 0)) != 0)
+    {
+        jc.pg[0]->close(jc.pg[0]);
+        fprintf(stderr, "JOIN 列数超过上限\n");
+        return -1;
+    }
+    jc.col0[0] = 0;
+    for (int i = 0; i < st->njoins; i++)
+    {
+        jc.col0[i + 1] = jc.jdesc.ncols;
+        jc.pg[i + 1] = open_table(db_path, txn, st->join_table[i], 0, &jc.hdr[i + 1], &jc.tdesc[i + 1]);
+        if (jc.pg[i + 1] == NULL)
+        {
+            for (int k = 0; k <= i; k++)
+            {
+                if (jc.pg[k] != NULL)
+                {
+                    jc.pg[k]->close(jc.pg[k]);
+                }
+            }
+            return -2;
+        }
+        if (row_desc_join_add(&jc.jdesc, &jc.tdesc[i + 1], join_qual_name(st, i + 1)) != 0)
+        {
+            for (int k = 0; k <= i + 1; k++)
+            {
+                jc.pg[k]->close(jc.pg[k]);
+            }
+            fprintf(stderr, "JOIN 列数超过上限\n");
+            return -1;
+        }
+    }
+    jc.jrow = (unsigned char *)calloc(1, jc.jdesc.row_size ? jc.jdesc.row_size : 1);
+    if (jc.jrow == NULL)
+    {
+        for (int k = 0; k <= st->njoins; k++)
+        {
+            jc.pg[k]->close(jc.pg[k]);
+        }
+        return -2;
+    }
+    char rerr[192];
+    if (stmt_resolve(&jc.rs, &jc.jdesc, rerr, sizeof(rerr)) != 0)
+    {
+        fprintf(stderr, "%s\n", rerr);
+        jc.rc = -1;
+        goto done;
+    }
+    if (jc.rs.where_root >= 0 &&
+        resolve_where_conds(&jc.jdesc, &jc.rs, jc.wconds, rerr, sizeof(rerr)) != 0)
+    {
+        fprintf(stderr, "%s\n", rerr);
+        jc.rc = -1;
+        goto done;
+    }
+
+    uint32_t page = jc.hdr[0].data_first;
+    while (page != 0 && jc.rc == 0)
+    {
+        unsigned char *p = NULL;
+        if (jc.pg[0]->get(jc.pg[0], page, &p) != 0)
+        {
+            jc.rc = -2;
+            break;
+        }
+        page_hdr_t *h = page_hdr(p);
+        uint32_t next = h->next_page;
+        for (uint32_t s = 0; s < h->n_slots; s++)
+        {
+            const unsigned char *row = p + page_slot_off(s, jc.hdr[0].row_size);
+            if (!row_view_alive(&jc.tdesc[0], row))
+            {
+                continue;
+            }
+            if (jc.pg[0]->lock_row(jc.pg[0], page, (uint16_t)s, LOCK_SHARED) != 0)
+            {
+                jc.rc = -1;
+                break;
+            }
+            memset(jc.jrow, 0, jc.jdesc.row_size);
+            if (row_join_put(&jc.jdesc, jc.jrow, 0, &jc.tdesc[0], row, 0) != 0)
+            {
+                jc.rc = -2;
+                break;
+            }
+            int wr = join_walk(&jc, 0);
+            if (wr < 0)
+            {
+                break;
+            }
+            if (wr > 0)
+            {
+                page = 0;
+                break;
+            }
+        }
+        if (page == 0)
+        {
+            break;
+        }
+        page = next;
+    }
+    fprintf(stderr, "查询用时: %.3f ms (JOIN 扫描 %llu 行)\n", elapsed_ms(&t0),
+            (unsigned long long)jc.emitted);
+done:
+    free(jc.jrow);
+    for (int k = 0; k <= st->njoins; k++)
+    {
+        if (jc.pg[k] != NULL)
+        {
+            jc.pg[k]->close(jc.pg[k]);
+        }
+    }
+    return jc.rc;
+}
+
 int exec_query_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct timespec t0,
                   exec_row_cb cb, void *ctx)
 {
@@ -405,6 +805,7 @@ int exec_query_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct time
         inner.has_order = 0;
         inner.norder = 0;
         inner.limit = 0;
+        inner.offset = 0;
         int rc = exec_query_cb(db_path, txn, &inner, t0, vec_collect, &vec);
         if (rc == 0 && vec.n > 0)
         {
@@ -425,11 +826,17 @@ int exec_query_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct time
                 qsort(vec.v, vec.n, vec.row_size, cmp_row_bytes);
             }
             uint64_t n = vec.n;
-            if (st->limit > 0 && n > (uint64_t)st->limit)
+            uint64_t start = (st->offset > 0) ? (uint64_t)st->offset : 0;
+            if (start > n)
             {
-                n = (uint64_t)st->limit;
+                start = n;
             }
-            for (uint64_t i = 0; i < n; i++)
+            uint64_t end = n;
+            if (st->limit > 0 && end > start + (uint64_t)st->limit)
+            {
+                end = start + (uint64_t)st->limit;
+            }
+            for (uint64_t i = start; i < end; i++)
             {
                 if (emit_row(&vec.desc, vec.v + (size_t)i * vec.row_size, cb, ctx) != 0)
                 {
@@ -459,6 +866,10 @@ int exec_query_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct time
         pc.bad = 0;
         int rc = exec_query_cb(db_path, txn, &base, t0, pred_collect, &pc);
         return (pc.bad || rc < 0) ? -1 : ((rc == 1) ? 0 : rc);
+    }
+    if (st->njoins > 0)
+    {
+        return exec_join_cb(db_path, txn, st, t0, cb, ctx);
     }
     if (!st->has_where)
     {
@@ -648,6 +1059,7 @@ int exec_scan_all_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct t
     }
     const stmt_t *sst = &rs;
     uint32_t page = hdr.data_first;
+    uint64_t matched = 0;
     uint64_t emitted = 0;
     int rc = 0;
     while (page != 0)
@@ -696,6 +1108,11 @@ int exec_scan_all_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct t
             {
                 continue;
             }
+            matched++;
+            if (sst->offset > 0 && matched <= (uint64_t)sst->offset)
+            {
+                continue;
+            }
             rc = emit_row(&desc, row, cb, ctx);
             if (rc != 0)
             {
@@ -741,6 +1158,7 @@ int exec_range_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct time
         return -1;
     }
     uint64_t emitted = 0;
+    uint64_t seen = 0;
     int rc = 0;
     if (!st->has_hi || st->qid_hi >= st->qid)
     {
@@ -816,6 +1234,11 @@ int exec_range_cb(const char *db_path, txn_t *txn, const stmt_t *st, struct time
                         fprintf(stderr, "索引与数据不一致，请重建索引\n");
                         rc = -1;
                         break;
+                    }
+                    seen++;
+                    if (st->offset > 0 && seen <= (uint64_t)st->offset)
+                    {
+                        continue;
                     }
                     if (emit_row(&desc, rec_row, cb, ctx) != 0)
                     {
@@ -1294,12 +1717,39 @@ int exec_aggregate_cb_mask(const char *db_path, txn_t *txn, const stmt_t *st, st
     /* 目标表描述符：即使候选行为空（空集聚合）也可用于按 schema 解析列名 */
     db_header_t hdr0;
     row_desc_t desc;
-    pager_t *pg0 = open_db(db_path, txn, st, 0, &hdr0, &desc);
-    if (pg0 == NULL)
+    if (st->njoins > 0)
     {
-        return -2;
+        const char *left = (st->table[0] != '\0') ? st->table : DEFAULT_TABLE;
+        const char *qual = (st->table_alias[0] != '\0') ? st->table_alias : left;
+        row_desc_t one;
+        pager_t *pg0 = open_table(db_path, txn, left, 0, &hdr0, &one);
+        if (pg0 == NULL || row_desc_join_begin(&desc, &one, qual) != 0)
+        {
+            if (pg0 != NULL) pg0->close(pg0);
+            return -2;
+        }
+        pg0->close(pg0);
+        for (int i = 0; i < st->njoins; i++)
+        {
+            const char *jq = (st->join_alias[i][0] != '\0') ? st->join_alias[i] : st->join_table[i];
+            pager_t *pgj = open_table(db_path, txn, st->join_table[i], 0, &hdr0, &one);
+            if (pgj == NULL || row_desc_join_add(&desc, &one, jq) != 0)
+            {
+                if (pgj != NULL) pgj->close(pgj);
+                return -2;
+            }
+            pgj->close(pgj);
+        }
     }
-    pg0->close(pg0);
+    else
+    {
+        pager_t *pg0 = open_db(db_path, txn, st, 0, &hdr0, &desc);
+        if (pg0 == NULL)
+        {
+            return -2;
+        }
+        pg0->close(pg0);
+    }
 
     /* v7.0 第3步：列名按目标表 schema 解析（分组列 / 聚合参数 / HAVING / 多列 ORDER BY / 普通列项） */
     stmt_t rs = *st;
@@ -1318,6 +1768,7 @@ int exec_aggregate_cb_mask(const char *db_path, txn_t *txn, const stmt_t *st, st
     inner.has_order = 0;
     inner.norder = 0;
     inner.limit = 0;
+    inner.offset = 0;
     inner.nproj = 0;
 
     int rc = exec_query_cb(db_path, txn, &inner, t0, vec_collect, &vec);
@@ -1329,6 +1780,10 @@ int exec_aggregate_cb_mask(const char *db_path, txn_t *txn, const stmt_t *st, st
     {
         free(vec.v);
         return rc;
+    }
+    if (vec.has_desc)
+    {
+        desc = vec.desc;
     }
 
     int emitted = 0;
@@ -1895,10 +2350,47 @@ static int resolve_where_conds(const row_desc_t *d, const stmt_t *st, stmt_cond_
         out[i] = *in;
         out[i].col = col;
         out[i].ival = 0;
+        out[i].rhs_col = -1;
         if (in->op == FILT_LIKE && d->cols[col].kind != ROW_COL_TEXT)
         {
             snprintf(err, cap, "LIKE 只支持文本列: %s", in->col_name);
             return -1;
+        }
+        if (in->op == FILT_IS_NULL || in->op == FILT_IS_NOT_NULL)
+        {
+            continue;
+        }
+        if (in->rhs_is_col)
+        {
+            int rc = row_desc_col_index(d, in->rhs_name);
+            if (rc < 0)
+            {
+                snprintf(err, cap, "未知列: %s", in->rhs_name);
+                return -1;
+            }
+            out[i].rhs_col = rc;
+            continue;
+        }
+        if (in->op == FILT_IN)
+        {
+            if (d->cols[col].kind == ROW_COL_INT)
+            {
+                for (int k = 0; k < in->in_n; k++)
+                {
+                    char *end = NULL;
+                    errno = 0;
+                    long long v = strtoll(in->in_vals[k], &end, 10);
+                    if (in->in_vals[k][0] == '\0' || end == in->in_vals[k] || *end != '\0' ||
+                        errno == ERANGE)
+                    {
+                        snprintf(err, cap, "列 %s 需要 int64 整数，当前: %s", in->col_name,
+                                 in->in_vals[k]);
+                        return -1;
+                    }
+                    out[i].in_num[k] = (int64_t)v;
+                }
+            }
+            continue;
         }
         if (d->cols[col].kind == ROW_COL_INT)
         {
@@ -1926,8 +2418,7 @@ static int where_conds_match(const row_desc_t *d, const unsigned char *row,
     int cur = 0;
     for (int i = 0; i < n; i++)
     {
-        int m = pred_match_value(d, row, conds[i].col, conds[i].op, conds[i].ival,
-                                 conds[i].sval);
+        int m = pred_match_cond(d, row, &conds[i]);
         if (i == 0)
         {
             cur = m;
@@ -1960,10 +2451,7 @@ static int where_wexpr_match(const row_desc_t *d, const unsigned char *row,
         {
             return 0;
         }
-        return pred_match_value(d, row, conds[n->cond_index].col,
-                                conds[n->cond_index].op,
-                                conds[n->cond_index].ival,
-                                conds[n->cond_index].sval);
+        return pred_match_cond(d, row, &conds[n->cond_index]);
     case WEX_AND:
         return where_wexpr_match(d, row, nodes, n->left, conds) &&
                where_wexpr_match(d, row, nodes, n->right, conds);

@@ -20,5 +20,4 @@
 .workbuddy/
 
 # Java / Maven
-target/
-*.class
+java/

@@ -19,7 +19,8 @@
  *   decimal(p,s) 按定点十进制规范化（补足小数位、带符号位宽度）
  *   varchar(n)/char(n) 按字节截断校验
  *   date 存 "YYYY-MM-DD"
- *   int 存十进制文本
+ *   int 存十进制文本（宽度 11）
+ *   bigint 存十进制文本（宽度 20，覆盖 INT64_MIN..INT64_MAX）
  */
 
 #define GEN_MAX_COLS 32
@@ -36,8 +37,11 @@ typedef enum
     GCOL_INT = 2,
     GCOL_VARCHAR = 3,
     GCOL_CHAR = 4,
-    GCOL_DATE = 5
+    GCOL_DATE = 5,
+    GCOL_BIGINT = 6
 } gcol_type_t;
+
+#define GCOL_IS_INT(t) ((t) == GCOL_INT || (t) == GCOL_BIGINT)
 
 typedef struct
 {

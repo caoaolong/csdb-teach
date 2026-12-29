@@ -12,10 +12,13 @@
  * 打开表拿到 row_desc_t 之后由 stmt_resolve() 按目标表 schema 解析成下标。 */
 #define STMT_MAX_COLS GEN_MAX_COLS
 #define STMT_MAX_ORDER 8
-#define STMT_MAX_CONDS 16
-#define STMT_MAX_WEXPR 48
+#define STMT_MAX_CONDS 32
+#define STMT_MAX_WEXPR 64
 #define STMT_MAX_UPD GEN_MAX_COLS
 #define STMT_MAX_INS_ROWS 16
+#define STMT_COLREF_LEN 64
+#define STMT_MAX_JOINS 2
+#define STMT_MAX_IN 16
 
 /* 语句类型 */
 typedef enum
@@ -69,17 +72,26 @@ typedef enum
     FILT_GE,
     FILT_LT,
     FILT_LE,
-    FILT_LIKE
+    FILT_LIKE,
+    FILT_IN,
+    FILT_IS_NULL,
+    FILT_IS_NOT_NULL
 } filter_op_t;
 
 struct stmt_cond_s
 {
-    char col_name[GEN_NAME_LEN];
+    char col_name[STMT_COLREF_LEN];
     filter_op_t op;
     int val_num;
     char sval[256];
     int col; /* 执行期解析后的列下标 */
     int64_t ival;
+    int rhs_is_col; /* 1=右侧是列引用（JOIN ON a.x = b.y） */
+    char rhs_name[STMT_COLREF_LEN];
+    int rhs_col; /* 执行期解析后的右侧列下标；-1=字面量 */
+    int in_n;
+    char in_vals[STMT_MAX_IN][128];
+    int64_t in_num[STMT_MAX_IN];
 };
 
 /* WHERE 表达式树：支持 AND/OR/NOT 与括号；叶子通过 cond_index 引用扁平 conds。 */
@@ -106,19 +118,19 @@ typedef struct
     filter_op_t op;
     int64_t ival;                 /* 整型/小数比较值 */
     char sval[256];               /* 原始值文本（int 列由 stmt_resolve 解析成 ival） */
-    char col_name[GEN_NAME_LEN];  /* 解析期只存列名 */
+    char col_name[STMT_COLREF_LEN];  /* 解析期只存列名 */
     int val_num;                  /* 1=值 token 是数字字面量 */
 } stmt_pred_t;
 
 /* ORDER BY 单列（v7.0 第3步起支持多列） */
 typedef struct
 {
-    char col_name[GEN_NAME_LEN]; /* 普通列排序项列名 */
+    char col_name[STMT_COLREF_LEN]; /* 普通列排序项列名 */
     int col;                     /* 执行期解析后的列下标 */
     int desc;                    /* 1=DESC */
     int order_is_agg;            /* 1=聚合表达式排序（分组查询） */
     int order_agg_func;          /* agg_func_t */
-    char agg_col_name[GEN_NAME_LEN]; /* 聚合参数列名；空串 = COUNT(*) */
+    char agg_col_name[STMT_COLREF_LEN]; /* 聚合参数列名；空串 = COUNT(*) */
     int order_agg_col;           /* 聚合参数列下标；-1 = COUNT(*) */
 } stmt_order_t;
 
@@ -138,7 +150,7 @@ typedef struct
 {
     int active;            /* 是否存在 HAVING */
     int func;              /* agg_func_t */
-    char col_name[GEN_NAME_LEN]; /* 聚合参数列名；空串 = COUNT(*) */
+    char col_name[STMT_COLREF_LEN]; /* 聚合参数列名；空串 = COUNT(*) */
     int col;               /* 聚合参数列；-1 = COUNT(*) */
     filter_op_t op;
     double dval;           /* 数值阈值（AVG 可为小数） */
@@ -165,8 +177,9 @@ typedef struct
     int has_hi;               /* 区间：1=有上界 qid_hi */
     int64_t qid_hi;           /* 区间上界（含） */
     int limit;                /* 0=不限；>0=最多输出行数 */
+    int offset;               /* LIMIT offset,count / LIMIT n OFFSET m 的跳过行数 */
     int proj[STMT_MAX_COLS];  /* 列投影下标（执行期解析）；nproj=0 表示 * */
-    char proj_name[STMT_MAX_COLS][GEN_NAME_LEN]; /* 列投影列名（解析期填） */
+    char proj_name[STMT_MAX_COLS][STMT_COLREF_LEN]; /* 列投影列名（解析期填） */
     int nproj;
     int explain;              /* 1=EXPLAIN：只生成执行计划，不真正执行 */
     int distinct;             /* 1=SELECT DISTINCT（按投影结果去重） */
@@ -174,26 +187,37 @@ typedef struct
     int nagg;                 /* 聚合项个数 */
     agg_func_t agg_func[STMT_MAX_COLS];  /* 每项聚合函数 */
     int agg_col[STMT_MAX_COLS];          /* 聚合参数列下标；-1 表示 COUNT(*) */
-    char agg_col_name[STMT_MAX_COLS][GEN_NAME_LEN]; /* 聚合参数列名；空串=COUNT(*) */
+    char agg_col_name[STMT_MAX_COLS][STMT_COLREF_LEN]; /* 聚合参数列名；空串=COUNT(*) */
     int nsel;                 /* SELECT 列表项数（聚合/分组混排时的输出顺序） */
     int sel_is_agg[STMT_MAX_COLS]; /* 1=该项是聚合，0=普通列 */
     int sel_ref[STMT_MAX_COLS];    /* 聚合：agg 下标；列：列下标 */
-    char sel_col_name[STMT_MAX_COLS][GEN_NAME_LEN]; /* 普通列项列名 */
+    char sel_col_name[STMT_MAX_COLS][STMT_COLREF_LEN]; /* 普通列项列名 */
     int has_group;            /* 1=有 GROUP BY */
     int group_col;            /* 分组列（教学版仅单列，执行期解析） */
-    char group_col_name[GEN_NAME_LEN]; /* 分组列名 */
+    char group_col_name[STMT_COLREF_LEN]; /* 分组列名 */
     stmt_having_t having;     /* HAVING 聚合谓词 */
     int has_order;            /* ORDER BY 是否存在 */
     stmt_order_t order[STMT_MAX_ORDER]; /* ORDER BY 列表（v7.0 第3步多列） */
     int norder;               /* ORDER BY 项数 */
     char table[32];           /* 目标表名；空串表示默认表 students */
+    char table_alias[32];     /* FROM 表别名；空串表示无别名 */
+    int njoins;               /* JOIN 个数 */
+    int join_left[STMT_MAX_JOINS]; /* 1=LEFT JOIN，0=INNER JOIN */
+    char join_table[STMT_MAX_JOINS][32];
+    char join_alias[STMT_MAX_JOINS][32];
+    int on_nconds;
+    stmt_cond_t on_conds[STMT_MAX_CONDS];
+    int on_root;
+    int on_nwexpr;
+    stmt_wexpr_t on_wexpr[STMT_MAX_WEXPR];
+    int join_on_root[STMT_MAX_JOINS]; /* 每个 JOIN 自己的 ON 表达式根；-1=无 */
     char savepoint[32];       /* SAVEPOINT / ROLLBACK TO / RELEASE 的保存点名 */
     int is_filter;            /* STMT_QUERY：1=非 id 列过滤（扫描谓词） */
     int filter_col;           /* 过滤列下标（执行期解析） */
     filter_op_t filter_op;    /* 过滤比较符 */
     int64_t filter_int;       /* 整型列过滤值 */
     char filter_str[256];     /* 过滤值原始文本（文本列直接用；int 列由 stmt_resolve 解析） */
-    char filter_col_name[GEN_NAME_LEN]; /* 过滤列名 */
+    char filter_col_name[STMT_COLREF_LEN]; /* 过滤列名 */
     int filter_val_num;       /* 1=过滤值 token 是数字字面量 */
     int has_pred2;            /* AND/OR 第二谓词是否存在 */
     int or_flag;              /* 第二谓词连接词：1=OR，0=AND */
@@ -237,6 +261,7 @@ typedef struct
     char const_vals[STMT_MAX_COLS][256];
     char const_names[STMT_MAX_COLS][64];
     uint32_t const_nulls;                  /* bit i=1 表示第 i 个常量 SELECT 项为 NULL */
+    uint32_t const_nows;                   /* bit i=1 表示第 i 个常量项在执行时填当前时间 */
 
     /* ---- 扩展 UPDATE/DELETE ---- */
     int nupd;                               /* SET 赋值项数（0=兼容旧单列路径） */

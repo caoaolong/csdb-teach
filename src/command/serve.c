@@ -12,6 +12,7 @@
 #endif
 
 #include "catalog.h"
+#include "rowview.h"
 #include "devlog.h"
 #include "engine.h"
 #include "exec.h"
@@ -700,7 +701,12 @@ static int pool_start(server_t *server)
     for (int i = 0; i < WORKER_POOL_SIZE; i++)
     {
         pthread_t tid;
-        if (pthread_create(&tid, NULL, worker_main, server) != 0)
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 16u * 1024u * 1024u);
+        int crc = pthread_create(&tid, &attr, worker_main, server);
+        pthread_attr_destroy(&attr);
+        if (crc != 0)
         {
             return 1;
         }
@@ -1134,7 +1140,51 @@ typedef struct
     char **seen;
     size_t nseen;
     size_t seen_cap;
+    int distinct_seen;
 } sql_collect_t;
+
+static const char *sql_bare_label(const char *name)
+{
+    if (name == NULL)
+    {
+        return "";
+    }
+    const char *dot = strrchr(name, '.');
+    return (dot != NULL && dot[1] != '\0') ? dot + 1 : name;
+}
+
+static int sql_load_join_desc(const char *db_path, txn_t *txn, const stmt_t *st, row_desc_t *out)
+{
+    pager_t *pg = pager_open_txn(db_path, 0, txn);
+    if (pg == NULL)
+    {
+        return -1;
+    }
+    db_lib_t lib;
+    db_table_t tbl;
+    row_desc_t one;
+    const char *left = (st->table[0] != '\0') ? st->table : "students";
+    const char *qual = (st->table_alias[0] != '\0') ? st->table_alias : left;
+    int rc = -1;
+    if (db_lib_load(pg, &lib) == 0 && db_table_lookup(pg, &lib, left, &tbl) == 0 &&
+        row_desc_load(pg, &tbl.hdr, &one) == 0 &&
+        row_desc_join_begin(out, &one, qual) == 0)
+    {
+        rc = 0;
+        for (int i = 0; i < st->njoins && rc == 0; i++)
+        {
+            const char *jq = (st->join_alias[i][0] != '\0') ? st->join_alias[i] : st->join_table[i];
+            if (db_table_lookup(pg, &lib, st->join_table[i], &tbl) != 0 ||
+                row_desc_load(pg, &tbl.hdr, &one) != 0 ||
+                row_desc_join_add(out, &one, jq) != 0)
+            {
+                rc = -1;
+            }
+        }
+    }
+    pg->close(pg);
+    return rc;
+}
 
 static int distinct_is_dup(sql_collect_t *c, const char *csv)
 {
@@ -1215,13 +1265,6 @@ static int sql_collect_row(const row_view_t *rv, void *ctx)
         }
     }
 
-    /* DISTINCT + LIMIT：执行器不能先截断原始行；去重得到 N 个结果后跳过后续 */
-    if (c->st->distinct && c->st->limit > 0 &&
-        (size_t)c->rows.count >= (size_t)c->st->limit)
-    {
-        return 0;
-    }
-
     int dup = distinct_is_dup(c, csv);
     if (dup < 0)
     {
@@ -1230,6 +1273,19 @@ static int sql_collect_row(const row_view_t *rv, void *ctx)
     if (dup)
     {
         return 0;
+    }
+    /* DISTINCT 的 OFFSET/LIMIT 作用在去重后的结果上 */
+    if (c->st->distinct)
+    {
+        c->distinct_seen++;
+        if (c->st->offset > 0 && c->distinct_seen <= c->st->offset)
+        {
+            return 0;
+        }
+        if (c->st->limit > 0 && (size_t)c->rows.count >= (size_t)c->st->limit)
+        {
+            return 0;
+        }
     }
     return rows_push_mask(&c->rows, csv, nullmask);
 }
@@ -1272,6 +1328,9 @@ static const char *filter_op_sym(filter_op_t op)
     case FILT_LT: return "<";
     case FILT_LE: return "<=";
     case FILT_LIKE: return "LIKE";
+    case FILT_IN: return "IN";
+    case FILT_IS_NULL: return "IS NULL";
+    case FILT_IS_NOT_NULL: return "IS NOT NULL";
     }
     return "?";
 }
@@ -1715,6 +1774,10 @@ static void col_meta_from_desc(sql_col_meta_t *m, const char *label, const char 
             snprintf(m->type, sizeof(m->type), "int");
             m->length = 11;
             break;
+        case GCOL_BIGINT:
+            snprintf(m->type, sizeof(m->type), "bigint");
+            m->length = 20;
+            break;
         case GCOL_DECIMAL:
             snprintf(m->type, sizeof(m->type), "decimal");
             m->length = c->arg1 > 0 ? c->arg1 : 10;
@@ -1839,7 +1902,7 @@ static int build_query_meta_json(const stmt_t *qst, const row_desc_t *d,
         {
             int ci = (d != NULL) ? row_desc_col_index(d, qst->proj_name[i]) : -1;
             const char *label = (qst->proj_alias[i][0] != '\0') ? qst->proj_alias[i]
-                                                                : qst->proj_name[i];
+                                                                : sql_bare_label(qst->proj_name[i]);
             col_meta_from_desc(&metas[n], label, qst->proj_name[i], table, d, ci, sch, pk_col);
             metas[n].pk = (ci >= 0 && pk_col >= 0 && ci == pk_col) ? 1 : 0;
             n++;
@@ -1849,7 +1912,8 @@ static int build_query_meta_json(const stmt_t *qst, const row_desc_t *d,
     {
         for (int i = 0; i < d->ncols && i < STMT_MAX_COLS; i++)
         {
-            col_meta_from_desc(&metas[n], d->cols[i].name, d->cols[i].name, table, d, i,
+            col_meta_from_desc(&metas[n], sql_bare_label(d->cols[i].name),
+                               sql_bare_label(d->cols[i].name), table, d, i,
                                sch, pk_col);
             n++;
         }
@@ -2056,7 +2120,7 @@ static int prepare_schema_insert_row(pager_t *pg, const db_header_t *hdr,
                     return -1;
                 }
                 int64_t nv = found ? mx + 1 : 1;
-                if (nv > INT32_MAX)
+                if ((c->type != GCOL_BIGINT && nv > INT32_MAX) || nv < 0)
                 {
                     snprintf(err, cap, "自增列 %s 已超出整数范围", c->name);
                     return -1;
@@ -2109,7 +2173,7 @@ static int prepare_schema_insert_row(pager_t *pg, const db_header_t *hdr,
                 return -1;
             }
             int64_t nv = found ? mx + 1 : 1;
-            if (nv > INT32_MAX)
+            if ((c->type != GCOL_BIGINT && nv > INT32_MAX) || nv < 0)
             {
                 snprintf(err, cap, "自增列 %s 已超出整数范围", c->name);
                 return -1;
@@ -2557,7 +2621,7 @@ static int exec_alter_table(const char *db_path, const stmt_t *st,
     int pkcol = -1;
     for (int i = 0; i < nnew; i++)
     {
-        if (strcmp(ndefs[i].name, "id") == 0 && ndefs[i].type == GCOL_INT)
+        if (strcmp(ndefs[i].name, "id") == 0 && GCOL_IS_INT(ndefs[i].type))
         {
             pkcol = i;
             break;
@@ -2597,7 +2661,7 @@ static int exec_alter_table(const char *db_path, const stmt_t *st,
             {
                 const gcol_def_t *c = &ndefs[i];
                 int auto_col = (c->flags & GCOL_FLAG_AUTO_INC) ||
-                               ((c->flags & GCOL_FLAG_PRIMARY) && c->type == GCOL_INT);
+                               ((c->flags & GCOL_FLAG_PRIMARY) && GCOL_IS_INT(c->type));
                 if (auto_col)
                 {
                     snprintf(nr->vals[i], sizeof(nr->vals[i]), "%d", r + 1);
@@ -2914,6 +2978,27 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
     /* SELECT 常量（如 SELECT 1）：不需要数据库 */
     if (st.type == STMT_QUERY && st.is_const_select)
     {
+        if (st.const_nows != 0)
+        {
+            time_t nowt = time(NULL);
+            struct tm *tmv = localtime(&nowt);
+            char nb[32];
+            if (tmv != NULL)
+            {
+                strftime(nb, sizeof(nb), "%Y-%m-%d %H:%M:%S", tmv);
+            }
+            else
+            {
+                snprintf(nb, sizeof(nb), "1970-01-01 00:00:00");
+            }
+            for (int i = 0; i < st.nconst; i++)
+            {
+                if (st.const_nows & (1u << i))
+                {
+                    snprintf(st.const_vals[i], sizeof(st.const_vals[i]), "%s", nb);
+                }
+            }
+        }
         rows_t r;
         memset(&r, 0, sizeof(r));
         char line[4096];
@@ -3188,6 +3273,17 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
             }
             gpg->close(gpg);
         }
+        if (st.njoins > 0)
+        {
+            if (sql_load_join_desc(db_path, txn, &st, &q_desc) != 0)
+            {
+                return json_err("JOIN 表不存在或列数超过上限");
+            }
+            have_desc = 1;
+            have_sch = 0;
+            gen_table = 1;
+            pk_col = -1;
+        }
         if (!have_sch && have_desc && !q_desc.is_schema)
         {
             pk_col = row_desc_pk_col(&q_desc);
@@ -3201,7 +3297,6 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
                 return json_err(rerr);
             }
         }
-
         /* EXPLAIN：只生成计划，不执行 */
         if (qst.explain)
         {
@@ -3259,10 +3354,11 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
         memset(&sc, 0, sizeof(sc));
         sc.st = &qst;
         stmt_t distinct_scan = qst;
-        if (qst.distinct && qst.limit > 0)
+        if (qst.distinct && (qst.limit > 0 || qst.offset > 0))
         {
             /* 原始行 LIMIT 会让去重后数量不足；排序/扫描全部候选，去重时再截断 */
             distinct_scan.limit = 0;
+            distinct_scan.offset = 0;
         }
         int rc = exec_query_cb(db_path, txn, &distinct_scan, t0, sql_collect_row, &sc);
         clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -3295,11 +3391,11 @@ static char *server_exec_sql_parsed(server_t *server, const char *sql,
                 if (qst.nproj > 0)
                 {
                     col_label = (qst.proj_alias[i][0] != '\0') ? qst.proj_alias[i]
-                                                               : qst.proj_name[i];
+                                                               : sql_bare_label(qst.proj_name[i]);
                 }
                 else
                 {
-                    col_label = q_desc.cols[i].name;
+                    col_label = sql_bare_label(q_desc.cols[i].name);
                 }
                 n = snprintf(cols + pos, sizeof(cols) - pos, "%s\"%s\"",
                              i > 0 ? "," : "", col_label);
@@ -5414,6 +5510,16 @@ static char *server_describe_locked(server_t *server, const char *sql, session_s
             }
         }
         gpg->close(gpg);
+        if (st.njoins > 0)
+        {
+            if (sql_load_join_desc(db_path, sess->txn, &st, &q_desc) != 0)
+            {
+                return json_err("JOIN 表不存在或列数超过上限");
+            }
+            have_desc = 1;
+            have_sch = 0;
+            pk_col = -1;
+        }
         if (!have_desc)
         {
             return json_err("表不存在");
@@ -5455,11 +5561,12 @@ static char *server_describe_locked(server_t *server, const char *sql, session_s
             const char *lab;
             if (qst.nproj > 0)
             {
-                lab = (qst.proj_alias[i][0] != '\0') ? qst.proj_alias[i] : qst.proj_name[i];
+                lab = (qst.proj_alias[i][0] != '\0') ? qst.proj_alias[i]
+                                                     : sql_bare_label(qst.proj_name[i]);
             }
             else
             {
-                lab = q_desc.cols[i].name;
+                lab = sql_bare_label(q_desc.cols[i].name);
             }
             w = snprintf(cols + pos, sizeof(cols) - pos, "%s\"%s\"", i > 0 ? "," : "", lab);
             if (w < 0 || (size_t)w >= sizeof(cols) - pos) return json_err("内存不足");
