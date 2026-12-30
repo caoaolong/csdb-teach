@@ -13,6 +13,10 @@
  */
 int cache_persist_rdb_save(cache_server_t *s, int background);
 int cache_persist_rdb_load(cache_server_t *s);
+/* 把当前数据集序列化为 CSDBRDB1 格式内存快照（调用者持有全局锁；失败返回 NULL） */
+sds_t *cache_persist_rdb_serialize(cache_server_t *s);
+/* 从内存缓冲加载 CSDBRDB1 快照（全量复制用；调用者负责先清空旧数据） */
+int cache_persist_rdb_load_buffer(cache_server_t *s, const unsigned char *data, size_t len);
 int cache_persist_aof_rewrite(cache_server_t *s);
 int cache_persist_aof_load(cache_server_t *s);
 void cache_persist_aof_feed(cache_server_t *s, int dbidx, int argc, sds_t **argv);

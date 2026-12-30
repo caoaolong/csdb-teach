@@ -2,12 +2,15 @@
 #include "cache_cmd.h"
 #include "cache_script.h"
 #include "cache_persist.h"
+#include "cache_repl.h"
 #include "cache_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <time.h>
 #include <stdint.h>
 
@@ -156,7 +159,7 @@ static void cmd_hello(cache_server_t *s, cache_client_t *c, int argc, sds_t **ar
     c->w.bulk_cstr(&c->w, "mode");
     c->w.bulk_cstr(&c->w, "standalone");
     c->w.bulk_cstr(&c->w, "role");
-    c->w.bulk_cstr(&c->w, "master");
+    c->w.bulk_cstr(&c->w, s->repl_mode ? "replica" : "master");
     c->w.bulk_cstr(&c->w, "modules");
     c->w.array(&c->w, 0);
 }
@@ -275,6 +278,11 @@ static int cfg_collect(cache_server_t *s, cfg_entry_t *out, int max)
         n++;
     }
     if (n < max) {
+        out[n].name = "maxmemory-samples";
+        snprintf(out[n].val, sizeof(out[n].val), "%d", s->maxmemory_samples);
+        n++;
+    }
+    if (n < max) {
         out[n].name = "timeout";
         snprintf(out[n].val, sizeof(out[n].val), "%d", s->timeout_sec);
         n++;
@@ -304,6 +312,21 @@ static int cfg_collect(cache_server_t *s, cfg_entry_t *out, int max)
         snprintf(out[n].val, sizeof(out[n].val), "536870912");
         n++;
     }
+    if (n < max) {
+        out[n].name = "replica-read-only";
+        snprintf(out[n].val, sizeof(out[n].val), "%s", s->replica_read_only ? "yes" : "no");
+        n++;
+    }
+    if (n < max) {
+        out[n].name = "masterauth";
+        snprintf(out[n].val, sizeof(out[n].val), "%s", s->masterauth);
+        n++;
+    }
+    if (n < max) {
+        out[n].name = "repl-backlog-size";
+        snprintf(out[n].val, sizeof(out[n].val), "%lld", s->repl_backlog_size);
+        n++;
+    }
     return n;
 }
 
@@ -315,6 +338,38 @@ static sds_t sds_view(const char *p)
     v.alloc = v.len + 1;
     v.buf = (char *)p;
     return v;
+}
+
+/* 解析 Redis 风格内存大小：10mb / 512kb / 1g / 1024（b/k/kb/m/mb/g/gb，k=1000，kb=1024） */
+static int parse_memory_size(const sds_t *arg, long long *out)
+{
+    if (arg == NULL || arg->len == 0 || arg->len > 31) return 0;
+    char buf[32];
+    memcpy(buf, arg->buf, arg->len);
+    buf[arg->len] = '\0';
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(buf, &end, 10);
+    if (end == buf || errno == ERANGE || v < 0) return 0;
+    while (*end == ' ' || *end == '\t') end++;
+    long long mul = 1;
+    if (*end != '\0') {
+        char unit[4];
+        size_t ul = strlen(end);
+        if (ul >= sizeof(unit)) return 0;
+        for (size_t i = 0; i <= ul; i++) unit[i] = (char)tolower((unsigned char)end[i]);
+        if (strcmp(unit, "b") == 0) mul = 1;
+        else if (strcmp(unit, "k") == 0) mul = 1000LL;
+        else if (strcmp(unit, "kb") == 0) mul = 1024LL;
+        else if (strcmp(unit, "m") == 0) mul = 1000000LL;
+        else if (strcmp(unit, "mb") == 0) mul = 1048576LL;
+        else if (strcmp(unit, "g") == 0) mul = 1000000000LL;
+        else if (strcmp(unit, "gb") == 0) mul = 1073741824LL;
+        else return 0;
+    }
+    if (mul > 1 && v > LLONG_MAX / mul) return 0;
+    *out = v * mul;
+    return 1;
 }
 
 static void cmd_config(cache_server_t *s, cache_client_t *c, int argc, sds_t **argv)
@@ -377,17 +432,55 @@ static void cmd_config(cache_server_t *s, cache_client_t *c, int argc, sds_t **a
             c->w.simple(&c->w, "OK");
         } else if (ci_eq(argv[2], "maxmemory")) {
             long long v = 0;
-            if (cache_sds_to_ll(argv[3], &v) < 0 || v < 0) {
-                c->w.error(&c->w, "ERR CONFIG SET failed - argument couldn't be parsed into an integer");
+            if (!parse_memory_size(argv[3], &v)) {
+                c->w.error(&c->w, "ERR CONFIG SET failed (possibly related to argument 'maxmemory') - argument couldn't be parsed into an integer");
                 return;
             }
             s->maxmemory = v;
             c->w.simple(&c->w, "OK");
         } else if (ci_eq(argv[2], "maxmemory-policy")) {
+            char pol[32];
             size_t n = argv[3]->len;
-            if (n >= sizeof(s->maxmemory_policy)) n = sizeof(s->maxmemory_policy) - 1;
-            memcpy(s->maxmemory_policy, argv[3]->buf, n);
-            s->maxmemory_policy[n] = '\0';
+            if (n >= sizeof(pol)) n = sizeof(pol) - 1;
+            memcpy(pol, argv[3]->buf, n);
+            pol[n] = '\0';
+            if (!cache_evict_policy_valid(pol)) {
+                c->w.error(&c->w,
+                           "ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - argument(s) must be one of the following: volatile-lru, volatile-random, volatile-ttl, allkeys-lru, allkeys-random, noeviction");
+                return;
+            }
+            memcpy(s->maxmemory_policy, pol, n + 1);
+            c->w.simple(&c->w, "OK");
+        } else if (ci_eq(argv[2], "replica-read-only")) {
+            int on = ci_eq(argv[3], "yes") ? 1 : (ci_eq(argv[3], "no") ? 0 : -1);
+            if (on < 0) {
+                c->w.error(&c->w, "ERR CONFIG SET failed (possibly related to argument 'replica-read-only') - argument must be 'yes' or 'no'");
+                return;
+            }
+            s->replica_read_only = on;
+            c->w.simple(&c->w, "OK");
+        } else if (ci_eq(argv[2], "masterauth")) {
+            size_t n = argv[3]->len;
+            if (n >= sizeof(s->masterauth)) n = sizeof(s->masterauth) - 1;
+            memcpy(s->masterauth, argv[3]->buf, n);
+            s->masterauth[n] = '\0';
+            if (s->repl_mode) cache_repl_persist_config(s);
+            c->w.simple(&c->w, "OK");
+        } else if (ci_eq(argv[2], "repl-backlog-size")) {
+            long long v = 0;
+            if (!parse_memory_size(argv[3], &v) || v < 1024) {
+                c->w.error(&c->w, "ERR CONFIG SET failed (possibly related to argument 'repl-backlog-size') - argument must be a memory size >= 1024");
+                return;
+            }
+            s->repl_backlog_size = v;
+            c->w.simple(&c->w, "OK");
+        } else if (ci_eq(argv[2], "maxmemory-samples")) {
+            long long v = 0;
+            if (cache_sds_to_ll(argv[3], &v) < 0 || v < 1 || v > 64) {
+                c->w.error(&c->w, "ERR CONFIG SET failed (possibly related to argument 'maxmemory-samples') - argument must be between 1 and 64 inclusive");
+                return;
+            }
+            s->maxmemory_samples = (int)v;
             c->w.simple(&c->w, "OK");
         } else if (ci_eq(argv[2], "timeout")) {
             long long v = 0;
@@ -413,6 +506,7 @@ static void cmd_config(cache_server_t *s, cache_client_t *c, int argc, sds_t **a
         s->stat_hits = 0;
         s->stat_misses = 0;
         s->stat_expired = 0;
+        s->stat_evicted = 0;
         c->w.simple(&c->w, "OK");
     } else if (ci_eq(argv[1], "REWRITE")) {
         c->w.simple(&c->w, "OK");
@@ -443,22 +537,15 @@ static int info_wants(int argc, sds_t **argv, const char *section)
 
 static unsigned long long info_used_memory(cache_server_t *s)
 {
-    unsigned long long total = sizeof(*s) + 1024;
-    for (int i = 0; i < s->dbnum; i++) {
-        cache_db_t *db = s->dbs[i];
-        if (!db) continue;
-        dict_iter_t it;
-        dict_iter_init(db->dict, &it);
-        dict_entry_t *de;
-        while ((de = dict_iter_next(&it)) != NULL) {
-            sds_t *key = (sds_t *)de->key;
-            cache_obj_t *obj = (cache_obj_t *)de->val;
-            total += sizeof(dict_entry_t) + 32 + (key ? key->len + sizeof(sds_t) : 0);
-            if (obj) total += cache_obj_mem_usage(obj);
-        }
-        dict_iter_release(&it);
+    if (s == NULL)
+    {
+        return 0;
     }
-    return total;
+    if (s->memory_recount != NULL && s->used_memory == 0)
+    {
+        s->memory_recount(s);
+    }
+    return s->used_memory;
 }
 
 static void cmd_info(cache_server_t *s, cache_client_t *c, int argc, sds_t **argv)
@@ -503,10 +590,11 @@ static void cmd_info(cache_server_t *s, cache_client_t *c, int argc, sds_t **arg
         sds_cat_printf(out, "used_memory:%llu\r\n", used);
         sds_cat_printf(out, "used_memory_human:%.2fK\r\n", (double)used / 1024.0);
         sds_cat_printf(out, "used_memory_rss:%llu\r\n", used);
-        sds_cat_printf(out, "used_memory_peak:%llu\r\n", used);
+        sds_cat_printf(out, "used_memory_peak:%llu\r\n", s->used_memory_peak);
         sds_cat_printf(out, "used_memory_dataset:%llu\r\n", used);
         sds_cat_printf(out, "maxmemory:%lld\r\n", s->maxmemory);
         sds_cat_printf(out, "maxmemory_policy:%s\r\n", s->maxmemory_policy);
+        sds_cat_printf(out, "maxmemory_samples:%d\r\n", s->maxmemory_samples);
         sds_cat_printf(out, "mem_fragmentation_ratio:1.00\r\n\r\n");
     }
     if (info_wants(argc, argv, "persistence")) {
@@ -528,6 +616,7 @@ static void cmd_info(cache_server_t *s, cache_client_t *c, int argc, sds_t **arg
         sds_cat_printf(out, "keyspace_hits:%llu\r\n", s->stat_hits);
         sds_cat_printf(out, "keyspace_misses:%llu\r\n", s->stat_misses);
         sds_cat_printf(out, "expired_keys:%llu\r\n", s->stat_expired);
+        sds_cat_printf(out, "evicted_keys:%llu\r\n", s->stat_evicted);
         sds_cat_printf(out, "pubsub_channels:%lu\r\n",
                        s->pub_channels ? s->pub_channels->count(s->pub_channels) : 0);
         sds_cat_printf(out, "pubsub_patterns:%lu\r\n\r\n",
@@ -535,13 +624,54 @@ static void cmd_info(cache_server_t *s, cache_client_t *c, int argc, sds_t **arg
     }
     if (info_wants(argc, argv, "replication")) {
         sds_cat_printf(out, "# Replication\r\n");
-        sds_cat_printf(out, "role:master\r\n");
-        sds_cat_printf(out, "connected_slaves:0\r\n");
-        sds_cat_printf(out, "master_replid:csdbmcache000000000000000000000000000000\r\n");
-        sds_cat_printf(out, "master_replid2:0000000000000000000000000000000000000000\r\n");
-        sds_cat_printf(out, "master_repl_offset:0\r\n");
-        sds_cat_printf(out, "second_repl_offset:-1\r\n");
-        sds_cat_printf(out, "repl_backlog_active:0\r\n\r\n");
+        if (!s->repl_mode) {
+            int nsl = 0;
+            for (cache_client_t *t = s->clients; t; t = t->next) {
+                if ((t->flags & CACHE_CLIENT_REPLICA) && t->repl_online) nsl++;
+            }
+            sds_cat_printf(out, "role:master\r\n");
+            sds_cat_printf(out, "connected_slaves:%d\r\n", nsl);
+            int idx = 0;
+            for (cache_client_t *t = s->clients; t; t = t->next) {
+                if (!((t->flags & CACHE_CLIENT_REPLICA) && t->repl_online)) continue;
+                long long lag = 0;
+                if (t->repl_last_ack_ms > 0 && now > t->repl_last_ack_ms)
+                    lag = (long long)((now - t->repl_last_ack_ms) / 1000);
+                sds_cat_printf(out, "slave%d:ip=127.0.0.1,port=%d,state=online,offset=%lld,lag=%lld\r\n",
+                               idx++, t->repl_listening_port, t->repl_ack_offset, lag);
+            }
+            sds_cat_printf(out, "master_replid:%s\r\n", s->repl_id);
+            sds_cat_printf(out, "master_replid2:0000000000000000000000000000000000000000\r\n");
+            sds_cat_printf(out, "master_repl_offset:%lld\r\n", s->master_repl_offset);
+            sds_cat_printf(out, "second_repl_offset:-1\r\n");
+            sds_cat_printf(out, "repl_backlog_active:%d\r\n", s->repl_backlog && s->repl_backlog->len > 0 ? 1 : 0);
+            sds_cat_printf(out, "repl_backlog_size:%lld\r\n", s->repl_backlog_size);
+            sds_cat_printf(out, "repl_backlog_first_byte_offset:%lld\r\n", s->repl_backlog_first_offset);
+            sds_cat_printf(out, "repl_backlog_histlen:%zu\r\n\r\n",
+                           s->repl_backlog ? s->repl_backlog->len : 0);
+        } else {
+            long long since = -1;
+            if (s->master_link_status && s->master_last_io_ms > 0 && now >= s->master_last_io_ms)
+                since = (long long)((now - s->master_last_io_ms) / 1000);
+            sds_cat_printf(out, "role:slave\r\n");
+            sds_cat_printf(out, "master_host:%s\r\n", s->master_host);
+            sds_cat_printf(out, "master_port:%d\r\n", s->master_port);
+            sds_cat_printf(out, "master_link_status:%s\r\n", s->master_link_status ? "up" : "down");
+            sds_cat_printf(out, "master_last_io_seconds_ago:%lld\r\n", since);
+            sds_cat_printf(out, "master_sync_in_progress:%d\r\n", s->master_sync_in_progress ? 1 : 0);
+            sds_cat_printf(out, "slave_read_repl_offset:%lld\r\n", s->master_repl_offset);
+            sds_cat_printf(out, "slave_repl_offset:%lld\r\n", s->master_repl_offset);
+            sds_cat_printf(out, "slave_priority:100\r\n");
+            sds_cat_printf(out, "slave_read_only:%d\r\n", s->replica_read_only ? 1 : 0);
+            sds_cat_printf(out, "replica_announced:1\r\n");
+            sds_cat_printf(out, "connected_slaves:0\r\n");
+            sds_cat_printf(out, "master_replid:%s\r\n",
+                           s->master_repl_id[0] ? s->master_repl_id : s->repl_id);
+            sds_cat_printf(out, "master_replid2:0000000000000000000000000000000000000000\r\n");
+            sds_cat_printf(out, "master_repl_offset:%lld\r\n", s->master_repl_offset);
+            sds_cat_printf(out, "second_repl_offset:-1\r\n");
+            sds_cat_printf(out, "repl_backlog_active:0\r\n\r\n");
+        }
     }
     if (info_wants(argc, argv, "cpu")) {
         sds_cat_printf(out, "# CPU\r\n");
@@ -592,6 +722,7 @@ static void flush_db_at(cache_server_t *s, int idx)
     if (s->touch_all_keys) s->touch_all_keys(s, idx);
     s->dbs[idx] = nd;
     if (old) cache_db_free(old);
+    if (s->memory_recount) s->memory_recount(s);
 }
 
 static void cmd_flushdb(cache_server_t *s, cache_client_t *c, int argc, sds_t **argv)
@@ -662,11 +793,37 @@ static void cmd_time(cache_server_t *s, cache_client_t *c, int argc, sds_t **arg
 
 static void cmd_role(cache_server_t *s, cache_client_t *c, int argc, sds_t **argv)
 {
-    (void)s; (void)argc; (void)argv;
-    c->w.array(&c->w, 3);
-    c->w.bulk_cstr(&c->w, "master");
-    c->w.integer(&c->w, 0);
-    c->w.array(&c->w, 0);
+    (void)argc; (void)argv;
+    if (!s->repl_mode) {
+        int nsl = 0;
+        for (cache_client_t *t = s->clients; t; t = t->next) {
+            if ((t->flags & CACHE_CLIENT_REPLICA) && t->repl_online) nsl++;
+        }
+        c->w.array(&c->w, 3);
+        c->w.bulk_cstr(&c->w, "master");
+        c->w.integer(&c->w, s->master_repl_offset);
+        c->w.array(&c->w, nsl);
+        for (cache_client_t *t = s->clients; t; t = t->next) {
+            if (!((t->flags & CACHE_CLIENT_REPLICA) && t->repl_online)) continue;
+            c->w.array(&c->w, 3);
+            c->w.bulk_cstr(&c->w, "127.0.0.1");
+            char pbuf[16];
+            snprintf(pbuf, sizeof(pbuf), "%d", t->repl_listening_port);
+            c->w.bulk_cstr(&c->w, pbuf);
+            char obuf[32];
+            snprintf(obuf, sizeof(obuf), "%lld", t->repl_ack_offset);
+            c->w.bulk_cstr(&c->w, obuf);
+        }
+        return;
+    }
+    const char *state = s->master_link_status ? "connected"
+                        : (s->master_sync_in_progress ? "sync" : "connect");
+    c->w.array(&c->w, 5);
+    c->w.bulk_cstr(&c->w, "slave");
+    c->w.bulk_cstr(&c->w, s->master_host);
+    c->w.integer(&c->w, s->master_port);
+    c->w.bulk_cstr(&c->w, state);
+    c->w.integer(&c->w, s->master_repl_offset);
 }
 
 static void cmd_readonly(cache_server_t *s, cache_client_t *c, int argc, sds_t **argv)
@@ -677,7 +834,6 @@ static void cmd_readonly(cache_server_t *s, cache_client_t *c, int argc, sds_t *
 
 static void cmd_wait(cache_server_t *s, cache_client_t *c, int argc, sds_t **argv)
 {
-    (void)s;
     if (argc < 3) return;
     long long numreplicas = 0, timeout = 0;
     if (cache_sds_to_ll(argv[1], &numreplicas) < 0 ||
@@ -685,7 +841,49 @@ static void cmd_wait(cache_server_t *s, cache_client_t *c, int argc, sds_t **arg
         c->w.error(&c->w, "ERR value is not an integer or out of range");
         return;
     }
-    c->w.integer(&c->w, 0);
+    if (numreplicas <= 0) {
+        c->w.integer(&c->w, 0);
+        return;
+    }
+    if (timeout < 0) timeout = 0;
+    long long target = c->last_write_offset;
+    /* 主动要求副本立即回报 ACK，避免等副本每秒一次的定时确认 */
+    cache_repl_request_ack(s);
+    struct timespec deadline;
+    timespec_get(&deadline, TIME_UTC);
+    if (timeout > 0) {
+        deadline.tv_sec += (time_t)(timeout / 1000);
+        deadline.tv_nsec += (long)(timeout % 1000) * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec += deadline.tv_nsec / 1000000000L;
+            deadline.tv_nsec %= 1000000000L;
+        }
+    }
+    for (;;) {
+        long long acked = 0;
+        for (cache_client_t *t = s->clients; t; t = t->next) {
+            if ((t->flags & CACHE_CLIENT_REPLICA) && t->repl_online &&
+                t->repl_ack_offset >= target) {
+                acked++;
+            }
+        }
+        if (acked >= numreplicas) {
+            c->w.integer(&c->w, acked);
+            return;
+        }
+        if (timeout == 0) {
+            pthread_cond_wait(&s->block_cv, &s->lock);
+        } else {
+            struct timespec nowts;
+            timespec_get(&nowts, TIME_UTC);
+            if (nowts.tv_sec > deadline.tv_sec ||
+                (nowts.tv_sec == deadline.tv_sec && nowts.tv_nsec >= deadline.tv_nsec)) {
+                c->w.integer(&c->w, acked);
+                return;
+            }
+            pthread_cond_timedwait(&s->block_cv, &s->lock, &deadline);
+        }
+    }
 }
 
 static void cmd_memory(cache_server_t *s, cache_client_t *c, int argc, sds_t **argv)
@@ -700,9 +898,13 @@ static void cmd_memory(cache_server_t *s, cache_client_t *c, int argc, sds_t **a
     } else if (ci_eq(argv[1], "PURGE")) {
         c->w.simple(&c->w, "OK");
     } else if (ci_eq(argv[1], "STATS")) {
-        c->w.map(&c->w, 1);
+        c->w.map(&c->w, 3);
         c->w.bulk_cstr(&c->w, "peak.allocated");
+        c->w.integer(&c->w, (long long)s->used_memory_peak);
+        c->w.bulk_cstr(&c->w, "total.allocated");
         c->w.integer(&c->w, (long long)info_used_memory(s));
+        c->w.bulk_cstr(&c->w, "evicted.keys");
+        c->w.integer(&c->w, (long long)s->stat_evicted);
     } else if (ci_eq(argv[1], "MALLOC-STATS")) {
         c->w.bulk_cstr(&c->w, "");
     } else if (ci_eq(argv[1], "HELP")) {
@@ -1041,11 +1243,12 @@ static void cmd_pubsub(cache_server_t *s, cache_client_t *c, int argc, sds_t **a
 static long command_table_count(void)
 {
     long n = 0;
-    const cache_cmd_def_t *tables[4] = {
+    const cache_cmd_def_t *tables[6] = {
         cache_cmd_table_core, cache_cmd_table_keys,
-        cache_cmd_table_coll, cache_cmd_table_admin
+        cache_cmd_table_coll, cache_cmd_table_admin, cache_cmd_table_repl,
+        cache_cmd_table_ext
     };
-    for (int t = 0; t < 4; t++)
+    for (int t = 0; t < 6; t++)
         for (const cache_cmd_def_t *d = tables[t]; d && d->name; d++) n++;
     return n;
 }
@@ -1072,16 +1275,17 @@ static void emit_command_def(cache_client_t *c, const cache_cmd_def_t *d)
 
 static void emit_all_commands(cache_client_t *c, int count_only)
 {
-    const cache_cmd_def_t *tables[4] = {
+    const cache_cmd_def_t *tables[6] = {
         cache_cmd_table_core, cache_cmd_table_keys,
-        cache_cmd_table_coll, cache_cmd_table_admin
+        cache_cmd_table_coll, cache_cmd_table_admin, cache_cmd_table_repl,
+        cache_cmd_table_ext
     };
     if (count_only) {
         c->w.integer(&c->w, command_table_count());
         return;
     }
     c->w.array(&c->w, command_table_count());
-    for (int t = 0; t < 4; t++)
+    for (int t = 0; t < 6; t++)
         for (const cache_cmd_def_t *d = tables[t]; d && d->name; d++)
             emit_command_def(c, d);
 }
@@ -1113,11 +1317,12 @@ static void cmd_command(cache_server_t *s, cache_client_t *c, int argc, sds_t **
         if (argc == 2) n = (int)command_table_count();
         c->w.map(&c->w, n);
         if (argc == 2) {
-            const cache_cmd_def_t *tables[4] = {
+            const cache_cmd_def_t *tables[6] = {
                 cache_cmd_table_core, cache_cmd_table_keys,
-                cache_cmd_table_coll, cache_cmd_table_admin
+                cache_cmd_table_coll, cache_cmd_table_admin, cache_cmd_table_repl,
+                cache_cmd_table_ext
             };
-            for (int t = 0; t < 4; t++)
+            for (int t = 0; t < 6; t++)
                 for (const cache_cmd_def_t *d = tables[t]; d && d->name; d++) {
                     c->w.bulk_cstr(&c->w, d->name);
                     c->w.map(&c->w, 0);
@@ -1189,8 +1394,8 @@ const cache_cmd_def_t cache_cmd_table_admin[] = {
     {"command", -1, CMD_READONLY | CMD_ALLOW_SUB, cmd_command},
     {"info", -1, CMD_READONLY, cmd_info},
     {"dbsize", 1, CMD_READONLY, cmd_dbsize},
-    {"flushdb", -1, CMD_WRITE, cmd_flushdb},
-    {"flushall", -1, CMD_WRITE, cmd_flushall},
+    {"flushdb", -1, CMD_WRITE | CMD_NO_MEMTRACK, cmd_flushdb},
+    {"flushall", -1, CMD_WRITE | CMD_NO_MEMTRACK, cmd_flushall},
     {"save", 1, CMD_ADMIN | CMD_READONLY | CMD_NOSCRIPT, cmd_save},
     {"bgsave", -1, CMD_ADMIN | CMD_READONLY | CMD_NOSCRIPT, cmd_bgsave},
     {"lastsave", 1, CMD_READONLY, cmd_lastsave},
@@ -1209,8 +1414,8 @@ const cache_cmd_def_t cache_cmd_table_admin[] = {
     {"punsubscribe", -1, CMD_READONLY | CMD_ALLOW_SUB | CMD_NOSCRIPT, cmd_punsubscribe},
     {"publish", 3, CMD_READONLY | CMD_NOSCRIPT, cmd_publish},
     {"pubsub", -2, CMD_READONLY | CMD_ALLOW_SUB, cmd_pubsub},
-    {"eval", -3, CMD_WRITE | CMD_NO_AOF | CMD_NOSCRIPT, cmd_eval},
-    {"evalsha", -3, CMD_WRITE | CMD_NO_AOF | CMD_NOSCRIPT, cmd_evalsha},
+    {"eval", -3, CMD_WRITE | CMD_NO_AOF | CMD_NOSCRIPT | CMD_NO_MEMTRACK, cmd_eval},
+    {"evalsha", -3, CMD_WRITE | CMD_NO_AOF | CMD_NOSCRIPT | CMD_NO_MEMTRACK, cmd_evalsha},
     {"script", -2, CMD_READONLY | CMD_NOSCRIPT, cache_script_cmd_script},
     {NULL, 0, 0, NULL}
 };

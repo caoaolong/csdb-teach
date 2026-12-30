@@ -87,18 +87,45 @@ int zset_remove(zset_t *zs, const sds_t *member);
 int zset_score(zset_t *zs, const sds_t *member, double *out);
 unsigned long zset_count(const zset_t *zs);
 
+/* ============ Stream 对象（简化版：有序条目数组） ============ */
+typedef struct cache_stream_entry
+{
+    uint64_t ms;
+    uint64_t seq;
+    int num_fields; /* field-value 对数量 */
+    sds_t **fields; /* 2*num_fields 个 sds，field/value 交替 */
+} cache_stream_entry_t;
+
+typedef struct cache_stream
+{
+    cache_stream_entry_t *entries;
+    size_t len;
+    size_t cap;
+    uint64_t last_ms;
+    uint64_t last_seq;
+    uint64_t entries_added;
+} cache_stream_t;
+
+cache_stream_t *cache_stream_new(void);
+void cache_stream_free(cache_stream_t *st);
+/* 追加一条记录：接管 fields 数组与其中所有 sds 的所有权（失败时也会释放） */
+int cache_stream_append(cache_stream_t *st, uint64_t ms, uint64_t seq, int num_fields, sds_t **fields);
+cache_stream_t *cache_stream_dup(const cache_stream_t *st);
+
 /* ============ 值对象（参考 Redis robj） ============ */
 #define CACHE_OBJ_STRING 0
 #define CACHE_OBJ_LIST 1
 #define CACHE_OBJ_SET 2
 #define CACHE_OBJ_ZSET 3
 #define CACHE_OBJ_HASH 4
+#define CACHE_OBJ_STREAM 5
 
 #define CACHE_ENC_EMBSTR 0
 #define CACHE_ENC_RAW 1
 #define CACHE_ENC_LIST 2
 #define CACHE_ENC_HT 3
 #define CACHE_ENC_SKIPLIST 4
+#define CACHE_ENC_STREAM 5
 
 typedef struct cache_obj
 {
@@ -106,6 +133,7 @@ typedef struct cache_obj
     unsigned char encoding;
     int refcount;
     uint64_t lru; /* 最近访问时间（毫秒），用于 OBJECT IDLETIME / 近似 LRU */
+    uint64_t uid; /* 实例唯一编号：内存计量据此区分“原地修改”与“对象替换” */
     union
     {
         sds_t *str;
@@ -113,6 +141,7 @@ typedef struct cache_obj
         dict_t *hash;
         dict_t *set;
         zset_t *zset;
+        cache_stream_t *stream;
     } ptr;
 } cache_obj_t;
 
@@ -122,11 +151,14 @@ cache_obj_t *cache_obj_new_list(void);
 cache_obj_t *cache_obj_new_hash(void);
 cache_obj_t *cache_obj_new_set(void);
 cache_obj_t *cache_obj_new_zset(void);
+cache_obj_t *cache_obj_new_stream(void);
 void cache_obj_free(cache_obj_t *obj);
 cache_obj_t *cache_obj_dup(const cache_obj_t *obj);
 const char *cache_obj_type_name(const cache_obj_t *obj);
 const char *cache_obj_encoding_name(const cache_obj_t *obj);
 size_t cache_obj_mem_usage(const cache_obj_t *obj);
+/* 一个顶层 key 的估算内存：字典项 + key sds + 值对象 */
+size_t cache_obj_key_mem_usage(const sds_t *key, const cache_obj_t *obj);
 void cache_obj_touch(cache_obj_t *obj);
 
 #endif

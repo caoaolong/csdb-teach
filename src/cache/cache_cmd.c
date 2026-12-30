@@ -112,13 +112,15 @@ const cache_cmd_def_t *cache_cmd_lookup(const sds_t *name)
     {
         return NULL;
     }
-    const cache_cmd_def_t *tables[4] = {
+    const cache_cmd_def_t *tables[6] = {
         cache_cmd_table_core,
         cache_cmd_table_keys,
         cache_cmd_table_coll,
         cache_cmd_table_admin,
+        cache_cmd_table_repl,
+        cache_cmd_table_ext,
     };
-    for (int t = 0; t < 4; t++)
+    for (int t = 0; t < 6; t++)
     {
         for (const cache_cmd_def_t *d = tables[t]; d->name != NULL; d++)
         {
@@ -185,7 +187,8 @@ static void multi_command(cache_server_t *s, cache_client_t *c, int argc, sds_t 
         return;
     }
     c->flags |= CACHE_CLIENT_MULTI;
-    c->flags &= ~(CACHE_CLIENT_DIRTY_CAS | CACHE_CLIENT_DIRTY_EXEC);
+    /* DIRTY_CAS 可能来自 WATCH 之后、MULTI 之前的写入（或淘汰/过期），必须保留到 EXEC 判定 */
+    c->flags &= ~CACHE_CLIENT_DIRTY_EXEC;
     c->w.simple(&c->w, "OK");
 }
 
@@ -365,13 +368,159 @@ const cache_cmd_def_t cache_cmd_table_core[] = {
 
 /* ================= 执行与分发 ================= */
 
+/* 写命令前后对 argv 中疑似 key 的对象做内存快照：
+ *   结构性增删由 server 的 db_add/db_set/db_delete/db_take 钩子计量；
+ *   对象原地扩容/缩容（uid 不变）时由这里补差值。 */
+typedef struct cmd_mem_snap
+{
+    dict_entry_t *entry;
+    uint64_t uid;
+    size_t bytes;
+} cmd_mem_snap_t;
+
+static void cmd_mem_snapshot(cache_server_t *s, int dbidx, int argc, sds_t **argv,
+                             cmd_mem_snap_t *out)
+{
+    for (int i = 0; i < argc; i++)
+    {
+        out[i].entry = NULL;
+        out[i].uid = 0;
+        out[i].bytes = 0;
+    }
+    if (s == NULL || dbidx < 0 || dbidx >= s->dbnum || s->dbs[dbidx] == NULL)
+    {
+        return;
+    }
+    cache_db_t *db = s->dbs[dbidx];
+    for (int i = 1; i < argc; i++)
+    {
+        if (argv[i] == NULL)
+        {
+            continue;
+        }
+        dict_entry_t *de = db->dict->find_entry(db->dict, argv[i]);
+        if (de == NULL)
+        {
+            continue;
+        }
+        const cache_obj_t *obj = (const cache_obj_t *)de->val;
+        out[i].entry = de;
+        out[i].uid = obj != NULL ? obj->uid : 0;
+        out[i].bytes = cache_obj_key_mem_usage((const sds_t *)de->key, obj);
+    }
+}
+
+static void cmd_mem_apply(cache_server_t *s, const cmd_mem_snap_t *before,
+                          const cmd_mem_snap_t *after, int argc)
+{
+    for (int i = 1; i < argc; i++)
+    {
+        if (before[i].uid == 0 || before[i].uid != after[i].uid)
+        {
+            continue; /* 新增/删除/被替换：已由 server 钩子计量 */
+        }
+        int dup = 0;
+        for (int j = 1; j < i; j++)
+        {
+            if (before[j].uid != 0 && before[j].entry == before[i].entry)
+            {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup)
+        {
+            continue;
+        }
+        if (after[i].bytes > before[i].bytes)
+        {
+            s->memory_add(s, after[i].bytes - before[i].bytes);
+        }
+        else if (after[i].bytes < before[i].bytes)
+        {
+            s->memory_sub(s, before[i].bytes - after[i].bytes);
+        }
+    }
+}
+
+/* 只可能释放内存（或被豁免 OOM）的写命令 */
+static int cmd_denyoom(const cache_cmd_def_t *cmd)
+{
+    if ((cmd->flags & CMD_WRITE) == 0)
+    {
+        return 0;
+    }
+    static const char *const free_only[] = {
+        "del", "unlink", "expire", "pexpire", "expireat", "pexpireat", "persist",
+        "rename", "renamenx", "move", "lpop", "rpop", "ltrim", "lrem", "srem", "spop",
+        "hdel", "zrem", "zremrangebyrank", "zremrangebyscore", "zremrangebylex",
+        "getdel", "getex", "flushdb", "flushall", NULL
+    };
+    for (int i = 0; free_only[i] != NULL; i++)
+    {
+        if (strcmp(cmd->name, free_only[i]) == 0)
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int cache_cmd_run(cache_server_t *s, cache_client_t *c, const cache_cmd_def_t *cmd,
                   int argc, sds_t **argv)
 {
     s->stat_commands++;
+    /* maxmemory：每命令前尝试淘汰；超限且策略为 noeviction/无可淘汰时拒绝占内存的写命令 */
+    if (s->maxmemory > 0 && !s->loading && !s->repl_mode && s->evict_if_needed != NULL)
+    {
+        int ok = s->evict_if_needed(s);
+        if (!ok && cmd_denyoom(cmd))
+        {
+            c->w.error(&c->w, "OOM command not allowed when used memory > 'maxmemory'.");
+            return 0;
+        }
+    }
+    int measure = (cmd->flags & CMD_WRITE) != 0 && (cmd->flags & CMD_NO_MEMTRACK) == 0 &&
+                  argc > 1 && argv != NULL && s->memory_add != NULL;
+    cmd_mem_snap_t sbuf[2][32];
+    cmd_mem_snap_t *before = NULL;
+    cmd_mem_snap_t *after = NULL;
+    if (measure)
+    {
+        if (argc <= 32)
+        {
+            before = sbuf[0];
+            after = sbuf[1];
+        }
+        else
+        {
+            before = (cmd_mem_snap_t *)malloc((size_t)argc * 2 * sizeof(cmd_mem_snap_t));
+            if (before != NULL)
+            {
+                after = before + argc;
+            }
+            else
+            {
+                measure = 0;
+            }
+        }
+        if (measure)
+        {
+            cmd_mem_snapshot(s, c->db, argc, argv, before);
+        }
+    }
     s->prop_begin(s, c->db);
     c->w.last_error = 0;
     cmd->proc(s, c, argc, argv);
+    if (measure)
+    {
+        cmd_mem_snapshot(s, c->db, argc, argv, after);
+        cmd_mem_apply(s, before, after, argc);
+        if (before != sbuf[0])
+        {
+            free(before);
+        }
+    }
     if ((cmd->flags & CMD_WRITE) != 0 && s->aof != NULL && !s->loading &&
         c->w.last_error == 0 && (cmd->flags & CMD_NO_AOF) == 0)
     {
@@ -383,6 +532,20 @@ int cache_cmd_run(cache_server_t *s, cache_client_t *c, const cache_cmd_def_t *c
         {
             s->aof_feed(s, c->db, argc, argv);
         }
+    }
+    if ((cmd->flags & CMD_WRITE) != 0 && !s->loading && c->w.last_error == 0 &&
+        (cmd->flags & CMD_NO_AOF) == 0 && (c->flags & CACHE_CLIENT_MASTER) == 0 &&
+        s->repl_feed != NULL && !s->repl_mode)
+    {
+        if (s->prop_argc > 0)
+        {
+            s->repl_feed(s, s->prop_dbidx, s->prop_argc, s->prop_argv);
+        }
+        else
+        {
+            s->repl_feed(s, c->db, argc, argv);
+        }
+        c->last_write_offset = s->master_repl_offset;
     }
     return 0;
 }
@@ -426,6 +589,16 @@ int cache_cmd_dispatch(cache_server_t *s, cache_client_t *c, int argc, sds_t **a
             c->flags |= CACHE_CLIENT_DIRTY_EXEC;
         }
         cache_reply_arity(c, cmd->name);
+        return 0;
+    }
+    if (s->repl_mode && s->replica_read_only &&
+        (c->flags & CACHE_CLIENT_MASTER) == 0 && (cmd->flags & CMD_WRITE) != 0)
+    {
+        if (c->flags & CACHE_CLIENT_MULTI)
+        {
+            c->flags |= CACHE_CLIENT_DIRTY_EXEC;
+        }
+        c->w.error(&c->w, "READONLY You can't write against a read only replica.");
         return 0;
     }
     if (s->script_depth > 0 && (cmd->flags & CMD_NOSCRIPT))

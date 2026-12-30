@@ -208,6 +208,27 @@ static void rdb_emit_entry(sds_t *buf, int dbidx, int *cur_db, const sds_t *key,
         }
         break;
     }
+    case CACHE_OBJ_STREAM:
+    {
+        cache_stream_t *st = obj->ptr.stream;
+        buf_u32(buf, (uint32_t)(st != NULL ? st->len : 0));
+        if (st != NULL)
+        {
+            for (size_t i = 0; i < st->len; i++)
+            {
+                cache_stream_entry_t *e = &st->entries[i];
+                buf_u64(buf, e->ms);
+                buf_u64(buf, e->seq);
+                buf_u32(buf, (uint32_t)e->num_fields);
+                for (int j = 0; j < e->num_fields; j++)
+                {
+                    buf_string(buf, e->fields[j * 2]);
+                    buf_string(buf, e->fields[j * 2 + 1]);
+                }
+            }
+        }
+        break;
+    }
     default:
         break;
     }
@@ -243,16 +264,16 @@ static void *bg_save_thread(void *arg)
     return NULL;
 }
 
-int cache_persist_rdb_save(cache_server_t *s, int background)
+sds_t *cache_persist_rdb_serialize(cache_server_t *s)
 {
     if (s == NULL)
     {
-        return -1;
+        return NULL;
     }
     sds_t *buf = sds_new_len(0);
     if (buf == NULL)
     {
-        return -1;
+        return NULL;
     }
     sds_cat(buf, RDB_MAGIC, 8);
     buf_u32(buf, RDB_VERSION);
@@ -283,6 +304,20 @@ int cache_persist_rdb_save(cache_server_t *s, int background)
     buf_u8(buf, RDB_OP_EOF);
     uint64_t crc = cache_crc64(0, buf->buf, buf->len - 1);
     buf_u64(buf, crc);
+    return buf;
+}
+
+int cache_persist_rdb_save(cache_server_t *s, int background)
+{
+    if (s == NULL)
+    {
+        return -1;
+    }
+    sds_t *buf = cache_persist_rdb_serialize(s);
+    if (buf == NULL)
+    {
+        return -1;
+    }
 
     if (background)
     {
@@ -380,39 +415,14 @@ static int rd_string(rd_cur_t *c, sds_t **out)
     return 0;
 }
 
-int cache_persist_rdb_load(cache_server_t *s)
+/* 解析并加载一份 data 归本函数所有的 CSDBRDB1 快照（出错时释放 data） */
+static int rdb_load_owned(cache_server_t *s, unsigned char *data, size_t len)
 {
     if (s == NULL)
-    {
-        return -1;
-    }
-    FILE *fp = fopen(s->rdb_path, "rb");
-    if (fp == NULL)
-    {
-        return -1;
-    }
-    fseek(fp, 0, SEEK_END);
-    long fsz = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    if (fsz < 0)
-    {
-        fclose(fp);
-        return -1;
-    }
-    unsigned char *data = (unsigned char *)malloc((size_t)fsz + 1);
-    if (data == NULL)
-    {
-        fclose(fp);
-        return -1;
-    }
-    size_t nread = fread(data, 1, (size_t)fsz, fp);
-    fclose(fp);
-    if (nread != (size_t)fsz)
     {
         free(data);
         return -1;
     }
-    size_t len = (size_t)fsz;
     if (len < 8 + 4 + 1 + 8 || memcmp(data, RDB_MAGIC, 8) != 0)
     {
         fprintf(stderr, "缓存快照格式无效: %s\n", s->rdb_path);
@@ -485,7 +495,7 @@ int cache_persist_rdb_load(cache_server_t *s)
         }
         else if (op == RDB_OP_TYPE)
         {
-            if (rd_u8(&cur, &pending_type) != 0 || pending_type > CACHE_OBJ_HASH)
+            if (rd_u8(&cur, &pending_type) != 0 || pending_type > CACHE_OBJ_STREAM)
             {
                 goto fail;
             }
@@ -620,6 +630,71 @@ int cache_persist_rdb_load(cache_server_t *s)
                     }
                 }
             }
+            else if (pending_type == CACHE_OBJ_STREAM)
+            {
+                uint32_t cnt = 0;
+                if (rd_u32(&cur, &cnt) != 0)
+                {
+                    sds_free(key);
+                    goto fail;
+                }
+                obj = cache_obj_new_stream();
+                if (obj == NULL)
+                {
+                    sds_free(key);
+                    goto fail;
+                }
+                int bad = 0;
+                for (uint32_t i = 0; i < cnt && !bad; i++)
+                {
+                    uint64_t ms = 0;
+                    uint64_t seq = 0;
+                    uint32_t nf = 0;
+                    if (rd_u64(&cur, &ms) != 0 || rd_u64(&cur, &seq) != 0 || rd_u32(&cur, &nf) != 0)
+                    {
+                        bad = 1;
+                        break;
+                    }
+                    sds_t **fields = NULL;
+                    if (nf > 0)
+                    {
+                        fields = (sds_t **)calloc((size_t)nf * 2, sizeof(sds_t *));
+                        if (fields == NULL)
+                        {
+                            bad = 1;
+                            break;
+                        }
+                        for (uint32_t j = 0; j < nf * 2; j++)
+                        {
+                            if (rd_string(&cur, &fields[j]) != 0)
+                            {
+                                for (uint32_t k = 0; k < j; k++)
+                                {
+                                    sds_free(fields[k]);
+                                }
+                                free(fields);
+                                bad = 1;
+                                break;
+                            }
+                        }
+                        if (bad)
+                        {
+                            break;
+                        }
+                    }
+                    if (cache_stream_append(obj->ptr.stream, ms, seq, (int)nf, fields) != 1)
+                    {
+                        bad = 1;
+                        break;
+                    }
+                }
+                if (bad)
+                {
+                    sds_free(key);
+                    cache_obj_free(obj);
+                    goto fail;
+                }
+            }
             else if (pending_type == CACHE_OBJ_ZSET)
             {
                 uint32_t cnt = 0;
@@ -706,6 +781,57 @@ fail:
     fprintf(stderr, "缓存快照解析失败: %s\n", s->rdb_path);
     free(data);
     return -1;
+}
+
+int cache_persist_rdb_load(cache_server_t *s)
+{
+    if (s == NULL)
+    {
+        return -1;
+    }
+    FILE *fp = fopen(s->rdb_path, "rb");
+    if (fp == NULL)
+    {
+        return -1;
+    }
+    fseek(fp, 0, SEEK_END);
+    long fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsz < 0)
+    {
+        fclose(fp);
+        return -1;
+    }
+    unsigned char *data = (unsigned char *)malloc((size_t)fsz + 1);
+    if (data == NULL)
+    {
+        fclose(fp);
+        return -1;
+    }
+    size_t nread = fread(data, 1, (size_t)fsz, fp);
+    fclose(fp);
+    if (nread != (size_t)fsz)
+    {
+        free(data);
+        return -1;
+    }
+    return rdb_load_owned(s, data, (size_t)fsz);
+}
+
+int cache_persist_rdb_load_buffer(cache_server_t *s, const unsigned char *src, size_t len)
+{
+    if (s == NULL || src == NULL || len == 0)
+    {
+        return -1;
+    }
+    unsigned char *copy = (unsigned char *)malloc(len + 1);
+    if (copy == NULL)
+    {
+        return -1;
+    }
+    memcpy(copy, src, len);
+    copy[len] = 0;
+    return rdb_load_owned(s, copy, len);
 }
 
 /* ============================================================
@@ -1027,6 +1153,34 @@ int cache_persist_aof_rewrite(cache_server_t *s)
                     sds_t *one[4] = {&zadd, (sds_t *)key, score_sds, zn->ele};
                     aof_buf_cmd(buf, 4, one);
                     sds_free(score_sds);
+                }
+            }
+            else if (obj->type == CACHE_OBJ_STREAM)
+            {
+                cache_stream_t *st = obj->ptr.stream;
+                sds_t xadd = {4, 5, "XADD"};
+                for (size_t i = 0; st != NULL && i < st->len; i++)
+                {
+                    cache_stream_entry_t *e = &st->entries[i];
+                    char idbuf[64];
+                    int idn = snprintf(idbuf, sizeof(idbuf), "%llu-%llu", (unsigned long long)e->ms,
+                                       (unsigned long long)e->seq);
+                    sds_t idarg = {(size_t)idn, (size_t)idn + 1, idbuf};
+                    int argc = 0;
+                    sds_t **args = (sds_t **)malloc((size_t)(3 + e->num_fields * 2) * sizeof(sds_t *));
+                    if (args == NULL)
+                    {
+                        continue;
+                    }
+                    args[argc++] = &xadd;
+                    args[argc++] = (sds_t *)key;
+                    args[argc++] = &idarg;
+                    for (int j = 0; j < e->num_fields * 2; j++)
+                    {
+                        args[argc++] = e->fields[j];
+                    }
+                    aof_buf_cmd(buf, argc, args);
+                    free(args);
                 }
             }
             if (expire != 0)

@@ -20,6 +20,8 @@
 #define CMD_NO_AOF 0x20u
 #define CMD_ALLOW_SUB 0x40u
 #define CMD_CTRL 0x80u
+/* 命令自行维护内存计量（如 FLUSHDB 整体重建、EVAL 由内层 redis.call 逐条计量） */
+#define CMD_NO_MEMTRACK 0x100u
 
 typedef struct cache_cmd_def
 {
@@ -33,6 +35,8 @@ extern const cache_cmd_def_t cache_cmd_table_core[];
 extern const cache_cmd_def_t cache_cmd_table_keys[];
 extern const cache_cmd_def_t cache_cmd_table_coll[];
 extern const cache_cmd_def_t cache_cmd_table_admin[];
+extern const cache_cmd_def_t cache_cmd_table_repl[];
+extern const cache_cmd_def_t cache_cmd_table_ext[];
 
 const cache_cmd_def_t *cache_cmd_lookup(const sds_t *name);
 int cache_cmd_dispatch(cache_server_t *s, cache_client_t *c, int argc, sds_t **argv);

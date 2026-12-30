@@ -663,9 +663,140 @@ static uint64_t obj_now_lru(void)
     return cache_mstime();
 }
 
-cache_obj_t *cache_obj_new_string(sds_t *value)
+/* 全局递增的对象实例编号（所有构造路径共用） */
+static uint64_t g_obj_uid_seq = 0;
+
+static cache_obj_t *obj_alloc(void)
 {
     cache_obj_t *o = (cache_obj_t *)calloc(1, sizeof(cache_obj_t));
+    if (o != NULL)
+    {
+        o->uid = ++g_obj_uid_seq;
+    }
+    return o;
+}
+
+/* ================= stream 对象 ================= */
+
+static void stream_fields_free(int num_fields, sds_t **fields)
+{
+    if (fields == NULL)
+    {
+        return;
+    }
+    if (num_fields > 0)
+    {
+        for (int i = 0; i < num_fields * 2; i++)
+        {
+            sds_free(fields[i]);
+        }
+    }
+    free(fields);
+}
+
+cache_stream_t *cache_stream_new(void)
+{
+    return (cache_stream_t *)calloc(1, sizeof(cache_stream_t));
+}
+
+void cache_stream_free(cache_stream_t *st)
+{
+    if (st == NULL)
+    {
+        return;
+    }
+    for (size_t i = 0; i < st->len; i++)
+    {
+        stream_fields_free(st->entries[i].num_fields, st->entries[i].fields);
+    }
+    free(st->entries);
+    free(st);
+}
+
+int cache_stream_append(cache_stream_t *st, uint64_t ms, uint64_t seq, int num_fields, sds_t **fields)
+{
+    if (st == NULL || num_fields < 0 || (num_fields > 0 && fields == NULL))
+    {
+        stream_fields_free(num_fields, fields);
+        return -1;
+    }
+    if (st->len == st->cap)
+    {
+        size_t ncap = st->cap == 0 ? 8 : st->cap * 2;
+        cache_stream_entry_t *ne = (cache_stream_entry_t *)realloc(
+            st->entries, ncap * sizeof(cache_stream_entry_t));
+        if (ne == NULL)
+        {
+            stream_fields_free(num_fields, fields);
+            return -1;
+        }
+        st->entries = ne;
+        st->cap = ncap;
+    }
+    cache_stream_entry_t *e = &st->entries[st->len];
+    e->ms = ms;
+    e->seq = seq;
+    e->num_fields = num_fields;
+    e->fields = fields;
+    st->len++;
+    st->entries_added++;
+    if (ms > st->last_ms || (ms == st->last_ms && seq > st->last_seq))
+    {
+        st->last_ms = ms;
+        st->last_seq = seq;
+    }
+    return 1;
+}
+
+cache_stream_t *cache_stream_dup(const cache_stream_t *st)
+{
+    if (st == NULL)
+    {
+        return NULL;
+    }
+    cache_stream_t *dst = cache_stream_new();
+    if (dst == NULL)
+    {
+        return NULL;
+    }
+    dst->last_ms = st->last_ms;
+    dst->last_seq = st->last_seq;
+    dst->entries_added = st->entries_added;
+    for (size_t i = 0; i < st->len; i++)
+    {
+        const cache_stream_entry_t *e = &st->entries[i];
+        sds_t **fields = NULL;
+        if (e->num_fields > 0)
+        {
+            fields = (sds_t **)calloc((size_t)e->num_fields * 2, sizeof(sds_t *));
+            if (fields == NULL)
+            {
+                cache_stream_free(dst);
+                return NULL;
+            }
+            for (int j = 0; j < e->num_fields * 2; j++)
+            {
+                fields[j] = sds_dup(e->fields[j]);
+                if (fields[j] == NULL)
+                {
+                    cache_stream_free(dst);
+                    stream_fields_free(e->num_fields, fields);
+                    return NULL;
+                }
+            }
+        }
+        if (cache_stream_append(dst, e->ms, e->seq, e->num_fields, fields) != 1)
+        {
+            cache_stream_free(dst);
+            return NULL;
+        }
+    }
+    return dst;
+}
+
+cache_obj_t *cache_obj_new_string(sds_t *value)
+{
+    cache_obj_t *o = obj_alloc();
     if (o == NULL)
     {
         sds_free(value);
@@ -696,7 +827,7 @@ cache_obj_t *cache_obj_new_string_copy(const void *data, size_t len)
 
 cache_obj_t *cache_obj_new_list(void)
 {
-    cache_obj_t *o = (cache_obj_t *)calloc(1, sizeof(cache_obj_t));
+    cache_obj_t *o = obj_alloc();
     if (o == NULL)
     {
         return NULL;
@@ -716,7 +847,7 @@ cache_obj_t *cache_obj_new_list(void)
 
 cache_obj_t *cache_obj_new_hash(void)
 {
-    cache_obj_t *o = (cache_obj_t *)calloc(1, sizeof(cache_obj_t));
+    cache_obj_t *o = obj_alloc();
     if (o == NULL)
     {
         return NULL;
@@ -736,7 +867,7 @@ cache_obj_t *cache_obj_new_hash(void)
 
 cache_obj_t *cache_obj_new_set(void)
 {
-    cache_obj_t *o = (cache_obj_t *)calloc(1, sizeof(cache_obj_t));
+    cache_obj_t *o = obj_alloc();
     if (o == NULL)
     {
         return NULL;
@@ -756,7 +887,7 @@ cache_obj_t *cache_obj_new_set(void)
 
 cache_obj_t *cache_obj_new_zset(void)
 {
-    cache_obj_t *o = (cache_obj_t *)calloc(1, sizeof(cache_obj_t));
+    cache_obj_t *o = obj_alloc();
     if (o == NULL)
     {
         return NULL;
@@ -767,6 +898,26 @@ cache_obj_t *cache_obj_new_zset(void)
     o->lru = obj_now_lru();
     o->ptr.zset = zset_new();
     if (o->ptr.zset == NULL)
+    {
+        free(o);
+        return NULL;
+    }
+    return o;
+}
+
+cache_obj_t *cache_obj_new_stream(void)
+{
+    cache_obj_t *o = obj_alloc();
+    if (o == NULL)
+    {
+        return NULL;
+    }
+    o->type = CACHE_OBJ_STREAM;
+    o->encoding = CACHE_ENC_STREAM;
+    o->refcount = 1;
+    o->lru = obj_now_lru();
+    o->ptr.stream = cache_stream_new();
+    if (o->ptr.stream == NULL)
     {
         free(o);
         return NULL;
@@ -796,6 +947,9 @@ void cache_obj_free(cache_obj_t *obj)
         break;
     case CACHE_OBJ_ZSET:
         zset_free(obj->ptr.zset);
+        break;
+    case CACHE_OBJ_STREAM:
+        cache_stream_free(obj->ptr.stream);
         break;
     default:
         break;
@@ -928,6 +1082,22 @@ cache_obj_t *cache_obj_dup(const cache_obj_t *obj)
         }
         return o;
     }
+    case CACHE_OBJ_STREAM:
+    {
+        cache_obj_t *o = cache_obj_new_stream();
+        if (o == NULL)
+        {
+            return NULL;
+        }
+        cache_stream_free(o->ptr.stream);
+        o->ptr.stream = cache_stream_dup(obj->ptr.stream);
+        if (o->ptr.stream == NULL)
+        {
+            free(o);
+            return NULL;
+        }
+        return o;
+    }
     default:
         return NULL;
     }
@@ -951,6 +1121,8 @@ const char *cache_obj_type_name(const cache_obj_t *obj)
         return "zset";
     case CACHE_OBJ_HASH:
         return "hash";
+    case CACHE_OBJ_STREAM:
+        return "stream";
     default:
         return "none";
     }
@@ -974,6 +1146,8 @@ const char *cache_obj_encoding_name(const cache_obj_t *obj)
         return "hashtable";
     case CACHE_ENC_SKIPLIST:
         return "skiplist";
+    case CACHE_ENC_STREAM:
+        return "stream";
     default:
         return "unknown";
     }
@@ -1047,9 +1221,47 @@ size_t cache_obj_mem_usage(const cache_obj_t *obj)
         }
         return sz;
     }
+    case CACHE_OBJ_STREAM:
+    {
+        cache_stream_t *st = obj->ptr.stream;
+        size_t sz = base + sizeof(cache_stream_t);
+        if (st == NULL)
+        {
+            return sz;
+        }
+        sz += st->cap * sizeof(cache_stream_entry_t);
+        for (size_t i = 0; i < st->len; i++)
+        {
+            cache_stream_entry_t *e = &st->entries[i];
+            sz += (size_t)e->num_fields * 2 * sizeof(sds_t *);
+            for (int j = 0; j < e->num_fields * 2; j++)
+            {
+                sds_t *s = e->fields[j];
+                if (s != NULL)
+                {
+                    sz += sizeof(sds_t) + s->alloc;
+                }
+            }
+        }
+        return sz;
+    }
     default:
         return base;
     }
+}
+
+size_t cache_obj_key_mem_usage(const sds_t *key, const cache_obj_t *obj)
+{
+    size_t sz = sizeof(dict_entry_t) + 32;
+    if (key != NULL)
+    {
+        sz += sizeof(sds_t) + key->alloc;
+    }
+    if (obj != NULL)
+    {
+        sz += cache_obj_mem_usage(obj);
+    }
+    return sz;
 }
 
 void cache_obj_touch(cache_obj_t *obj)

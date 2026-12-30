@@ -28,6 +28,7 @@ typedef int csock_t;
 #include "cache_cmd.h"
 #include "cache_persist.h"
 #include "cache_server.h"
+#include "cache_repl.h"
 #include "cache_util.h"
 
 static cache_server_t *g_cache_server = NULL;
@@ -35,6 +36,7 @@ static cache_server_t *g_cache_server = NULL;
 static int server_listen(cache_server_t *self);
 static int server_run(cache_server_t *self);
 static void server_destroy(cache_server_t *self);
+static void srv_memory_sub(cache_server_t *s, size_t bytes);
 
 static void cache_sleep_ms(int ms)
 {
@@ -473,7 +475,20 @@ static void active_expire_db(cache_server_t *s, int dbidx, uint64_t now, int *ex
                 sds_t *key = (sds_t *)de->key;
                 /* 先按 key 内容标记 WATCH，再删除（删除会释放 key sds） */
                 s->touch_key(s, dbidx, key);
-                cache_db_raw_delete(db, key);
+                dict_entry_t *mde = db->dict->find_entry(db->dict, key);
+                size_t old_sz = mde != NULL ? cache_obj_key_mem_usage((const sds_t *)mde->key,
+                                                                      (const cache_obj_t *)mde->val)
+                                            : 0;
+                if (mde != NULL && s->repl_feed != NULL)
+                {
+                    sds_t delcmd = {3, 4, "DEL"};
+                    sds_t *delargs[2] = {&delcmd, (sds_t *)mde->key};
+                    s->repl_feed(s, dbidx, 2, delargs);
+                }
+                if (cache_db_raw_delete(db, key))
+                {
+                    srv_memory_sub(s, old_sz);
+                }
                 s->stat_expired++;
                 expired++;
                 (*expired_total)++;
@@ -489,6 +504,7 @@ static void active_expire_db(cache_server_t *s, int dbidx, uint64_t now, int *ex
 static void *cache_cron_thread(void *arg)
 {
     cache_server_t *s = (cache_server_t *)arg;
+    int ticks = 0;
     while (!s->stop)
     {
         cache_sleep_ms(100);
@@ -514,6 +530,15 @@ static void *cache_cron_thread(void *arg)
             cache_fsync_file(s->aof);
             s->aof_fsync_dirty = 0;
         }
+        /* 开启 maxmemory 时每约 3 秒重算一次内存计数，纠正增量计量误差 */
+        if (++ticks >= 30)
+        {
+            ticks = 0;
+            if (s->maxmemory > 0 && !s->loading)
+            {
+                s->memory_recount(s);
+            }
+        }
         pthread_mutex_unlock(&s->lock);
     }
     return NULL;
@@ -524,6 +549,378 @@ static void *cache_cron_thread(void *arg)
 static int dbidx_valid(cache_server_t *s, int dbidx)
 {
     return s != NULL && dbidx >= 0 && dbidx < s->dbnum && s->dbs[dbidx] != NULL;
+}
+
+/* ---------- 内存计量与 maxmemory 淘汰 ---------- */
+
+enum
+{
+    CACHE_EVICT_NOEVICTION = 0,
+    CACHE_EVICT_ALLKEYS_LRU,
+    CACHE_EVICT_ALLKEYS_RANDOM,
+    CACHE_EVICT_VOLATILE_LRU,
+    CACHE_EVICT_VOLATILE_RANDOM,
+    CACHE_EVICT_VOLATILE_TTL
+};
+
+static int policy_ci_eq(const char *a, const char *lower_literal)
+{
+    if (a == NULL || lower_literal == NULL)
+    {
+        return 0;
+    }
+    while (*a != '\0' && *lower_literal != '\0')
+    {
+        char c = *a;
+        if (c >= 'A' && c <= 'Z')
+        {
+            c = (char)(c - 'A' + 'a');
+        }
+        if (c != *lower_literal)
+        {
+            return 0;
+        }
+        a++;
+        lower_literal++;
+    }
+    return *a == '\0' && *lower_literal == '\0';
+}
+
+static int evict_policy_parse(const char *policy)
+{
+    if (policy == NULL || policy_ci_eq(policy, "noeviction"))
+    {
+        return CACHE_EVICT_NOEVICTION;
+    }
+    if (policy_ci_eq(policy, "allkeys-lru"))
+    {
+        return CACHE_EVICT_ALLKEYS_LRU;
+    }
+    if (policy_ci_eq(policy, "allkeys-random"))
+    {
+        return CACHE_EVICT_ALLKEYS_RANDOM;
+    }
+    if (policy_ci_eq(policy, "volatile-lru"))
+    {
+        return CACHE_EVICT_VOLATILE_LRU;
+    }
+    if (policy_ci_eq(policy, "volatile-random"))
+    {
+        return CACHE_EVICT_VOLATILE_RANDOM;
+    }
+    if (policy_ci_eq(policy, "volatile-ttl"))
+    {
+        return CACHE_EVICT_VOLATILE_TTL;
+    }
+    return -1;
+}
+
+int cache_evict_policy_valid(const char *policy)
+{
+    return evict_policy_parse(policy) >= 0;
+}
+
+static unsigned long long memory_base_bytes(cache_server_t *s)
+{
+    return (unsigned long long)sizeof(*s) + 1024ULL;
+}
+
+static void srv_memory_add(cache_server_t *s, size_t bytes)
+{
+    if (s == NULL)
+    {
+        return;
+    }
+    s->used_memory += (unsigned long long)bytes;
+    if (s->used_memory > s->used_memory_peak)
+    {
+        s->used_memory_peak = s->used_memory;
+    }
+}
+
+static void srv_memory_sub(cache_server_t *s, size_t bytes)
+{
+    if (s == NULL)
+    {
+        return;
+    }
+    if (s->used_memory > (unsigned long long)bytes)
+    {
+        s->used_memory -= (unsigned long long)bytes;
+    }
+    else
+    {
+        s->used_memory = 0;
+    }
+}
+
+static void srv_memory_recount(cache_server_t *s)
+{
+    if (s == NULL)
+    {
+        return;
+    }
+    unsigned long long total = memory_base_bytes(s);
+    for (int i = 0; i < s->dbnum; i++)
+    {
+        cache_db_t *db = s->dbs != NULL ? s->dbs[i] : NULL;
+        if (db == NULL)
+        {
+            continue;
+        }
+        dict_iter_t it;
+        dict_iter_init(db->dict, &it);
+        dict_entry_t *de;
+        while ((de = dict_iter_next(&it)) != NULL)
+        {
+            total += (unsigned long long)cache_obj_key_mem_usage((const sds_t *)de->key,
+                                                                 (const cache_obj_t *)de->val);
+        }
+        dict_iter_release(&it);
+    }
+    s->used_memory = total;
+    if (total > s->used_memory_peak)
+    {
+        s->used_memory_peak = total;
+    }
+}
+
+/* 删除一个顶层 key 并同步内存计数、AOF、WATCH（调用者持有全局锁） */
+static void evict_remove_key(cache_server_t *s, int dbidx, const sds_t *key)
+{
+    cache_db_t *db = s->dbs[dbidx];
+    dict_entry_t *de = db->dict->find_entry(db->dict, key);
+    if (de == NULL)
+    {
+        return;
+    }
+    sds_t *stored = (sds_t *)de->key;
+    size_t sz = cache_obj_key_mem_usage(stored, (const cache_obj_t *)de->val);
+    s->touch_key(s, dbidx, stored);
+    if (s->aof != NULL && !s->loading)
+    {
+        sds_t cmd;
+        cmd.len = 3;
+        cmd.alloc = 4;
+        cmd.buf = "DEL";
+        sds_t *args[2] = {&cmd, stored};
+        s->aof_feed(s, dbidx, 2, args);
+    }
+    if (s->repl_feed != NULL && !s->repl_mode && !s->loading)
+    {
+        sds_t cmd;
+        cmd.len = 3;
+        cmd.alloc = 4;
+        cmd.buf = "DEL";
+        sds_t *args[2] = {&cmd, stored};
+        s->repl_feed(s, dbidx, 2, args);
+    }
+    cache_db_raw_delete(db, stored);
+    srv_memory_sub(s, sz);
+}
+
+/*
+ * 按策略挑选并删除一个 key：
+ *   返回 1 已淘汰一个 key；返回 2 顺手清理了一个已过期 key；返回 0 没有可淘汰的 key
+ */
+static int evict_one_key(cache_server_t *s, int policy)
+{
+    uint64_t now = cache_mstime();
+    int volatile_only = (policy == CACHE_EVICT_VOLATILE_LRU ||
+                         policy == CACHE_EVICT_VOLATILE_RANDOM ||
+                         policy == CACHE_EVICT_VOLATILE_TTL);
+
+    if (policy == CACHE_EVICT_ALLKEYS_RANDOM || policy == CACHE_EVICT_VOLATILE_RANDOM)
+    {
+        unsigned long long total = 0;
+        for (int i = 0; i < s->dbnum; i++)
+        {
+            cache_db_t *db = s->dbs[i];
+            if (db == NULL)
+            {
+                continue;
+            }
+            dict_t *src = volatile_only ? db->expires : db->dict;
+            total += (unsigned long long)src->count(src);
+        }
+        if (total == 0)
+        {
+            return 0;
+        }
+        unsigned long long pick = cache_rand64() % total;
+        for (int i = 0; i < s->dbnum; i++)
+        {
+            cache_db_t *db = s->dbs[i];
+            if (db == NULL)
+            {
+                continue;
+            }
+            dict_t *src = volatile_only ? db->expires : db->dict;
+            unsigned long long n = (unsigned long long)src->count(src);
+            if (pick >= n)
+            {
+                pick -= n;
+                continue;
+            }
+            dict_entry_t *de = src->random(src);
+            if (de == NULL)
+            {
+                return 0;
+            }
+            sds_t *key = (sds_t *)de->key;
+            if (volatile_only)
+            {
+                uint64_t when = (uint64_t)(uintptr_t)de->val;
+                if (when != 0 && when <= now)
+                {
+                    evict_remove_key(s, i, key);
+                    s->stat_expired++;
+                    return 2;
+                }
+            }
+            evict_remove_key(s, i, key);
+            s->stat_evicted++;
+            return 1;
+        }
+        return 0;
+    }
+
+    /* LRU / TTL：每个库抽样 maxmemory-samples 个，取全局最优 */
+    int samples = s->maxmemory_samples;
+    if (samples < 1)
+    {
+        samples = 5;
+    }
+    if (samples > 64)
+    {
+        samples = 64;
+    }
+    int best_db = -1;
+    sds_t *best_key = NULL;
+    uint64_t best_metric = 0; /* LRU: 空闲毫秒（越大越该淘汰）；TTL: 过期时间（越小越该淘汰） */
+
+    for (int i = 0; i < s->dbnum; i++)
+    {
+        cache_db_t *db = s->dbs[i];
+        if (db == NULL)
+        {
+            continue;
+        }
+        dict_t *src = volatile_only ? db->expires : db->dict;
+        if (src->count(src) == 0)
+        {
+            continue;
+        }
+        for (int j = 0; j < samples; j++)
+        {
+            dict_entry_t *de = src->random(src);
+            if (de == NULL)
+            {
+                break;
+            }
+            sds_t *key = (sds_t *)de->key;
+            uint64_t metric = 0;
+            if (policy == CACHE_EVICT_VOLATILE_TTL)
+            {
+                uint64_t when = (uint64_t)(uintptr_t)de->val;
+                if (when == 0)
+                {
+                    continue;
+                }
+                if (when <= now)
+                {
+                    evict_remove_key(s, i, key);
+                    s->stat_expired++;
+                    return 2;
+                }
+                metric = when; /* 越小越先过期 */
+                if (best_key == NULL || metric < best_metric)
+                {
+                    best_metric = metric;
+                    best_db = i;
+                    best_key = key;
+                }
+                continue;
+            }
+            /* LRU 族 */
+            cache_obj_t *obj = NULL;
+            if (volatile_only)
+            {
+                uint64_t when = (uint64_t)(uintptr_t)de->val;
+                if (when != 0 && when <= now)
+                {
+                    evict_remove_key(s, i, key);
+                    s->stat_expired++;
+                    return 2;
+                }
+                obj = cache_db_raw_get(db, key);
+            }
+            else
+            {
+                obj = (cache_obj_t *)de->val;
+            }
+            if (obj == NULL)
+            {
+                continue;
+            }
+            metric = obj->lru <= now ? now - obj->lru : 0; /* 空闲越久越大 */
+            if (best_key == NULL || metric > best_metric)
+            {
+                best_metric = metric;
+                best_db = i;
+                best_key = key;
+            }
+        }
+    }
+    if (best_key == NULL || best_db < 0)
+    {
+        return 0;
+    }
+    evict_remove_key(s, best_db, best_key);
+    s->stat_evicted++;
+    return 1;
+}
+
+/* 内存超限时按 maxmemory-policy 淘汰，返回 1 表示当前已不超限（或无需限制） */
+static int srv_evict_if_needed(cache_server_t *s)
+{
+    if (s == NULL)
+    {
+        return 1;
+    }
+    if (s->maxmemory <= 0 || s->loading)
+    {
+        return 1;
+    }
+    unsigned long long limit = (unsigned long long)s->maxmemory;
+    if (s->used_memory <= limit)
+    {
+        return 1;
+    }
+    int policy = evict_policy_parse(s->maxmemory_policy);
+    if (policy <= CACHE_EVICT_NOEVICTION)
+    {
+        return 0;
+    }
+    if (s->evicting)
+    {
+        return s->used_memory <= limit;
+    }
+    s->evicting = 1;
+    for (;;)
+    {
+        if (s->used_memory <= limit)
+        {
+            break;
+        }
+        int rc = evict_one_key(s, policy);
+        if (rc == 0)
+        {
+            break;
+        }
+    }
+    s->evicting = 0;
+    return s->used_memory <= limit;
 }
 
 static int srv_expire_if_needed(cache_server_t *s, int dbidx, const sds_t *key)
@@ -539,6 +936,18 @@ static int srv_expire_if_needed(cache_server_t *s, int dbidx, const sds_t *key)
         return 0;
     }
     s->touch_key(s, dbidx, key);
+    dict_entry_t *de = db->dict->find_entry(db->dict, key);
+    if (de != NULL)
+    {
+        srv_memory_sub(s, cache_obj_key_mem_usage((const sds_t *)de->key,
+                                                  (const cache_obj_t *)de->val));
+        if (s->repl_feed != NULL)
+        {
+            sds_t delcmd = {3, 4, "DEL"};
+            sds_t *delargs[2] = {&delcmd, (sds_t *)de->key};
+            s->repl_feed(s, dbidx, 2, delargs);
+        }
+    }
     cache_db_raw_delete(db, key);
     s->stat_expired++;
     return 1;
@@ -588,17 +997,25 @@ static int srv_db_add(cache_server_t *s, int dbidx, sds_t *key, cache_obj_t *obj
         return -1;
     }
     cache_db_t *db = s->dbs[dbidx];
-    if (cache_db_raw_get(db, key) != NULL)
+    dict_entry_t *old = db->dict->find_entry(db->dict, key);
+    if (old != NULL)
     {
-        /* 已存在则覆盖（调用方应预先查询；这里兜底保证不泄漏） */
-        cache_db_raw_set(db, key, obj);
-        s->touch_key(s, dbidx, key);
+        size_t old_sz = cache_obj_key_mem_usage((const sds_t *)old->key,
+                                                (const cache_obj_t *)old->val);
+        if (cache_db_raw_set(db, key, obj) != 1)
+        {
+            return -1;
+        }
+        srv_memory_sub(s, old_sz);
+        srv_memory_add(s, cache_obj_key_mem_usage((const sds_t *)old->key, obj));
+        s->touch_key(s, dbidx, (const sds_t *)old->key);
         return 1;
     }
     if (cache_db_raw_add(db, key, obj) != 1)
     {
         return -1;
     }
+    srv_memory_add(s, cache_obj_key_mem_usage(key, obj));
     s->touch_key(s, dbidx, key);
     return 0;
 }
@@ -610,12 +1027,22 @@ static int srv_db_set(cache_server_t *s, int dbidx, sds_t *key, cache_obj_t *obj
         return -1;
     }
     cache_db_t *db = s->dbs[dbidx];
-    int existed = cache_db_raw_get(db, key) != NULL;
+    dict_entry_t *old = db->dict->find_entry(db->dict, key);
+    int existed = old != NULL;
+    size_t old_sz = existed ? cache_obj_key_mem_usage((const sds_t *)old->key,
+                                                      (const cache_obj_t *)old->val)
+                            : 0;
+    const sds_t *stored_key = existed ? (const sds_t *)old->key : key;
     if (cache_db_raw_set(db, key, obj) != 1)
     {
         return -1;
     }
-    s->touch_key(s, dbidx, key);
+    if (existed)
+    {
+        srv_memory_sub(s, old_sz);
+    }
+    srv_memory_add(s, cache_obj_key_mem_usage(stored_key, obj));
+    s->touch_key(s, dbidx, stored_key);
     return existed ? 1 : 0;
 }
 
@@ -626,14 +1053,22 @@ static int srv_db_delete(cache_server_t *s, int dbidx, const sds_t *key)
         return 0;
     }
     cache_db_t *db = s->dbs[dbidx];
-    if (cache_db_raw_get(db, key) == NULL)
+    dict_entry_t *de = db->dict->find_entry(db->dict, key);
+    if (de == NULL)
     {
         /* 不存在也清一次过期项（防御） */
         cache_db_remove_expire(db, key);
         return 0;
     }
+    size_t old_sz = cache_obj_key_mem_usage((const sds_t *)de->key,
+                                            (const cache_obj_t *)de->val);
     s->touch_key(s, dbidx, key);
-    return cache_db_raw_delete(db, key);
+    int rc = cache_db_raw_delete(db, key);
+    if (rc)
+    {
+        srv_memory_sub(s, old_sz);
+    }
+    return rc;
 }
 
 static cache_obj_t *srv_db_take(cache_server_t *s, int dbidx, const sds_t *key, uint64_t *expire_out)
@@ -642,7 +1077,20 @@ static cache_obj_t *srv_db_take(cache_server_t *s, int dbidx, const sds_t *key, 
     {
         return NULL;
     }
-    return cache_db_take(s->dbs[dbidx], key, expire_out);
+    cache_db_t *db = s->dbs[dbidx];
+    dict_entry_t *de = db->dict->find_entry(db->dict, key);
+    if (de == NULL)
+    {
+        return NULL;
+    }
+    size_t old_sz = cache_obj_key_mem_usage((const sds_t *)de->key,
+                                            (const cache_obj_t *)de->val);
+    cache_obj_t *taken = cache_db_take(db, key, expire_out);
+    if (taken != NULL)
+    {
+        srv_memory_sub(s, old_sz);
+    }
+    return taken;
 }
 
 static void srv_touch_key(cache_server_t *s, int dbidx, const sds_t *key)
@@ -723,6 +1171,253 @@ static void prop_push_owned(cache_server_t *s, sds_t *item)
     }
     s->prop_argv = na;
     s->prop_argv[s->prop_argc++] = item;
+}
+
+/* ---------- 主从复制：积压缓冲与命令传播 ---------- */
+
+void cache_repl_generate_id(char out[41])
+{
+    static const char hex[] = "0123456789abcdef";
+    uint64_t x = (uint64_t)time(NULL);
+#if defined(_WIN32)
+    x ^= (uint64_t)GetTickCount64() * 2654435761ULL;
+#else
+    x ^= (uint64_t)getpid() * 2654435761ULL;
+#endif
+    x ^= (uint64_t)rand() * 11400714819323198485ULL;
+    x ^= (uint64_t)(uintptr_t)&x;
+    if (x == 0)
+    {
+        x = 0x9e3779b97f4a7c15ULL;
+    }
+    for (int i = 0; i < 40; i++)
+    {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        uint64_t v = x * 2685821657736338717ULL;
+        out[i] = hex[(v >> 60) & 0xF];
+    }
+    out[40] = '\0';
+}
+
+void cache_repl_append_cmd(sds_t *buf, int argc, sds_t **argv)
+{
+    if (buf == NULL || argc <= 0 || argv == NULL)
+    {
+        return;
+    }
+    char hdr[64];
+    int n = snprintf(hdr, sizeof(hdr), "*%d\r\n", argc);
+    if (n > 0)
+    {
+        sds_cat(buf, hdr, (size_t)n);
+    }
+    for (int i = 0; i < argc; i++)
+    {
+        sds_t *a = argv[i];
+        size_t alen = a != NULL ? a->len : 0;
+        n = snprintf(hdr, sizeof(hdr), "$%zu\r\n", alen);
+        if (n > 0)
+        {
+            sds_cat(buf, hdr, (size_t)n);
+        }
+        if (alen > 0)
+        {
+            sds_cat(buf, a->buf, alen);
+        }
+        sds_cat(buf, "\r\n", 2);
+    }
+}
+
+long long cache_repl_cmd_bytes(int argc, sds_t **argv)
+{
+    if (argc <= 0)
+    {
+        return 0;
+    }
+    char hdr[64];
+    long long total = snprintf(hdr, sizeof(hdr), "*%d\r\n", argc);
+    for (int i = 0; i < argc; i++)
+    {
+        size_t alen = argv[i] != NULL ? argv[i]->len : 0;
+        total += snprintf(hdr, sizeof(hdr), "$%zu\r\n", alen);
+        total += (long long)alen + 2;
+    }
+    return total;
+}
+
+static int repl_sock_send_all(int fd, const char *buf, size_t len)
+{
+    size_t sent = 0;
+    while (sent < len)
+    {
+        int chunk = (int)(len - sent);
+        if (chunk > 1024 * 1024)
+        {
+            chunk = 1024 * 1024;
+        }
+        int n = (int)send((csock_t)fd, buf + sent, chunk, 0);
+#if defined(_WIN32)
+        if (n == SOCKET_ERROR)
+        {
+            return -1;
+        }
+#else
+        if (n < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            return -1;
+        }
+#endif
+        if (n <= 0)
+        {
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+/* 把复制流写入积压缓冲并推进主库偏移（调用者持有 s->lock） */
+static void repl_backlog_append_locked(cache_server_t *s, const char *data, size_t len)
+{
+    if (len == 0 || s->repl_backlog == NULL)
+    {
+        return;
+    }
+    if (s->repl_backlog->len == 0)
+    {
+        s->repl_backlog_first_offset = s->master_repl_offset;
+    }
+    sds_cat(s->repl_backlog, data, len);
+    long long limit = s->repl_backlog_size > 0 ? s->repl_backlog_size : 1048576;
+    if ((long long)s->repl_backlog->len > limit)
+    {
+        size_t drop = s->repl_backlog->len - (size_t)limit;
+        memmove(s->repl_backlog->buf, s->repl_backlog->buf + drop,
+                s->repl_backlog->len - drop);
+        s->repl_backlog->len -= drop;
+        s->repl_backlog->buf[s->repl_backlog->len] = '\0';
+        s->repl_backlog_first_offset += (long long)drop;
+    }
+    s->master_repl_offset += (long long)len;
+}
+
+/* 把复制流分发给在线副本，并暂存给正在后台全量同步的副本（调用者持有 s->lock） */
+static void repl_fanout_locked(cache_server_t *s, const char *data, size_t len)
+{
+    for (cache_client_t *c = s->clients; c != NULL; c = c->next)
+    {
+        if ((c->flags & CACHE_CLIENT_REPLICA) == 0 || !c->repl_online)
+        {
+            continue;
+        }
+        if (repl_sock_send_all(c->fd, data, len) == 0)
+        {
+            c->repl_sent_offset = s->master_repl_offset;
+        }
+        else
+        {
+            c->repl_online = 0;
+#if defined(_WIN32)
+            shutdown((csock_t)c->fd, SD_BOTH);
+#else
+            shutdown(c->fd, SHUT_RDWR);
+#endif
+        }
+    }
+    cache_repl_sync_queue(s, data, len);
+}
+
+void cache_repl_sync_queue(cache_server_t *s, const char *buf, size_t len)
+{
+    if (s == NULL || buf == NULL || len == 0)
+    {
+        return;
+    }
+    for (cache_repl_sync_job_t *j = s->repl_sync_jobs; j != NULL; j = j->next)
+    {
+        if (j->pending != NULL)
+        {
+            sds_cat(j->pending, buf, len);
+        }
+    }
+}
+
+void cache_repl_request_ack(cache_server_t *s)
+{
+    if (s == NULL || s->loading || s->repl_mode || s->repl_backlog == NULL)
+    {
+        return;
+    }
+    sds_t *buf = sds_new_len(0);
+    if (buf == NULL)
+    {
+        return;
+    }
+    sds_t cmd;
+    cmd.len = 8;
+    cmd.alloc = 9;
+    cmd.buf = "REPLCONF";
+    sds_t sub;
+    sub.len = 6;
+    sub.alloc = 7;
+    sub.buf = "GETACK";
+    sds_t star;
+    star.len = 1;
+    star.alloc = 2;
+    star.buf = "*";
+    sds_t *args[3] = {&cmd, &sub, &star};
+    cache_repl_append_cmd(buf, 3, args);
+    if (buf->len > 0)
+    {
+        repl_backlog_append_locked(s, buf->buf, buf->len);
+        repl_fanout_locked(s, buf->buf, buf->len);
+    }
+    sds_free(buf);
+}
+
+static void srv_repl_feed(cache_server_t *s, int dbidx, int argc, sds_t **argv)
+{
+    if (s == NULL || s->loading || s->repl_mode || argc <= 0 || argv == NULL ||
+        s->repl_backlog == NULL)
+    {
+        return;
+    }
+    sds_t *buf = sds_new_len(0);
+    if (buf == NULL)
+    {
+        return;
+    }
+    if (dbidx != s->repl_selected_db)
+    {
+        char dbstr[32];
+        int dn = snprintf(dbstr, sizeof(dbstr), "%d", dbidx);
+        sds_t dbarg;
+        dbarg.len = (size_t)dn;
+        dbarg.alloc = (size_t)dn + 1;
+        dbarg.buf = dbstr;
+        sds_t selcmd;
+        selcmd.len = 6;
+        selcmd.alloc = 7;
+        selcmd.buf = "SELECT";
+        sds_t *selargs[2] = {&selcmd, &dbarg};
+        cache_repl_append_cmd(buf, 2, selargs);
+    }
+    cache_repl_append_cmd(buf, argc, argv);
+    if (buf->len == 0)
+    {
+        sds_free(buf);
+        return;
+    }
+    s->repl_selected_db = dbidx;
+    repl_backlog_append_locked(s, buf->buf, buf->len);
+    repl_fanout_locked(s, buf->buf, buf->len);
+    sds_free(buf);
 }
 
 static void srv_prop_begin(cache_server_t *s, int dbidx)
@@ -817,8 +1512,35 @@ static int server_init(cache_server_t *self, const char *target_path, const char
     self->requirepass[0] = '\0';
     self->maxmemory = 0;
     snprintf(self->maxmemory_policy, sizeof(self->maxmemory_policy), "noeviction");
+    self->maxmemory_samples = 5;
+    self->used_memory = memory_base_bytes(self);
+    self->used_memory_peak = self->used_memory;
     self->save_points[0] = '\0';
     self->timeout_sec = 0;
+
+    /* 主从复制默认状态 */
+    cache_repl_generate_id(self->repl_id);
+    self->master_repl_offset = 0;
+    self->repl_backlog = sds_new_len(0);
+    self->repl_backlog_first_offset = 0;
+    self->repl_backlog_size = 1024 * 1024;
+    self->repl_selected_db = -1;
+    self->repl_mode = 0;
+    self->master_host[0] = '\0';
+    self->master_port = 0;
+    self->repl_epoch = 0;
+    self->master_repl_id[0] = '\0';
+    self->master_link_status = 0;
+    self->master_sync_in_progress = 0;
+    self->master_last_io_ms = 0;
+    self->replica_read_only = 1;
+    self->masterauth[0] = '\0';
+    self->repl_thread_running = 0;
+    self->repl_sync_jobs = NULL;
+    if (self->repl_backlog == NULL)
+    {
+        return -1;
+    }
 
     pthread_mutex_init(&self->lock, NULL);
     pthread_cond_init(&self->block_cv, NULL);
@@ -856,6 +1578,11 @@ static int server_init(cache_server_t *self, const char *target_path, const char
     self->touch_key = srv_touch_key;
     self->touch_all_keys = srv_touch_all_keys;
     self->notify_blocked = srv_notify_blocked;
+    self->memory_add = srv_memory_add;
+    self->memory_sub = srv_memory_sub;
+    self->memory_recount = srv_memory_recount;
+    self->evict_if_needed = srv_evict_if_needed;
+    self->repl_feed = srv_repl_feed;
     self->prop_begin = srv_prop_begin;
     self->prop_add = srv_prop_add;
     self->prop_add_ll = srv_prop_add_ll;
@@ -890,6 +1617,10 @@ static int server_init(cache_server_t *self, const char *target_path, const char
     {
         self->aof_open(self);
     }
+    /* 加载完成后按实际数据集建立内存计数 */
+    self->memory_recount(self);
+    /* 读取上次 REPLICAOF 保存的副本配置，启动后自动恢复主从 */
+    cache_repl_load_config(self);
     return 0;
 }
 
@@ -961,6 +1692,12 @@ static int server_run(cache_server_t *self)
     }
     pthread_detach(self->cron_thread);
     self->threads_running = 1;
+    /* 副本复制线程：常驻轮询 repl_mode，未配置主库时睡眠不连接 */
+    pthread_t rt;
+    if (pthread_create(&rt, NULL, cache_replica_thread_main, self) == 0)
+    {
+        pthread_detach(rt);
+    }
     return 0;
 }
 
@@ -978,6 +1715,25 @@ static void server_destroy(cache_server_t *self)
     }
     pthread_cond_broadcast(&self->block_cv);
     cache_sleep_ms(150);
+    if (self->repl_thread_running)
+    {
+        for (int i = 0; i < 40 && self->repl_thread_running; i++)
+        {
+            cache_sleep_ms(50);
+        }
+    }
+    /* 等待后台全量同步线程退出（它们看到 stop 后会自行摘链并释放） */
+    for (int i = 0; i < 120; i++)
+    {
+        pthread_mutex_lock(&self->lock);
+        int pending_jobs = self->repl_sync_jobs != NULL;
+        pthread_mutex_unlock(&self->lock);
+        if (!pending_jobs)
+        {
+            break;
+        }
+        cache_sleep_ms(50);
+    }
     if (self->aof != NULL)
     {
         cache_fsync_file(self->aof);
@@ -1006,6 +1762,11 @@ static void server_destroy(cache_server_t *self)
         self->scripts->destroy(self->scripts);
     }
     prop_clear(self);
+    if (self->repl_backlog != NULL)
+    {
+        sds_free(self->repl_backlog);
+        self->repl_backlog = NULL;
+    }
     pthread_mutex_destroy(&self->lock);
     pthread_cond_destroy(&self->block_cv);
 }
